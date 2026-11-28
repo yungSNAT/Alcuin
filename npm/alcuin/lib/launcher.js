@@ -197,12 +197,18 @@ async function ensure({ version, checksums, platform, arch, env, cacheDir, fetch
     for (const bin of BINARIES) {
       fs.writeFileSync(path.join(staging, bin + exe), files[bin], { mode: 0o755 });
     }
-    fs.rmSync(dir, { recursive: true, force: true });
-    fs.renameSync(staging, dir);
+    try {
+      fs.renameSync(staging, dir);
+    } catch {
+      // Another run may have filled the cache first; otherwise replace what is there.
+      if (complete()) return dir;
+      fs.rmSync(dir, { recursive: true, force: true });
+      fs.renameSync(staging, dir);
+    }
   } catch (error) {
-    fs.rmSync(staging, { recursive: true, force: true });
-    // Another run may have filled the cache first.
     if (!complete()) throw new LauncherError(`could not write ${dir} (${error.message}).`);
+  } finally {
+    fs.rmSync(staging, { recursive: true, force: true });
   }
   return dir;
 }

@@ -116,6 +116,29 @@ test('a second run starts from the cache without downloading', async () => {
   assert.equal(await ensure({ ...opts, fetch: offline }), dir);
 });
 
+test('an incomplete cache folder is replaced, and a complete one left by another run is kept', async () => {
+  const { fetch, calls } = fakeFetch(linuxArchive);
+  const opts = options({ fetch });
+  const dir = path.join(opts.cacheDir, '9.8.7', LINUX);
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, 'alcuin'), 'stale');
+  assert.equal(await ensure(opts), dir);
+  assert.deepEqual(fs.readFileSync(path.join(dir, 'alcuin')), CLI);
+  assert.deepEqual(fs.readdirSync(path.join(opts.cacheDir, '9.8.7')), [LINUX]);
+
+  // A run that finds the cache filled whilst it downloaded keeps the other run's files.
+  fs.rmSync(path.join(dir, 'alcuin-mcp'));
+  const racing = async (url) => {
+    const response = await fetch(url);
+    fs.writeFileSync(path.join(dir, 'alcuin-mcp'), 'other run');
+    return response;
+  };
+  assert.equal(await ensure({ ...opts, fetch: racing }), dir);
+  assert.equal(fs.readFileSync(path.join(dir, 'alcuin-mcp'), 'utf8'), 'other run');
+  assert.deepEqual(fs.readdirSync(path.join(opts.cacheDir, '9.8.7')), [LINUX]);
+  assert.equal(calls.length, 2);
+});
+
 test('a checksum mismatch fails closed and caches nothing', async () => {
   const { fetch } = fakeFetch(linuxArchive);
   const opts = options({ fetch, checksums: { [LINUX]: 'a'.repeat(64) } });
