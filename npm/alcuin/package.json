@@ -1,0 +1,21 @@
+{
+  "name": "alcuin",
+  "version": "0.0.0",
+  "description": "Ask ChatGPT about the source files you choose, and keep each answer as a durable session. Runs the checksummed alcuin and alcuin-mcp release binaries.",
+  "homepage": "https://github.com/yungSNAT/Alcuin",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/yungSNAT/Alcuin.git",
+    "directory": "npm/alcuin"
+  },
+  "license": "Apache-2.0 AND MIT",
+  "keywords": ["chatgpt", "second-opinion", "code-review", "mcp"],
+  "bin": {
+    "alcuin": "bin/alcuin.js",
+    "alcuin-mcp": "bin/alcuin-mcp.js"
+  },
+  "files": ["bin/", "lib/", "checksums.json", "NOTICE"],
+  "engines": {
+    "node": ">=20"
+  }
+}

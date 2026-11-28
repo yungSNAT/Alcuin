@@ -1,0 +1,223 @@
+'use strict';
+
+const assert = require('node:assert/strict');
+const crypto = require('node:crypto');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const { test } = require('node:test');
+const zlib = require('node:zlib');
+
+const { cacheRoot, ensure, extract, releaseTarget } = require('../lib/launcher.js');
+
+const LINUX = 'x86_64-unknown-linux-gnu';
+const WINDOWS = 'x86_64-pc-windows-msvc';
+
+// A ustar archive, gzipped, of [name, contents, type] entries.
+function tarGz(entries) {
+  const blocks = [];
+  for (const [name, contents, type = '0'] of entries) {
+    const header = Buffer.alloc(512);
+    header.write(name, 0, 100);
+    header.write('0000755\0', 100);
+    header.write(`${contents.length.toString(8).padStart(11, '0')}\0`, 124);
+    header.write(type, 156);
+    header.write('ustar\0' + '00', 257);
+    blocks.push(header, contents, Buffer.alloc((512 - (contents.length % 512)) % 512));
+  }
+  blocks.push(Buffer.alloc(1024));
+  return zlib.gzipSync(Buffer.concat(blocks));
+}
+
+// A zip archive of [name, contents] entries, deflated.
+function zip(entries) {
+  const locals = [];
+  const central = [];
+  let offset = 0;
+  for (const [name, contents] of entries) {
+    const data = zlib.deflateRawSync(contents);
+    const nameBuf = Buffer.from(name);
+    const local = Buffer.alloc(30);
+    local.writeUInt32LE(0x04034b50, 0);
+    local.writeUInt16LE(8, 8);
+    local.writeUInt32LE(data.length, 18);
+    local.writeUInt32LE(contents.length, 22);
+    local.writeUInt16LE(nameBuf.length, 26);
+    const entry = Buffer.alloc(46);
+    entry.writeUInt32LE(0x02014b50, 0);
+    entry.writeUInt16LE(8, 10);
+    entry.writeUInt32LE(data.length, 20);
+    entry.writeUInt32LE(contents.length, 24);
+    entry.writeUInt16LE(nameBuf.length, 28);
+    entry.writeUInt32LE(offset, 42);
+    locals.push(local, nameBuf, data);
+    central.push(entry, nameBuf);
+    offset += local.length + nameBuf.length + data.length;
+  }
+  const directory = Buffer.concat(central);
+  const end = Buffer.alloc(22);
+  end.writeUInt32LE(0x06054b50, 0);
+  end.writeUInt16LE(entries.length, 10);
+  end.writeUInt32LE(directory.length, 12);
+  end.writeUInt32LE(offset, 16);
+  return Buffer.concat([...locals, directory, end]);
+}
+
+const sha256 = (buf) => crypto.createHash('sha256').update(buf).digest('hex');
+const CLI = Buffer.from('cli binary');
+const MCP = Buffer.from('mcp binary');
+const linuxArchive = tarGz([
+  [`alcuin-${LINUX}/`, Buffer.alloc(0), '5'],
+  [`alcuin-${LINUX}/alcuin`, CLI],
+  [`alcuin-${LINUX}/alcuin-mcp`, MCP],
+  [`alcuin-${LINUX}/LICENSE`, Buffer.from('licence')],
+]);
+
+// A fetch that serves one archive and records each URL it is asked for.
+function fakeFetch(body) {
+  const calls = [];
+  const fetch = async (url) => {
+    calls.push(url);
+    return { ok: true, status: 200, arrayBuffer: async () => body.buffer.slice(body.byteOffset, body.byteOffset + body.length) };
+  };
+  return { fetch, calls };
+}
+
+function options(overrides) {
+  return {
+    version: '9.8.7',
+    checksums: { [LINUX]: sha256(linuxArchive) },
+    platform: 'linux',
+    arch: 'x64',
+    env: {},
+    cacheDir: fs.mkdtempSync(path.join(os.tmpdir(), 'alcuin-npm-')),
+    ...overrides,
+  };
+}
+
+test('a matching archive fills the cache from the release tagged with the package version', async () => {
+  const { fetch, calls } = fakeFetch(linuxArchive);
+  const opts = options({ fetch });
+  const dir = await ensure(opts);
+  assert.equal(dir, path.join(opts.cacheDir, '9.8.7', LINUX));
+  assert.deepEqual(calls, [`https://github.com/yungSNAT/Alcuin/releases/download/v9.8.7/alcuin-${LINUX}.tar.gz`]);
+  assert.deepEqual(fs.readFileSync(path.join(dir, 'alcuin')), CLI);
+  assert.deepEqual(fs.readFileSync(path.join(dir, 'alcuin-mcp')), MCP);
+  assert.deepEqual(fs.readdirSync(path.join(opts.cacheDir, '9.8.7')), [LINUX]);
+});
+
+test('a second run starts from the cache without downloading', async () => {
+  const { fetch } = fakeFetch(linuxArchive);
+  const opts = options({ fetch });
+  const dir = await ensure(opts);
+  const offline = async () => {
+    throw new Error('offline');
+  };
+  assert.equal(await ensure({ ...opts, fetch: offline }), dir);
+});
+
+test('a checksum mismatch fails closed and caches nothing', async () => {
+  const { fetch } = fakeFetch(linuxArchive);
+  const opts = options({ fetch, checksums: { [LINUX]: 'a'.repeat(64) } });
+  await assert.rejects(ensure(opts), /checksum mismatch for alcuin-x86_64-unknown-linux-gnu\.tar\.gz/);
+  assert.equal(fs.existsSync(path.join(opts.cacheDir, '9.8.7')), false);
+});
+
+test('a missing checksum table fails closed before any download', async () => {
+  const { fetch, calls } = fakeFetch(linuxArchive);
+  await assert.rejects(ensure(options({ fetch, checksums: {} })), /no checksum for x86_64-unknown-linux-gnu/);
+  assert.equal(calls.length, 0);
+});
+
+test('an unsupported platform fails closed before any download', async () => {
+  const { fetch, calls } = fakeFetch(linuxArchive);
+  await assert.rejects(ensure(options({ fetch, platform: 'darwin', arch: 'x64' })), /not darwin x64; build from source/);
+  await assert.rejects(ensure(options({ fetch, platform: 'freebsd' })), /not freebsd x64/);
+  assert.equal(calls.length, 0);
+});
+
+test('a network error or HTTP failure fails closed', async () => {
+  const refused = async () => {
+    throw new Error('ECONNREFUSED');
+  };
+  await assert.rejects(ensure(options({ fetch: refused })), /could not download .*\(ECONNREFUSED\); nothing was run/);
+  const missing = async () => ({ ok: false, status: 404 });
+  await assert.rejects(ensure(options({ fetch: missing })), /could not download .*\(HTTP 404\)/);
+});
+
+test('an archive entry that climbs out of its folder is refused and nothing is written', async () => {
+  const evil = tarGz([
+    [`alcuin-${LINUX}/alcuin`, CLI],
+    [`alcuin-${LINUX}/alcuin-mcp`, MCP],
+    [`alcuin-${LINUX}/../../evil`, Buffer.from('x')],
+  ]);
+  const { fetch } = fakeFetch(evil);
+  const opts = options({ fetch, checksums: { [LINUX]: sha256(evil) } });
+  await assert.rejects(ensure(opts), /unsafe path \(alcuin-x86_64-unknown-linux-gnu\/\.\.\/\.\.\/evil\)/);
+  assert.equal(fs.existsSync(path.join(opts.cacheDir, '9.8.7')), false);
+  for (const name of ['/etc/passwd', 'C:\\evil', 'c:evil', '\\evil']) {
+    assert.throws(() => extract(tarGz([[name, CLI]]), LINUX), /unsafe path/);
+  }
+});
+
+test('an archive without both binaries is refused', () => {
+  assert.throws(() => extract(tarGz([[`alcuin-${LINUX}/alcuin`, CLI]]), LINUX), /no alcuin-mcp/);
+  // A link named like a binary is not the binary.
+  const linked = tarGz([[`alcuin-${LINUX}/alcuin`, CLI], [`alcuin-${LINUX}/alcuin-mcp`, Buffer.alloc(0), '2']]);
+  assert.throws(() => extract(linked, LINUX), /no alcuin-mcp/);
+});
+
+test('a damaged archive is refused', async () => {
+  const damaged = Buffer.from('not an archive');
+  const { fetch } = fakeFetch(damaged);
+  await assert.rejects(ensure(options({ fetch, checksums: { [LINUX]: sha256(damaged) } })), /archive is damaged/);
+  assert.throws(() => extract(damaged, WINDOWS), /archive is damaged/);
+});
+
+test('the Windows zip is unpacked with .exe names', async () => {
+  const archive = zip([
+    [`alcuin-${WINDOWS}/`, Buffer.alloc(0)],
+    [`alcuin-${WINDOWS}/alcuin.exe`, CLI],
+    [`alcuin-${WINDOWS}/alcuin-mcp.exe`, MCP],
+  ]);
+  const { fetch, calls } = fakeFetch(archive);
+  const opts = options({ fetch, platform: 'win32', arch: 'x64', checksums: { [WINDOWS]: sha256(archive) } });
+  const dir = await ensure(opts);
+  assert.match(calls[0], /alcuin-x86_64-pc-windows-msvc\.zip$/);
+  assert.deepEqual(fs.readFileSync(path.join(dir, 'alcuin.exe')), CLI);
+  assert.deepEqual(fs.readFileSync(path.join(dir, 'alcuin-mcp.exe')), MCP);
+});
+
+test('a pax path and a GNU long name rename the next entry', () => {
+  const longDir = `alcuin-${LINUX}`;
+  const pax = Buffer.from(`20 mtime=1700000000\n47 path=${longDir}/alcuin\n`);
+  const archive = tarGz([
+    ['PaxHeader/a', pax, 'x'],
+    ['placeholder', CLI],
+    ['././@LongLink', Buffer.from(`${longDir}/alcuin-mcp\0`), 'L'],
+    ['truncated', MCP],
+  ]);
+  assert.deepEqual(extract(archive, LINUX), { alcuin: CLI, 'alcuin-mcp': MCP });
+});
+
+test('ALCUIN_DOWNLOAD_URL must be HTTPS or on this machine', async () => {
+  const { fetch, calls } = fakeFetch(linuxArchive);
+  await assert.rejects(ensure(options({ fetch, env: { ALCUIN_DOWNLOAD_URL: 'http://mirror.example/x' } })), /must be HTTPS/);
+  await assert.rejects(ensure(options({ fetch, env: { ALCUIN_DOWNLOAD_URL: 'not a url' } })), /not a URL/);
+  await ensure(options({ fetch, env: { ALCUIN_DOWNLOAD_URL: 'http://127.0.0.1:8000/' } }));
+  await ensure(options({ fetch, env: { ALCUIN_DOWNLOAD_URL: 'https://mirror.example/x' } }));
+  assert.deepEqual(calls, [
+    `http://127.0.0.1:8000/alcuin-${LINUX}.tar.gz`,
+    `https://mirror.example/x/alcuin-${LINUX}.tar.gz`,
+  ]);
+});
+
+test('targets and cache folders follow the platform', () => {
+  assert.equal(releaseTarget('linux', 'arm64'), 'aarch64-unknown-linux-gnu');
+  assert.equal(releaseTarget('darwin', 'arm64'), 'aarch64-apple-darwin');
+  assert.equal(cacheRoot({ LOCALAPPDATA: 'L' }, 'win32', 'H'), path.join('L', 'alcuin', 'npm'));
+  assert.equal(cacheRoot({}, 'win32', 'H'), path.join('H', 'AppData', 'Local', 'alcuin', 'npm'));
+  assert.equal(cacheRoot({}, 'darwin', 'H'), path.join('H', 'Library', 'Caches', 'alcuin', 'npm'));
+  assert.equal(cacheRoot({ XDG_CACHE_HOME: 'X' }, 'linux', 'H'), path.join('X', 'alcuin', 'npm'));
+  assert.equal(cacheRoot({}, 'linux', 'H'), path.join('H', '.cache', 'alcuin', 'npm'));
+});
