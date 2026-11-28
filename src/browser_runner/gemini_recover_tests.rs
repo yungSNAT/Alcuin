@@ -51,6 +51,7 @@ pub(crate) async fn native_cases(browser: &Cdp, endpoint: &AttachmentEndpoint) -
         ("started", "acknowledged"),
         ("started", "temporary"),
         ("started", "claim"),
+        ("started", "selection-evidence"),
         ("started", "deadline"),
         ("started", "ambiguous"),
         ("captured", "capture"),
@@ -160,6 +161,14 @@ async fn recovery_case(
             "claim" => {
                 page.evaluate("(()=>{const claim=JSON.parse(sessionStorage.getItem('oracle:target-claim'));claim.submission.id='PUBLIC-other';sessionStorage.setItem('oracle:target-claim',JSON.stringify(claim));return true;})()",limits.command,&cancel).await?;
             }
+            "selection-evidence" => {
+                page.evaluate(
+                    "(window.__alcuinGemini.thinking = 'Low', true)",
+                    limits.command,
+                    &cancel,
+                )
+                .await?;
+            }
             "ambiguous" => {
                 // A dispatch state the renderer still accepts but no worker journals.
                 store.update(child_id, |current| {
@@ -201,6 +210,9 @@ async fn recovery_case(
             let causes: &[&str] = match damage {
                 "temporary" => &["Gemini Temporary Chat is unverified"],
                 "claim" => &["Gemini recovery requires the original renderer reservation"],
+                "selection-evidence" => {
+                    &["Gemini answer lacks evidence of its original Temporary Chat, selection or dispatch"]
+                }
                 // The parent guard's timeout_at, require_session and gemini::recover share
                 // guard.deadline(), so whichever check observes expiry first ends the bounded read.
                 "deadline" => &[

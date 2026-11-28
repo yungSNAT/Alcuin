@@ -13,7 +13,7 @@ const ANSWER: &str = "PUBLIC original Gemini runner answer";
 /// Each other case breaks one guarantee: "focus" leaves Temporary Chat when the composer
 /// takes focus, "no-high" offers only a locked High level, "after-send" leaves Temporary
 /// Chat once Send is clicked, "no-send" disables Send once the dispatch is journalled and
-/// "nav-fail" fails the navigation itself.
+/// "nav-fail" fails navigation and "no-answer" never returns a response.
 fn document(case: &str) -> String {
     let config = json!({"case":case,"answer":ANSWER});
     format!(
@@ -38,6 +38,7 @@ sendButton.onclick=()=>{{PUBLICGeminiSend('send');
 const user=document.createElement('user-query');user.innerHTML='<div class="query-text"></div>';
 for(const block of editor.children){{const line=document.createElement('p');line.className='query-text-line';line.textContent=block.textContent;user.firstChild.append(line);}}
 document.body.append(user);
+if(cfg.case==='no-answer')return;
 const answer=document.createElement('model-response');answer.innerHTML='<message-content><div class="markdown"></div></message-content><button aria-label="Copy response">Copy</button>';
 answer.querySelector('.markdown').textContent=cfg.answer;document.body.append(answer);
 if(cfg.case==='after-send')temporary.setAttribute('aria-pressed','false');}};
@@ -64,6 +65,7 @@ pub(crate) async fn native_cases(browser: &Cdp, endpoint: &AttachmentEndpoint) -
         "after-send",
         "no-send",
         "nav-fail",
+        "no-answer",
     ] {
         let home = tempfile::tempdir()?;
         let mut prepared = prepare_parent(
@@ -190,6 +192,11 @@ pub(crate) async fn native_cases(browser: &Cdp, endpoint: &AttachmentEndpoint) -
                     true,
                 )),
                 "nav-fail" => Some((0, "Gemini navigation failed", false)),
+                "no-answer" => Some((
+                    1,
+                    "Gemini did not complete its original Temporary Chat response",
+                    true,
+                )),
                 _ => None,
             };
             if let Some((expected_sends, expected_error, journalled)) = refusal {
@@ -233,6 +240,19 @@ pub(crate) async fn native_cases(browser: &Cdp, endpoint: &AttachmentEndpoint) -
                     && runtime["acceptedObservation"]["text"] == ANSWER,
                 "Gemini child lacks its provider evidence: {child_capture}"
             );
+            if case == "active" {
+                let journal = crate::browser_disposition::TargetJournal::open(store)?;
+                let creator = &runtime["ownedRecoveryTarget"]["creator"];
+                let mut missing_capture = child_capture.clone();
+                missing_capture["browser"]["capturedAnswer"] = Value::Null;
+                let error = journal
+                    .session_commit(creator, &missing_capture)
+                    .expect_err("Gemini retirement accepted a missing capture");
+                anyhow::ensure!(
+                    error.to_string() == "Completed browser session has no capture",
+                    "Gemini retirement rejected the wrong evidence: {error:#}"
+                );
+            }
             prepared.coordinator.adopt(&link.child_id, &cancel)?;
             prepared.coordinator.complete(&cancel)?;
             crate::browser_attempt::settle_selected_saved(store, parent_id, &cancel).await?;
@@ -279,29 +299,68 @@ pub(crate) async fn native_cases(browser: &Cdp, endpoint: &AttachmentEndpoint) -
     Ok(())
 }
 
-#[tokio::test]
-async fn deliver_refuses_non_gemini_attempt_and_changed_target_before_send() {
+#[tokio::test(start_paused = true)]
+async fn navigate_refuses_when_temporary_chat_never_appears() {
     use crate::cdp::fake::{Reply, peer};
 
-    let limits = runner_limits(3);
+    let mut limits = runner_limits(3);
+    limits.poll = limits.command;
+    let cancel = CancellationToken::new();
+    let (page, _trace) = peer(limits.command, |req| match req.method.as_str() {
+        "Runtime.evaluate" if req.arg()["action"] == "entry" => Reply::value(json!(false)),
+        "Runtime.evaluate" => Reply::value(json!(true)),
+        _ => Reply::ok(),
+    })
+    .await;
+    let error = super::navigate(&page, &limits, &cancel).await.unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("Gemini did not offer Temporary Chat"),
+        "{error:#}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn deliver_refuses_unverified_preconditions_before_send() {
+    use crate::cdp::fake::{Reply, peer};
+
+    let mut limits = runner_limits(3);
+    limits.poll = limits.command;
     let cancel = CancellationToken::new();
     let endpoint = AttachmentEndpoint {
         host: "127.0.0.1".into(),
         port: 9222,
         browser_ws_endpoint: "ws://127.0.0.1:9222/devtools/browser/PUBLIC".into(),
     };
-    for (provider, expected) in [
-        (Provider::Grok, "Gemini attempt is unavailable"),
+    for (case, provider, expected) in [
+        ("provider", Provider::Grok, "Gemini attempt is unavailable"),
         (
+            "target",
             Provider::Gemini,
             "Gemini target or dispatch changed before Send",
+        ),
+        (
+            "log",
+            Provider::Gemini,
+            "Session write requires a native regular file",
+        ),
+        (
+            "owner",
+            Provider::Gemini,
+            "Session controller incarnation changed; refusing late worker writes",
+        ),
+        (
+            "draft",
+            Provider::Gemini,
+            "Complete Gemini prompt entry could not be verified",
         ),
     ] {
         let home = tempfile::tempdir().unwrap();
         let mut prepared = prepare_parent(
             home.path(),
             PROMPT,
-            json!({"browserProvider": provider.id()}),
+            json!({"browserProvider": provider.id(), "verbose": true}),
             &cancel,
         )
         .unwrap();
@@ -325,6 +384,23 @@ async fn deliver_refuses_non_gemini_attempt_and_changed_target_before_send() {
         );
         let sends = Arc::new(AtomicUsize::new(0));
         let sent = sends.clone();
+        if case == "log" {
+            let log = prepared
+                .store
+                .directory(&prepared.parent_id)
+                .unwrap()
+                .join("models")
+                .join(format!(
+                    "{}.log",
+                    crate::sessions::safe_model_slug(prepared.parent["model"].as_str().unwrap())
+                ));
+            if log.is_file() {
+                fs::remove_file(&log).unwrap();
+            }
+            fs::create_dir_all(log).unwrap();
+        }
+        let store = prepared.store.clone();
+        let child = link.child_id.clone();
         let (browser, _trace) = peer(limits.command, move |req| match req.method.as_str() {
             "Target.attachToTarget" => Reply::Result(json!({"sessionId": "PUBLIC-session"})),
             "Target.getTargetInfo" => Reply::Result(json!({
@@ -342,7 +418,18 @@ async fn deliver_refuses_non_gemini_attempt_and_changed_target_before_send() {
                     Reply::value(json!({}))
                 } else {
                     match arg["action"].as_str() {
+                        Some("seal") if case == "owner" => {
+                            store
+                                .update(&child, |current| {
+                                    let mut browser = current["browser"].clone();
+                                    browser["runtime"]["controllerPid"] = json!(99999999);
+                                    Ok(Some(json!({"browser": browser})))
+                                })
+                                .unwrap();
+                            Reply::value(json!(true))
+                        }
                         Some("type") => Reply::value(json!("entered")),
+                        Some("verify-draft") if case == "draft" => Reply::value(json!(false)),
                         Some("send") => {
                             sent.fetch_add(1, Ordering::SeqCst);
                             Reply::value(json!(true))
@@ -397,7 +484,7 @@ async fn deliver_refuses_non_gemini_attempt_and_changed_target_before_send() {
         .await
         .err()
         .expect("deliver unexpectedly succeeded");
-        assert_eq!(error.to_string(), expected, "{error:#}");
+        assert!(format!("{error:#}").contains(expected), "{case}: {error:#}");
         assert_eq!(sends.load(Ordering::SeqCst), 0);
         assert!(
             prepared.store.require(&link.child_id).unwrap()["dispatch"].is_null(),
