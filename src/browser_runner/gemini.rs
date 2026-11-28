@@ -6,6 +6,12 @@ use crate::{browser_attempt::Provider, browser_gemini as gemini};
 #[path = "gemini_tests.rs"]
 pub(crate) mod tests;
 
+#[cfg(test)]
+thread_local! {
+    pub(super) static TEST_NEXT_DEADLINE_CHECK: std::cell::Cell<Option<Instant>> =
+        const { std::cell::Cell::new(None) };
+}
+
 pub(super) async fn navigate(
     page: &Cdp,
     limits: &RunnerLimits,
@@ -62,7 +68,10 @@ pub(super) async fn navigate(
 }
 
 fn left(deadline: Instant, message: &str) -> Result<Duration> {
-    let remaining = deadline.saturating_duration_since(Instant::now());
+    let now = Instant::now();
+    #[cfg(test)]
+    let now = TEST_NEXT_DEADLINE_CHECK.take().unwrap_or(now);
+    let remaining = deadline.saturating_duration_since(now);
     anyhow::ensure!(!remaining.is_zero(), "{message}");
     Ok(remaining)
 }

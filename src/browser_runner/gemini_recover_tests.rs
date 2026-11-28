@@ -53,6 +53,7 @@ pub(crate) async fn native_cases(browser: &Cdp, endpoint: &AttachmentEndpoint) -
         ("started", "claim"),
         ("started", "selection-evidence"),
         ("started", "deadline"),
+        ("started", "observation-deadline"),
         ("started", "ambiguous"),
         ("captured", "capture"),
     ] {
@@ -187,6 +188,12 @@ async fn recovery_case(
             _ => {}
         }
         let before = store.stored_for_update(child_id)?;
+        if damage == "observation-deadline" {
+            // The recovery authority still passes. Simulate losing the remaining
+            // time before the next renderer read without racing the outer timer.
+            super::gemini::TEST_NEXT_DEADLINE_CHECK
+                .set(Some(Instant::now() + Duration::from_secs(120)));
+        }
         let (recovered, released) = run_recovery_with_release(
             store,
             parent_id,
@@ -196,9 +203,12 @@ async fn recovery_case(
             endpoint,
             &limits,
             &cancel,
-            damage == "deadline",
+            matches!(damage, "deadline" | "observation-deadline"),
         )
-        .await?;
+        .await
+        .inspect(|_| {
+            assert!(super::gemini::TEST_NEXT_DEADLINE_CHECK.take().is_none());
+        })?;
         // Bindings arrive asynchronously; retirement has finished by now.
         tokio::time::sleep(Duration::from_millis(200)).await;
         watcher.abort();
@@ -221,6 +231,9 @@ async fn recovery_case(
                     "Recovery did not find a completed original Gemini response",
                     "CDP command timed out",
                 ],
+                "observation-deadline" => {
+                    &["Recovery did not find a completed original Gemini response"]
+                }
                 "ambiguous" => &["Gemini recovery has no dispatched request"],
                 _ => &["Recovered Gemini capture differs from the original answer"],
             };
