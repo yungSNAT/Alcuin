@@ -1,4 +1,4 @@
 #!/usr/bin/env node
 'use strict';
 
-require('../lib/launcher.js').main('alcuin-mcp');
+void require('../lib/launcher.js').main('alcuin-mcp');

@@ -56,7 +56,9 @@ function downloadBase(env, version) {
   if (url.protocol !== 'https:' && !(url.protocol === 'http:' && loopback)) {
     throw new LauncherError('ALCUIN_DOWNLOAD_URL must be HTTPS, or HTTP on this machine.');
   }
-  return mirror.replace(/\/+$/, '');
+  let base = mirror;
+  while (base.endsWith('/')) base = base.slice(0, -1);
+  return base;
 }
 
 function cString(buf, start, length) {
