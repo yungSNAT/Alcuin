@@ -97,7 +97,8 @@
       if (!owns('not-started')) return false;
       if (neonHigh()) return true;
       const level = option('gem-menu-item', /^High\b/i);
-      if (!neonSelected() || !available(level)) return false;
+      if (!neonSelected() || !level) return false;
+      if (!available(level)) return 'unavailable';
       level.click();
       return true;
     }

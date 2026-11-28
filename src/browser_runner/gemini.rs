@@ -86,18 +86,18 @@ async fn select(
         let failure = format!("Gemini 4 Neon and High thinking could not be verified ({action})");
         loop {
             let remaining = left(deadline, &failure)?;
-            if reservation
+            let selected = reservation
                 .evaluate_mutation(
                     gemini::DOM,
                     json!({"action":action,"id":dispatch}),
                     remaining,
                     cancel,
                 )
-                .await?
-                == true
-            {
+                .await?;
+            if selected == true {
                 break;
             }
+            anyhow::ensure!(selected != "unavailable", "{failure}");
             pause(limits.poll.min(remaining), cancel).await?;
         }
     }
