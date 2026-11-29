@@ -222,7 +222,8 @@ jobs:
           path: ${{ runner.temp }}/sbom/*
           if-no-files-found: error
 
-  # Packs the npm launcher with the archives' checksums and runs the packed launcher against the
+  # Packs the npm launcher with the build archives' checksums (the alcuin-*-* artefacts, not the
+  # bundle's or SBOM's, which may already be uploaded) and runs the packed launcher against the
   # Linux archive served from this runner. Nothing is published to npm here.
   npm:
     needs: build
@@ -235,7 +236,7 @@ jobs:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           path: dist
-          pattern: alcuin-*
+          pattern: alcuin-*-*
           merge-multiple: true
       - name: Test the launcher
         run: node --test npm/alcuin/test/launcher.test.js

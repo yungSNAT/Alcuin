@@ -29,30 +29,42 @@ function tarGz(entries) {
   return zlib.gzipSync(Buffer.concat(blocks));
 }
 
-// A zip archive of [name, contents] entries, deflated.
+// A pax extended header body holding one record, its length prefix counting itself.
+function pax(key, value) {
+  const body = ` ${key}=${value}\n`;
+  let length = body.length + 1;
+  while (String(length).length + Buffer.byteLength(body) !== length) length++;
+  return Buffer.from(`${length}${body}`);
+}
+
+// A zip archive of [name, contents, options] entries, deflated. Options: unixMode (made on Unix
+// with that mode), attributes (MS-DOS attributes) and localName (a different local header name).
 function zip(entries) {
   const locals = [];
   const central = [];
   let offset = 0;
-  for (const [name, contents] of entries) {
+  for (const [name, contents, { unixMode, attributes = 0, localName = name } = {}] of entries) {
     const data = zlib.deflateRawSync(contents);
     const nameBuf = Buffer.from(name);
+    const localBuf = Buffer.from(localName);
     const local = Buffer.alloc(30);
     local.writeUInt32LE(0x04034b50, 0);
     local.writeUInt16LE(8, 8);
     local.writeUInt32LE(data.length, 18);
     local.writeUInt32LE(contents.length, 22);
-    local.writeUInt16LE(nameBuf.length, 26);
+    local.writeUInt16LE(localBuf.length, 26);
     const entry = Buffer.alloc(46);
     entry.writeUInt32LE(0x02014b50, 0);
     entry.writeUInt16LE(8, 10);
     entry.writeUInt32LE(data.length, 20);
     entry.writeUInt32LE(contents.length, 24);
     entry.writeUInt16LE(nameBuf.length, 28);
+    if (unixMode !== undefined) entry[5] = 3;
+    entry.writeUInt32LE(((unixMode ?? 0) * 0x10000 + attributes) >>> 0, 38);
     entry.writeUInt32LE(offset, 42);
-    locals.push(local, nameBuf, data);
+    locals.push(local, localBuf, data);
     central.push(entry, nameBuf);
-    offset += local.length + nameBuf.length + data.length;
+    offset += local.length + localBuf.length + data.length;
   }
   const directory = Buffer.concat(central);
   const end = Buffer.alloc(22);
@@ -213,14 +225,43 @@ test('the Windows zip is unpacked with .exe names', async () => {
 
 test('a pax path and a GNU long name rename the next entry', () => {
   const longDir = `alcuin-${LINUX}`;
-  const pax = Buffer.from(`20 mtime=1700000000\n47 path=${longDir}/alcuin\n`);
   const archive = tarGz([
-    ['PaxHeader/a', pax, 'x'],
+    ['PaxHeader/a', Buffer.concat([pax('mtime', '1700000000'), pax('path', `${longDir}/alcuin`)]), 'x'],
     ['placeholder', CLI],
     ['././@LongLink', Buffer.from(`${longDir}/alcuin-mcp\0`), 'L'],
     ['truncated', MCP],
   ]);
   assert.deepEqual(extract(archive, LINUX), { alcuin: CLI, 'alcuin-mcp': MCP });
+});
+
+test('a pax path is read by its length, and a global or malformed one is refused', () => {
+  const dir = `alcuin-${LINUX}`;
+  // Read up to its first newline, this path would name the binary.
+  const climbing = tarGz([
+    ['PaxHeader/a', pax('path', `${dir}/alcuin\n/../../escape`), 'x'],
+    ['placeholder', CLI],
+    [`${dir}/alcuin-mcp`, MCP],
+  ]);
+  assert.throws(() => extract(climbing, LINUX), /unsafe path/);
+  const global = tarGz([['PaxHeader/g', pax('path', `${dir}/alcuin`), 'g'], ['a', CLI], [`${dir}/alcuin-mcp`, MCP]]);
+  assert.throws(() => extract(global, LINUX), /sets a path for every entry/);
+  for (const body of ['99 path=x\n', '5 path=x\n', 'x path=x\n', '12 pathonly\n']) {
+    const malformed = tarGz([['PaxHeader/a', Buffer.from(body), 'x'], [`${dir}/alcuin`, CLI], [`${dir}/alcuin-mcp`, MCP]]);
+    assert.throws(() => extract(malformed, LINUX), /archive is damaged/, body);
+  }
+  // A global header without a path, as some tar writers add, is ignored.
+  const comment = tarGz([['PaxHeader/g', pax('comment', 'x'), 'g'], [`${dir}/alcuin`, CLI], [`${dir}/alcuin-mcp`, MCP]]);
+  assert.deepEqual(extract(comment, LINUX), { alcuin: CLI, 'alcuin-mcp': MCP });
+});
+
+test('a zip entry must be a regular file whose local name matches', () => {
+  const cli = `alcuin-${WINDOWS}/alcuin.exe`;
+  const mcp = `alcuin-${WINDOWS}/alcuin-mcp.exe`;
+  assert.deepEqual(extract(zip([[cli, CLI, { unixMode: 0o100755 }], [mcp, MCP]]), WINDOWS), { alcuin: CLI, 'alcuin-mcp': MCP });
+  const renamed = zip([[cli, CLI], [mcp, MCP, { localName: `alcuin-${WINDOWS}/other.exe` }]]);
+  assert.throws(() => extract(renamed, WINDOWS), /archive is damaged/);
+  assert.throws(() => extract(zip([[cli, CLI], [mcp, MCP, { unixMode: 0o120777 }]]), WINDOWS), /no alcuin-mcp/);
+  assert.throws(() => extract(zip([[cli, CLI], [mcp, MCP, { attributes: 0x10 }]]), WINDOWS), /no alcuin-mcp/);
 });
 
 test('ALCUIN_DOWNLOAD_URL must be HTTPS or on this machine', async () => {

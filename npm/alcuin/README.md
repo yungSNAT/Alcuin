@@ -7,7 +7,7 @@ npm install -g alcuin
 alcuin --help
 ```
 
-The package holds no binaries and runs no install script. The first time you run `alcuin` or `alcuin-mcp`, it downloads the release archive for your platform, checks its SHA-256 against the checksum shipped inside this package, and keeps both binaries in a per-user cache (`%LOCALAPPDATA%\alcuin\npm` on Windows, `~/Library/Caches/alcuin/npm` on macOS, `$XDG_CACHE_HOME/alcuin/npm` or `~/.cache/alcuin/npm` on Linux). Later runs start them from the cache. A checksum mismatch, a network error or an unsupported platform stops the run with a message and runs nothing.
+The package holds no binaries and runs no install script. The first time you run `alcuin` or `alcuin-mcp`, it downloads the release archive for your platform, checks its SHA-256 against the checksum shipped inside this package, and keeps both binaries in a per-user cache (`%LOCALAPPDATA%\alcuin\npm` on Windows, `~/Library/Caches/alcuin/npm` on macOS, `$XDG_CACHE_HOME/alcuin/npm` or `~/.cache/alcuin/npm` on Linux). Later runs start them from the cache without checking them again, so the cache is trusted like the rest of your home folder. A checksum mismatch, a network error or an unsupported platform stops the run with a message and runs nothing.
 
 Releases cover Linux on x64 and arm64 (glibc 2.39 or later), macOS on Apple silicon and Windows on x64; Node.js 20 or later runs the launcher. `ALCUIN_DOWNLOAD_URL` names a mirror folder holding the release archives; it must be HTTPS unless it is on this machine, and the checksum still comes from this package.
 

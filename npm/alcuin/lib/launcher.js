@@ -67,6 +67,29 @@ function cString(buf, start, length) {
   return field.toString('utf8', 0, end === -1 ? field.length : end);
 }
 
+const damaged = () => new LauncherError('the archive is damaged; nothing was run.');
+
+// Reads pax records ('<length> <key>=<value>\n') by their declared lengths, as a value may
+// hold a newline.
+function paxRecords(data) {
+  const records = new Map();
+  let at = 0;
+  while (at < data.length) {
+    const space = data.indexOf(0x20, at);
+    const length = Number(data.toString('ascii', at, space));
+    if (space === -1 || !Number.isSafeInteger(length) || length <= space - at + 1 || at + length > data.length
+      || data[at + length - 1] !== 0x0a) {
+      throw damaged();
+    }
+    const record = data.toString('utf8', space + 1, at + length - 1);
+    const equals = record.indexOf('=');
+    if (equals === -1) throw damaged();
+    records.set(record.slice(0, equals), record.slice(equals + 1));
+    at += length;
+  }
+  return records;
+}
+
 // Yields { name, file, read } for each tar entry; a pax 'path' or GNU long name renames the next.
 function* tarEntries(buf) {
   let offset = 0;
@@ -75,21 +98,23 @@ function* tarEntries(buf) {
     const header = buf.subarray(offset, offset + 512);
     const size = Number.parseInt(cString(header, 124, 12).trim() || '0', 8);
     if (!Number.isSafeInteger(size) || offset + 512 + size > buf.length) {
-      throw new LauncherError('the archive is damaged.');
+      throw damaged();
     }
     const data = buf.subarray(offset + 512, offset + 512 + size);
     offset += 512 + Math.ceil(size / 512) * 512;
     const type = String.fromCharCode(header[156]);
-    if (type === 'x') {
-      const match = /(?:^|\n)\d+ path=([^\n]*)\n/.exec(data.toString('utf8'));
-      if (match) nextName = match[1];
+    if (type === 'x' || type === 'g') {
+      const path = paxRecords(data).get('path');
+      if (path !== undefined && type === 'g') {
+        throw new LauncherError('the archive sets a path for every entry; nothing was run.');
+      }
+      if (path !== undefined) nextName = path;
       continue;
     }
     if (type === 'L') {
       nextName = cString(data, 0, data.length);
       continue;
     }
-    if (type === 'g') continue;
     const prefix = cString(header, 257, 6) === 'ustar' ? cString(header, 345, 155) : '';
     const name = nextName ?? (prefix ? `${prefix}/${cString(header, 0, 100)}` : cString(header, 0, 100));
     nextName = null;
@@ -105,30 +130,33 @@ function* zipEntries(buf) {
       break;
     }
   }
-  if (eocd === -1) throw new LauncherError('the archive is damaged.');
+  if (eocd === -1) throw damaged();
   let p = buf.readUInt32LE(eocd + 16);
   for (let n = buf.readUInt16LE(eocd + 10); n > 0; n--) {
-    if (p + 46 > buf.length || buf.readUInt32LE(p) !== 0x02014b50) {
-      throw new LauncherError('the archive is damaged.');
-    }
+    if (p + 46 > buf.length || buf.readUInt32LE(p) !== 0x02014b50) throw damaged();
     const method = buf.readUInt16LE(p + 10);
     const compressed = buf.readUInt32LE(p + 20);
     const size = buf.readUInt32LE(p + 24);
     const nameLength = buf.readUInt16LE(p + 28);
     const local = buf.readUInt32LE(p + 42);
-    const name = buf.toString('utf8', p + 46, p + 46 + nameLength);
+    const nameBytes = buf.subarray(p + 46, p + 46 + nameLength);
+    const name = nameBytes.toString('utf8');
+    // A regular file has no directory attribute and, when made on Unix, a regular-file mode.
+    const attributes = buf.readUInt32LE(p + 38);
+    const mode = buf[p + 5] === 3 ? attributes >>> 16 : 0;
+    const file = !name.endsWith('/') && !(attributes & 0x10) && (mode === 0 || (mode & 0o170000) === 0o100000);
     p += 46 + nameLength + buf.readUInt16LE(p + 30) + buf.readUInt16LE(p + 32);
     const read = () => {
-      if (local + 30 > buf.length || buf.readUInt32LE(local) !== 0x04034b50) {
-        throw new LauncherError('the archive is damaged.');
-      }
-      const start = local + 30 + buf.readUInt16LE(local + 26) + buf.readUInt16LE(local + 28);
+      if (local + 30 > buf.length || buf.readUInt32LE(local) !== 0x04034b50) throw damaged();
+      const localName = buf.subarray(local + 30, local + 30 + buf.readUInt16LE(local + 26));
+      if (!localName.equals(nameBytes)) throw damaged();
+      const start = local + 30 + localName.length + buf.readUInt16LE(local + 28);
       const raw = buf.subarray(start, start + compressed);
       const data = method === 8 ? zlib.inflateRawSync(raw) : method === 0 ? raw : null;
-      if (!data || data.length !== size) throw new LauncherError('the archive is damaged.');
+      if (!data || data.length !== size) throw damaged();
       return data;
     };
-    yield { name, file: !name.endsWith('/'), read };
+    yield { name, file, read };
   }
 }
 
@@ -169,6 +197,8 @@ async function ensure({ version, checksums, platform, arch, env, cacheDir, fetch
   const target = releaseTarget(platform, arch);
   const exe = platform === 'win32' ? '.exe' : '';
   const dir = path.join(cacheDir, version, target);
+  // The cache is the user's own files, trusted like the rest of their home folder: later runs
+  // start it without re-checking, as anything able to write there could change what runs anyway.
   const complete = () => BINARIES.every((bin) => fs.existsSync(path.join(dir, bin + exe)));
   if (complete()) return dir;
 
