@@ -3191,10 +3191,23 @@ mod tests {
         assert_eq!(parent["status"], "completed");
         assert!(parent["failedTabCleanupWarning"].is_null());
     }
+
+    #[tokio::test]
+    async fn failed_sweep_mixed_journal_closes_only_failed_owned_pages() {
+        let (candidates, pages) = exercise_failed_sweep_journal(100).await;
+
+        assert_eq!(candidates, [2, 2]);
+        assert_eq!(pages, ["PUBLIC-user-page"]);
+    }
+
     /// S6 measurement: `cargo test --lib failed_sweep_large_journal_timing -- --ignored --nocapture`.
     #[tokio::test]
     #[ignore = "timing measurement"]
     async fn failed_sweep_large_journal_timing() {
+        let _ = exercise_failed_sweep_journal(1_200).await;
+    }
+
+    async fn exercise_failed_sweep_journal(record_count: usize) -> ([usize; 2], Vec<String>) {
         let home = tempfile::tempdir().unwrap();
         let store = SessionStore::new(home.path().join(".oracle"));
         let journal = TargetJournal::open(&store).unwrap();
@@ -3216,7 +3229,7 @@ mod tests {
         let mut children = vec![json!({"childId":template_child})];
         let mut targets = vec!["PUBLIC-failed-target".to_owned()];
         let started = Instant::now();
-        for index in 0..1_200 {
+        for index in 0..record_count {
             let allocation = Uuid::new_v4().to_string();
             let mut record = base.clone();
             record["creator"]["allocationId"] = json!(allocation);
@@ -3252,7 +3265,7 @@ mod tests {
             }
             atomic_json(&directory.join(format!("{allocation}.json")), &record).unwrap();
         }
-        eprintln!("built 1,200 records in {:?}", started.elapsed());
+        eprintln!("built {record_count} records in {:?}", started.elapsed());
         store
             .update(&parent, |_| {
                 Ok(Some(
@@ -3313,6 +3326,7 @@ mod tests {
                 .await
                 .unwrap();
             }
+            pages
         });
         let sweep = Instant::now();
         let closed = close_failed_targets(
@@ -3349,7 +3363,7 @@ mod tests {
         cdp.disconnect_and_wait(Duration::from_secs(1))
             .await
             .unwrap();
-        worker.await.unwrap();
+        ([backstop.len(), scoped.len()], worker.await.unwrap())
     }
     /// Fake browser listing `pages`; it never answers attachment to a page named `*stall*`.
     async fn serve_pages<S>(
