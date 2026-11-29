@@ -475,9 +475,16 @@ pub(crate) async fn native_cases(page: &Cdp) -> Result<()> {
 }
 
 /// The selector list a script assigns to `const <name>`, with any `:is(...)` wrapper removed.
+/// The script must declare `<name>` once, so the copy compared is the one in use.
 fn selector_list<'a>(script: &'a str, name: &str) -> &'a str {
+    let needle = format!("const {name} = '");
+    assert_eq!(
+        script.matches(&needle).count(),
+        1,
+        "expected one `{needle}`"
+    );
     let value = script
-        .split(&format!("const {name} = '"))
+        .split(&needle)
         .nth(1)
         .and_then(|rest| rest.split("';").next())
         .unwrap_or_default();
@@ -509,12 +516,23 @@ fn notice_readers_share_the_message_selectors() {
             );
         }
     }
-    let rootless =
-        "const roots = node.matches(reply) ? Array.from(node.querySelectorAll(answer)) : [];";
-    for source in [UI_WARNINGS, crate::browser_health::GUARD] {
-        assert!(
-            source.contains(rootless),
-            "a notice reader dropped the rootless-message rule"
-        );
+    // The 2 notice readers also share the notice boxes and the rule that a reply with no answer
+    // root counts whole as conversation.
+    let guard = crate::browser_health::GUARD;
+    assert_eq!(
+        selector_list(guard, "ui"),
+        selector_list(UI_WARNINGS, "ui"),
+        "browser-scripts/health-guard.js `ui` differs from ui-warnings.js"
+    );
+    for rule in [
+        "const roots = node.matches(reply) ? Array.from(node.querySelectorAll(answer)) : [];",
+        "return roots.length ? roots : [node];",
+    ] {
+        for (script, source) in [("ui-warnings.js", UI_WARNINGS), ("health-guard.js", guard)] {
+            assert!(
+                source.contains(rule),
+                "browser-scripts/{script} dropped the rootless-message rule `{rule}`"
+            );
+        }
     }
 }
