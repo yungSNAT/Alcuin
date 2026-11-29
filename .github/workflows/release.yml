@@ -269,6 +269,8 @@ jobs:
           version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
           # The checked-in manifest is private, so npm publish from a checkout refuses it.
           jq -e '.private == true' npm/alcuin/package.json
+          tag=false
+          if [ "$GITHUB_EVENT_NAME" = push ] && [[ "$GITHUB_REF" == refs/tags/* ]]; then tag=true; fi
           cat dist/*.sha256 | jq -Rn '[inputs | capture("^(?<sum>[0-9a-f]{64}) [ *]alcuin-(?<target>.+)\\.(tar\\.gz|zip)$") | {(.target): .sum}] | add' > npm/alcuin/checksums.json
           jq -e 'length == 4' npm/alcuin/checksums.json
           cp LICENSE NOTICE npm/alcuin/
@@ -278,7 +280,8 @@ jobs:
           npm pkg delete private
           npm pack --pack-destination "$RUNNER_TEMP/npm"
           cd "$RUNNER_TEMP/npm"
-          tar -xzOf "alcuin-$version.tgz" package/package.json | jq -e --arg v "$version" '.version == $v and (has("private") | not)'
+          # Only a tag's package can be published: a manual or pull request run's checksums match no release.
+          tar -xzOf "alcuin-$version.tgz" package/package.json | jq -e --arg v "$version" --argjson tag "$tag" '.version == $v and (.private == true) != $tag'
           sha256sum "alcuin-$version.tgz" > "alcuin-$version.tgz.sha256"
       - name: Smoke-test the packed launcher
         run: |
