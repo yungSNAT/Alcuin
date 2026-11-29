@@ -961,6 +961,55 @@ fn fixture() -> (
         creator,
     )
 }
+
+#[tokio::test]
+async fn historical_completion_stays_pending_without_uncontested_authority() {
+    let (home, store, saved, mut snapshot, creator) = fixture();
+    let id = saved["id"].as_str().unwrap();
+    let journal = TargetJournal::open(&store).unwrap();
+    let record = journal.read(&creator["allocationId"]).unwrap();
+    let cancel = CancellationToken::new();
+
+    snapshot.tab["completionConfirmed"] = json!(false);
+    assert!(
+        complete_owned(&store, id, &snapshot, &cancel)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    snapshot.tab["completionConfirmed"] = json!(true);
+    assert!(eligible(&saved, &snapshot).unwrap().is_some());
+
+    let controller = store
+        .create(
+            json!({"prompt":"PUBLIC live controller"}),
+            home.path(),
+            None,
+        )
+        .unwrap();
+    let controller_id = controller["id"].as_str().unwrap();
+    let live = store
+        .update(controller_id, |_| {
+            Ok(Some(json!({"browser":{"runtime":{
+                "chromeHost":snapshot.endpoint.host,
+                "chromePort":snapshot.endpoint.port,
+                "chromeTargetId":snapshot.tab["targetId"],
+                "controllerPid":std::process::id()
+            }}})))
+        })
+        .unwrap();
+
+    assert!(
+        complete_owned(&store, id, &snapshot, &cancel)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(store.stored_for_update(id).unwrap(), saved);
+    assert_eq!(store.stored_for_update(controller_id).unwrap(), live);
+    assert_eq!(journal.read(&creator["allocationId"]).unwrap(), record);
+}
+
 /// The page may hold a whole-looking reply, but a saved partial stays as it was saved.
 #[tokio::test]
 async fn a_harvest_never_rewrites_a_saved_partial() {
