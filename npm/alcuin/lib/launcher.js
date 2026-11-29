@@ -33,15 +33,23 @@ function releaseTarget(platform, arch) {
   return target;
 }
 
-// A relative value is ignored, as the XDG specification says: it would let the working folder
-// supply what runs.
+// A relative value is ignored, as the XDG specification says, and a relative home folder (HOME=
+// or HOME=.) stops the run when it is used: either would let the working folder supply what runs.
 function cacheRoot(env, platform, home) {
   const absolute = (value) => (value && path.isAbsolute(value) ? value : undefined);
+  const underHome = (variables, ...parts) => {
+    if (!absolute(home)) throw new LauncherError(`the home folder is not an absolute path; set ${variables} to one.`);
+    return path.join(home, ...parts);
+  };
   if (platform === 'win32') {
-    return path.join(absolute(env.LOCALAPPDATA) ?? path.join(home, 'AppData', 'Local'), 'alcuin', 'npm');
+    return path.join(
+      absolute(env.LOCALAPPDATA) ?? underHome('USERPROFILE or LOCALAPPDATA', 'AppData', 'Local'),
+      'alcuin',
+      'npm',
+    );
   }
-  if (platform === 'darwin') return path.join(home, 'Library', 'Caches', 'alcuin', 'npm');
-  return path.join(absolute(env.XDG_CACHE_HOME) ?? path.join(home, '.cache'), 'alcuin', 'npm');
+  if (platform === 'darwin') return path.join(underHome('HOME', 'Library', 'Caches'), 'alcuin', 'npm');
+  return path.join(absolute(env.XDG_CACHE_HOME) ?? underHome('HOME or XDG_CACHE_HOME', '.cache'), 'alcuin', 'npm');
 }
 
 // The archive's checksum comes from this package, so a mirror cannot change what runs; it must
