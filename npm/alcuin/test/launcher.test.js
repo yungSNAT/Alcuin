@@ -336,14 +336,16 @@ test('targets and cache folders follow the platform', () => {
 });
 
 // Runs bin/alcuin.js, and so main, against a cache holding a shell script in place of alcuin.
-function runCached(args) {
+function runCached(args, bin = 'alcuin.js') {
   const cache = fs.mkdtempSync(path.join(os.tmpdir(), 'alcuin-npm-'));
   const { version } = require('../package.json');
   const dir = path.join(cache, 'alcuin', 'npm', version, releaseTarget(process.platform, process.arch));
   fs.mkdirSync(dir, { recursive: true });
-  const script = '#!/bin/sh\nprintf "%s\\n" "$@"\n[ "$1" = pipe ] && kill -PIPE $$\nexit 7\n';
-  for (const bin of ['alcuin', 'alcuin-mcp']) fs.writeFileSync(path.join(dir, bin), script, { mode: 0o755 });
-  return spawnSync(process.execPath, [path.join(__dirname, '..', 'bin', 'alcuin.js'), ...args], {
+  const script = '#!/bin/sh\nprintf "%s\\n" "$@"\n[ "$1" = pipe ] && kill -PIPE $$\n[ "$1" = term ] && kill -TERM $$\nexit 7\n';
+  fs.writeFileSync(path.join(dir, 'alcuin'), script, { mode: 0o755 });
+  // An interpreter that is not there fails to start as a glibc build does on musl (ENOENT).
+  fs.writeFileSync(path.join(dir, 'alcuin-mcp'), '#!/nonexistent/sh\n', { mode: 0o755 });
+  return spawnSync(process.execPath, [path.join(__dirname, '..', 'bin', bin), ...args], {
     env: { ...process.env, XDG_CACHE_HOME: cache },
     encoding: 'utf8',
   });
@@ -358,4 +360,17 @@ test('main passes the arguments and exit status through', { skip: process.platfo
 test('main ends with 128 plus the signal that ended the binary, even one Node ignores', { skip: process.platform !== 'linux' }, () => {
   const run = runCached(['pipe']);
   assert.equal(run.status, 128 + os.constants.signals.SIGPIPE);
+});
+
+test('main dies of the signal that ended the binary when Node would die of it', { skip: process.platform !== 'linux' }, () => {
+  for (let i = 0; i < 20; i++) {
+    const run = runCached(['term']);
+    assert.deepEqual([run.status, run.signal], [null, 'SIGTERM']);
+  }
+});
+
+test('a binary that cannot start on Linux names the glibc it needs', { skip: process.platform !== 'linux' }, () => {
+  const run = runCached([], 'alcuin-mcp.js');
+  assert.equal(run.status, 1);
+  assert.match(run.stderr, /could not start alcuin-mcp \(.*ENOENT\); the Linux releases need glibc 2\.39 or later\./);
 });
