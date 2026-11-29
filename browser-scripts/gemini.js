@@ -1,5 +1,5 @@
 (cfg) => { // NOSONAR: the file is one function expression, which Rust calls through CDP
-  if (window !== window.top || location.origin !== 'https://gemini.google.com' || !/^\/app(?:\/|$)/.test(location.pathname))
+  if (window !== window.top || location.origin !== 'https://gemini.google.com' || !/^(?:\/u\/\d+)?\/app(?:\/|$)/.test(location.pathname))
     throw Error('Gemini app origin and top-level document are required');
 
   const visible = el => el.getClientRects().length > 0 && getComputedStyle(el).visibility === 'visible';
@@ -15,7 +15,8 @@
       buttons(/^(?:Temporary chat is on|You.re in a temporary chat)$/i, el).length === 1) ||
     all('temporary-chat-header,.temporary-chat-header,[data-test-id=temporary-chat-header]')
       .some(el => !el.closest('model-response,user-query,nav,[role=navigation]'));
-  const originApp = location.pathname === '/app' || location.pathname === '/app/';
+  // A signed-in account other than the first opens at /u/<n>/app.
+  const originApp = /^(?:\/u\/\d+)?\/app\/?$/.test(location.pathname);
   if (cfg.action === 'entry') {
     if (privateActive()) return 'active';
     if (!originApp) throw Error('Gemini did not open a new chat');
@@ -69,6 +70,34 @@
   const modeRows = 'gem-menu-item[data-mode-id]';
   const downgrade = () => all('[role=alert],mat-snack-bar-container,.usage-limit-banner')
     .some(el => /(?:usage limit|switch(?:ed|ing) to|try again later|upgrade to)/i.test(label(el)));
+
+  // Gemini's Copy writes the answer as Markdown, which innerText loses (list numbers, link
+  // URLs, code fences). Stub both clipboard routes for that one click, so the user's clipboard
+  // is untouched, and keep the result for this dispatch and rendering so later polls reuse it.
+  const copied = (content, button) => {
+    const html = content.innerHTML;
+    const saved = window.__alcuinGeminiCopy;
+    if (saved?.id === cfg.id && saved.html === html) return saved.text;
+    let text = null;
+    const clipboard = navigator.clipboard;
+    const writeText = clipboard?.writeText;
+    const exec = document.execCommand;
+    if (clipboard) clipboard.writeText = value => { text = String(value); return Promise.resolve(); };
+    document.execCommand = function (command, ...rest) {
+      if (String(command).toLowerCase() !== 'copy') return exec.call(this, command, ...rest);
+      const field = document.activeElement;
+      text = field instanceof HTMLTextAreaElement ? field.value : String(getSelection());
+      return true;
+    };
+    try {
+      button.click();
+    } finally {
+      if (clipboard) clipboard.writeText = writeText;
+      document.execCommand = exec;
+    }
+    window.__alcuinGeminiCopy = {id: cfg.id, html, text};
+    return text;
+  };
 
   switch (cfg.action) {
     case 'open-picker': {
@@ -162,7 +191,7 @@
       const actual = lines.length ? lines.map(readText).join('\n') : readText(source);
       if (actual.trim() !== expected)
         throw Error('Gemini rendered a different submitted prompt');
-      const text = content.innerText.trim();
+      const text = (copied(content, copy) ?? content.innerText).trim();
       if (!text) return null;
       if (!neonHigh()) throw Error('Gemini 4 Neon with High thinking is no longer selected');
       return {kind:'gemini-temporary-answer', id:cfg.id, temporaryChat:true, model:bound.model, thinking:bound.thinking, text};
