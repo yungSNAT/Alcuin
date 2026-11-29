@@ -1432,6 +1432,7 @@ async fn native_completion_requires_its_recorded_admission_directory() {
             })))
         })
         .unwrap();
+    assert!(saved["browser"]["runtime"].get("profileDir").is_none());
     assert!(eligible(&saved, &snapshot).unwrap().is_some());
     let journal = TargetJournal::open(&store).unwrap();
     let record = journal.read(&creator["allocationId"]).unwrap();

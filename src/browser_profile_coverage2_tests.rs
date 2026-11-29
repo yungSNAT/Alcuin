@@ -93,9 +93,9 @@ async fn cancellation_after_promotion_releases_admission_or_reports_unsettled_cl
                     .await
                     .err()
                     .expect("a cancelled delivery must not grant admission");
-                failed_releases().retain(|(path, _)| path != registry.path());
 
                 if let Some(malformed) = malformed {
+                    failed_releases().retain(|(path, _)| path != registry.path());
                     assert!(
                         error.downcast_ref::<UnsettledAdmission>().is_some(),
                         "{error:#}"
@@ -109,6 +109,11 @@ async fn cancellation_after_promotion_releases_admission_or_reports_unsettled_cl
                     assert_eq!(fs::read_to_string(path).unwrap(), malformed);
                 } else {
                     assert!(error.downcast_ref::<UnsettledAdmission>().is_none(), "{error:#}");
+                    assert!(
+                        failed_releases()
+                            .iter()
+                            .all(|(path, _)| path != registry.path())
+                    );
                     assert_eq!(error.to_string(), "Browser admission was cancelled");
                     assert_eq!(registry.records().unwrap()["leases"], json!([]));
                 }
