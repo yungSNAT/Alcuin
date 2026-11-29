@@ -7,6 +7,11 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 const PROMPT: &str = "PUBLIC Gemini owned runner request";
 const ANSWER: &str = "PUBLIC original Gemini runner answer";
+/// The rendered answer for the copy cases, whose innerText loses its list numbers, link
+/// URL and code fence, and the Markdown the stand-in's Copy button writes for it.
+const RENDERED: &str = r#"<ol start="3"><li>PUBLIC first</li><li>PUBLIC <a href="https://example.com/a">link</a></li></ol><pre><code class="language-rust">let x = 1;</code></pre>"#;
+const MARKDOWN: &str =
+    "3. PUBLIC first\n4. PUBLIC [link](https://example.com/a)\n\n```rust\nlet x = 1;\n```";
 
 /// A public stand-in for gemini.google.com/app. "late" renders Temporary Chat, its
 /// pressed state and the Send button after a delay; "active" opens in Temporary Chat.
@@ -15,9 +20,12 @@ const ANSWER: &str = "PUBLIC original Gemini runner answer";
 /// only by a text-free `<mat-icon fonticon="lock">` (Angular Material renders `fontIcon`
 /// as an attribute), "after-send" leaves Temporary Chat once Send is clicked, "no-send"
 /// disables Send once the dispatch is journalled and "nav-fail" fails navigation and
-/// "no-answer" never returns a response.
+/// "no-answer" never returns a response. "account" opens at the signed-in /u/1/app address.
+/// "copy-text" and "copy-command" render RENDERED and write MARKDOWN from Copy, through
+/// navigator.clipboard.writeText and a selected textarea with execCommand('copy'); a second
+/// Copy click writes different text.
 fn document(case: &str) -> String {
-    let config = json!({"case":case,"answer":ANSWER});
+    let config = json!({"case":case,"answer":ANSWER,"rendered":RENDERED,"markdown":MARKDOWN});
     format!(
         r#"<!doctype html><meta http-equiv='Content-Security-Policy' content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'none'; form-action 'none'"><style>button,gem-menu-item{{min-width:40px;min-height:24px;display:inline-block}}</style>
 <header><button aria-label="Temporary chat">Temporary chat</button></header>
@@ -27,6 +35,7 @@ fn document(case: &str) -> String {
 <script>
 const cfg={config};
 const header=document.querySelector('header'),temporary=document.querySelector('header button'),picker=document.querySelector('button[aria-label^="Open mode picker"]'),menu=document.querySelector('#menu'),editor=document.querySelector('.ql-editor'),sendButton=document.querySelector('button[aria-label="Send message"]');
+if(cfg.case==='account')history.replaceState(null,'','/u/1/app');
 const press=()=>temporary.setAttribute('aria-pressed','true');
 temporary.onclick=()=>cfg.case==='late'?setTimeout(press,100):press();
 if(cfg.case==='active')press();
@@ -43,13 +52,20 @@ document.body.append(user);
 if(cfg.case==='no-answer')return;
 const answer=document.createElement('model-response');answer.innerHTML='<message-content><div class="markdown"></div></message-content><button aria-label="Copy response">Copy</button>';
 answer.querySelector('.markdown').textContent=cfg.answer;document.body.append(answer);
+if(cfg.case.startsWith('copy-')){{answer.querySelector('.markdown').innerHTML=cfg.rendered;let copies=0;
+answer.querySelector('button').onclick=()=>{{const text=++copies===1?cfg.markdown:'PUBLIC second Copy';
+if(cfg.case==='copy-text')return navigator.clipboard.writeText(text);
+const field=document.createElement('textarea');field.value=text;document.body.append(field);field.focus();field.select();document.execCommand('copy');field.remove();}};}}
 if(cfg.case==='after-send')temporary.setAttribute('aria-pressed','false');}};
 </script>"#
     )
 }
 
 fn refused(case: &str) -> bool {
-    !matches!(case, "" | "late" | "active")
+    !matches!(
+        case,
+        "" | "late" | "active" | "account" | "copy-text" | "copy-command"
+    )
 }
 
 /// Runs in the disposable native privacy fixture: production Rust and JS drive a
@@ -69,6 +85,9 @@ pub(crate) async fn native_cases(browser: &Cdp, endpoint: &AttachmentEndpoint) -
         "no-send",
         "nav-fail",
         "no-answer",
+        "account",
+        "copy-text",
+        "copy-command",
     ] {
         let home = tempfile::tempdir()?;
         let mut prepared = prepare_parent(
@@ -266,10 +285,15 @@ pub(crate) async fn native_cases(browser: &Cdp, endpoint: &AttachmentEndpoint) -
                     && parent["options"] == original_options,
                 "Public parent completion or original options changed"
             );
+            let answer = if case.starts_with("copy-") {
+                MARKDOWN
+            } else {
+                ANSWER
+            };
+            let capture = String::from_utf8(captured(store, parent_id)?)?;
             anyhow::ensure!(
-                String::from_utf8(captured(store, parent_id)?)? == ANSWER
-                    && fs::read_to_string(&prepared.output)?.contains(ANSWER),
-                "Public capture/output lost the Gemini answer"
+                capture == answer && fs::read_to_string(&prepared.output)?.contains(answer),
+                "Public capture/output lost the Gemini answer: {capture:?}"
             );
             anyhow::ensure!(
                 sends.load(Ordering::SeqCst) == 1 && documents.load(Ordering::SeqCst) == 1,
