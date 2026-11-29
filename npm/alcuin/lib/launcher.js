@@ -203,25 +203,45 @@ function extract(buf, target) {
 }
 
 const MAX_ARCHIVE = 256 * 1024 * 1024;
+const STALL_MS = 60 * 1000;
 
-async function download(url, fetchImpl) {
+// The cap counts the bytes read, as a response may declare no length; a download that sends
+// nothing for stallMs is abandoned, before or after its headers.
+async function download(url, fetchImpl, stallMs = STALL_MS) {
   console.error(`alcuin npm launcher: downloading ${url}`);
+  const controller = new AbortController();
+  let timer;
+  const wait = () => {
+    clearTimeout(timer);
+    timer = setTimeout(() => controller.abort(new Error(`no data for ${stallMs / 1000} s`)), stallMs);
+  };
   try {
-    const response = await fetchImpl(url);
+    wait();
+    const response = await fetchImpl(url, { signal: controller.signal });
     if (!response.ok) throw new Error(`HTTP ${response.status}`);
     const length = Number(response.headers.get('content-length'));
     if (length > MAX_ARCHIVE) throw new Error(`${length} bytes is more than ${MAX_ARCHIVE}`);
-    return Buffer.from(await response.arrayBuffer());
+    const chunks = [];
+    let total = 0;
+    for await (const chunk of response.body) {
+      wait();
+      total += chunk.length;
+      if (total > MAX_ARCHIVE) throw new Error(`more than ${MAX_ARCHIVE} bytes`);
+      chunks.push(chunk);
+    }
+    return Buffer.concat(chunks);
   } catch (error) {
     // fetch keeps the network failure's reason (ENOTFOUND, ECONNREFUSED) in its cause.
     const reason = error.cause?.code ?? error.cause?.message ?? error.message;
     throw new LauncherError(`could not download ${url} (${reason}); nothing was run.`);
+  } finally {
+    clearTimeout(timer);
   }
 }
 
 // Returns the cache folder holding both binaries for this release and platform, downloading and
 // checking them first if it is not complete.
-async function ensure({ version, checksums, platform, arch, glibc, env, cacheDir, fetch: fetchImpl }) {
+async function ensure({ version, checksums, platform, arch, glibc, env, cacheDir, fetch: fetchImpl, stallMs }) {
   const target = releaseTarget(platform, arch);
   const exe = platform === 'win32' ? '.exe' : '';
   const dir = path.join(cacheDir, version, target);
@@ -243,7 +263,7 @@ async function ensure({ version, checksums, platform, arch, glibc, env, cacheDir
     throw new LauncherError(`this package has no checksum for ${target}; install alcuin-${version}.tgz from a GitHub release.`);
   }
   const archive = `alcuin-${target}${exe ? '.zip' : '.tar.gz'}`;
-  const buf = await download(`${downloadBase(env, version)}/${archive}`, fetchImpl);
+  const buf = await download(`${downloadBase(env, version)}/${archive}`, fetchImpl, stallMs);
   const actual = crypto.createHash('sha256').update(buf).digest('hex');
   if (actual !== expected) {
     throw new LauncherError(`checksum mismatch for ${archive} (expected ${expected}, got ${actual}); nothing was run.`);
@@ -294,6 +314,7 @@ function readChecksums() {
 
 // The bin entry point: exits with the binary's status, or 1 with a message.
 async function main(bin) {
+  let stage = 'run';
   try {
     const { version } = require('../package.json');
     const dir = await ensure({
@@ -314,6 +335,7 @@ async function main(bin) {
     let child;
     process.on('SIGINT', () => {});
     for (const signal of ['SIGTERM', 'SIGHUP']) process.on(signal, () => child.kill(signal));
+    stage = 'start';
     child = spawn(path.join(dir, bin + (process.platform === 'win32' ? '.exe' : '')), process.argv.slice(2), {
       stdio: 'inherit',
     });
@@ -338,7 +360,9 @@ async function main(bin) {
   } catch (error) {
     // spawn throws some start failures (EFTYPE on Windows) instead of emitting them, and
     // os.homedir throws when there is no home folder.
-    const message = error instanceof LauncherError ? error.message : `could not start ${bin} (${error.message}).`;
+    // Only the first line: a failed require adds its require stack.
+    const message =
+      error instanceof LauncherError ? error.message : `could not ${stage} ${bin} (${error.message.split('\n')[0]}).`;
     console.error(`alcuin npm launcher: ${message}`);
     process.exit(1);
   }
