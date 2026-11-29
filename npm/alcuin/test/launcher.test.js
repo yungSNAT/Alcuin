@@ -19,7 +19,8 @@ const LINUX = 'x86_64-unknown-linux-gnu';
 const WINDOWS = 'x86_64-pc-windows-msvc';
 // Windows home and LocalAppData folders, so the win32 cache rules see Windows paths on any host.
 const WH = 'C:\\Users\\x';
-const WL = 'C:\\Users\\x\\AppData\\Local';
+// Not under WH, so a LOCALAPPDATA result cannot pass for the home fallback.
+const WL = 'D:\\Cache';
 
 // A ustar archive, gzipped, of [name, contents, type] entries.
 function tarGz(entries) {
@@ -98,12 +99,7 @@ function fakeFetch(body) {
   const calls = [];
   const fetch = async (url) => {
     calls.push(url);
-    return {
-      ok: true,
-      status: 200,
-      headers: new Headers({ 'content-length': String(body.length) }),
-      arrayBuffer: async () => body.buffer.slice(body.byteOffset, body.byteOffset + body.length),
-    };
+    return new Response(body, { headers: { 'content-length': String(body.length) } });
   };
   return { fetch, calls };
 }
@@ -332,6 +328,43 @@ test('ALCUIN_DOWNLOAD_URL must be HTTPS or on this machine', async () => {
   ]);
 });
 
+test('a download with no declared length is cut off once it passes 256 MiB', async (t) => {
+  t.mock.method(console, 'error', () => {});
+  const chunk = new Uint8Array(1024 * 1024);
+  let read = 0;
+  const endless = async () => ({
+    ok: true,
+    status: 200,
+    headers: new Headers(),
+    body: (function* () {
+      for (;;) {
+        read++;
+        yield chunk;
+      }
+    })(),
+  });
+  await assert.rejects(ensure(options({ fetch: endless })), /could not download .*\(more than 268435456 bytes\); nothing was run/);
+  assert.equal(read, 257);
+});
+
+test('a download that stops sending is abandoned, before or after its headers', async (t) => {
+  t.mock.method(console, 'error', () => {});
+  const stall = (signal) => new Promise((_, reject) => signal.addEventListener('abort', () => reject(signal.reason)));
+  const silent = async (url, { signal }) => stall(signal);
+  const stalled = async (url, { signal }) => ({
+    ok: true,
+    status: 200,
+    headers: new Headers(),
+    body: (async function* () {
+      yield new Uint8Array(1);
+      await stall(signal);
+    })(),
+  });
+  for (const fetch of [silent, stalled]) {
+    await assert.rejects(ensure(options({ fetch, stallMs: 20 })), /could not download .*\(no data for 0\.02 s\); nothing was run/);
+  }
+});
+
 test('targets and cache folders follow the platform', () => {
   assert.equal(releaseTarget('linux', 'arm64'), 'aarch64-unknown-linux-gnu');
   assert.equal(releaseTarget('darwin', 'arm64'), 'aarch64-apple-darwin');
@@ -353,12 +386,13 @@ test('a relative cache variable is ignored, as the XDG specification says', () =
 
 test('on Windows a cache folder needs a drive or a network share, not only a leading slash', () => {
   // \foo resolves on the working folder's drive, where a planted cache would run unchecked.
-  for (const rootRelative of ['\\foo', '/foo']) {
+  // C:foo is relative to drive C's working folder, and \\server names no share.
+  for (const rootRelative of ['\\foo', '/foo', 'C:foo', '\\\\server']) {
     assert.equal(cacheRoot({ LOCALAPPDATA: rootRelative }, 'win32', WH), path.join(WH, 'AppData', 'Local', 'alcuin', 'npm'));
     assert.throws(() => cacheRoot({}, 'win32', rootRelative), /not an absolute path; set USERPROFILE or LOCALAPPDATA/);
     assert.throws(() => cacheRoot({ LOCALAPPDATA: rootRelative }, 'win32', rootRelative), /set USERPROFILE or LOCALAPPDATA/);
   }
-  for (const root of ['C:\\Users\\x', '\\\\server\\share\\x']) {
+  for (const root of ['C:\\Users\\x', '\\\\server\\share\\x', '\\\\?\\C:\\']) {
     assert.equal(cacheRoot({ LOCALAPPDATA: root }, 'win32', '.'), path.join(root, 'alcuin', 'npm'));
     assert.equal(cacheRoot({}, 'win32', root), path.join(root, 'AppData', 'Local', 'alcuin', 'npm'));
   }
@@ -392,10 +426,9 @@ test('a package.json that cannot be read ends with the launcher message, not a s
     fs.copyFileSync(path.join(__dirname, '..', file), path.join(pkg, file));
   }
   const run = spawnSync(process.execPath, [path.join(pkg, 'bin', 'alcuin.js')], { cwd: pkg, encoding: 'utf8' });
-  // The message ends with Node's require stack, but no JavaScript stack trace follows it.
+  // One line: nothing was started, and Node's require stack and the JavaScript stack are left out.
   assert.equal(run.status, 1);
-  assert.match(run.stderr, /^alcuin npm launcher: could not start alcuin \(Cannot find module '\.\.\/package\.json'[^]*\)\.\n$/);
-  assert.doesNotMatch(run.stderr, /\n +at /);
+  assert.equal(run.stderr, "alcuin npm launcher: could not run alcuin (Cannot find module '../package.json').\n");
 });
 
 // Runs bin/alcuin.js, and so main, with `run` (spawnSync or spawn) against a cache holding a shell
