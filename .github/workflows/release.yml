@@ -240,10 +240,35 @@ jobs:
           merge-multiple: true
       - name: Test the launcher
         run: node --test npm/alcuin/test/launcher.test.js
+      - name: Unpack every build archive with the launcher
+        # The binaries the launcher's own readers take out of each archive must match what tar and
+        # unzip take out, so a macOS or Windows archive form they misread fails here, not for a user.
+        run: |
+          set -euo pipefail
+          count=0
+          for archive in dist/alcuin-*-*.tar.gz dist/alcuin-*-*.zip; do
+            count=$((count + 1))
+            target=$(basename "$archive")
+            target=${target#alcuin-}
+            target=${target%.tar.gz}
+            target=${target%.zip}
+            out="$RUNNER_TEMP/unpacked/$target"
+            mkdir -p "$out"
+            node -e 'const fs = require("node:fs"); const { extract } = require("./npm/alcuin/lib/launcher.js"); const [archive, target, out] = process.argv.slice(1); for (const [bin, data] of Object.entries(extract(fs.readFileSync(archive), target))) fs.writeFileSync(`${out}/${bin}`, data);' "$archive" "$target" "$out"
+            for bin in alcuin alcuin-mcp; do
+              case "$archive" in
+                *.zip) unzip -p "$archive" "alcuin-$target/$bin.exe" ;;
+                *) tar -xzOf "$archive" "alcuin-$target/$bin" ;;
+              esac | cmp - "$out/$bin"
+            done
+          done
+          test "$count" = 4
       - name: Pack the launcher
         run: |
           set -euo pipefail
           version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
+          # The checked-in manifest is private, so npm publish from a checkout refuses it.
+          jq -e '.private == true' npm/alcuin/package.json
           cat dist/*.sha256 | jq -Rn '[inputs | capture("^(?<sum>[0-9a-f]{64}) [ *]alcuin-(?<target>.+)\\.(tar\\.gz|zip)$") | {(.target): .sum}] | add' > npm/alcuin/checksums.json
           jq -e 'length == 4' npm/alcuin/checksums.json
           cp LICENSE NOTICE npm/alcuin/
@@ -252,6 +277,7 @@ jobs:
           npm pkg set version="$version"
           npm pack --pack-destination "$RUNNER_TEMP/npm"
           cd "$RUNNER_TEMP/npm"
+          tar -xzOf "alcuin-$version.tgz" package/package.json | jq -e --arg v "$version" '.version == $v and (has("private") | not)'
           sha256sum "alcuin-$version.tgz" > "alcuin-$version.tgz.sha256"
       - name: Smoke-test the packed launcher
         run: |
@@ -265,6 +291,15 @@ jobs:
           for _ in $(seq 30); do curl -fsS -o /dev/null "$ALCUIN_DOWNLOAD_URL/" && break; sleep 1; done
           reported=$("$RUNNER_TEMP/global/bin/alcuin" --version)
           test "$reported" = "$version" || { echo "::error::alcuin --version printed ${reported}"; exit 1; }
+          # Arguments and the binary's own non-zero status pass through the launcher.
+          status=0
+          "$RUNNER_TEMP/global/bin/alcuin" --no-such-flag 2> /dev/null || status=$?
+          expected=0
+          "$XDG_CACHE_HOME/alcuin/npm/$version/x86_64-unknown-linux-gnu/alcuin" --no-such-flag 2> /dev/null || expected=$?
+          if [ "$expected" -eq 0 ] || [ "$status" -ne "$expected" ]; then
+            echo "::error::alcuin --no-such-flag exited ${status} through the launcher and ${expected} directly"
+            exit 1
+          fi
           # The second run starts alcuin-mcp from the cache, with the server gone.
           kill "$server"
           printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"smoke","version":"0"}}}' > "$RUNNER_TEMP/mcp-in.jsonl"
