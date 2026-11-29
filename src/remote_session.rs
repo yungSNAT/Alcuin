@@ -89,7 +89,7 @@ fn prepare_with_base(
     // The host opens ChatGPT only (remote_driver builds its options without a provider).
     anyhow::ensure!(
         request.options["browserProvider"].is_null(),
-        "--browser-provider {} cannot be sent to a remote browser host, which opens ChatGPT only. Nothing was sent. Drop --browser-provider, or run without a remote host (no --remote-host, ORACLE_REMOTE_HOST or remoteHost under browser in your user config).",
+        "--browser-provider {} cannot be sent to a remote browser host, which opens ChatGPT only. Nothing was sent. Run without a remote host (no --remote-host, ORACLE_REMOTE_HOST or remoteHost under browser in your user config), or start a new run without --browser-provider.",
         request.options["browserProvider"]
             .as_str()
             .unwrap_or_default()

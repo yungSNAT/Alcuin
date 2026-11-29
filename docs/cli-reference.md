@@ -92,7 +92,7 @@ A bare argument is the prompt, as `-p` gives it.
 | `--browser-end-marker` | Ask for a line unique to the run and save an answer without it as `partial` |
 | `--browser-archive <mode>` | Archive the ChatGPT conversation once the answer is saved: `auto`, `always` or `never` |
 | `--browser-fallback <provider>` | `gemini` or `grok` allows one alternate browser attempt after a qualifying ChatGPT failure. `none` disables the switch. It never fires on a remote host ([Remote](remote.md)) |
-| `--browser-provider <provider>` | `chatgpt` is the default. `gemini` and `grok` open the selected provider directly for a new text prompt, and `alcuin restart` keeps the choice. A remote host refuses them |
+| `--browser-provider <provider>` | `chatgpt` is the default. `gemini` and `grok` open the selected provider directly for a new text prompt, and `alcuin restart` keeps the choice. A remote run refuses them ([Remote](remote.md)) |
 | `--chatgpt-url <url>` | Open another ChatGPT address, such as a project's |
 | `--browser-tab <ref>` | Reuse an open ChatGPT tab: `current`, a target ID, a URL or part of its title |
 | `--browser-attach-running` | Use a browser already running with remote debugging (127.0.0.1:9222 unless `--remote-chrome` says otherwise) |
