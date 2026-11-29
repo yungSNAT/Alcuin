@@ -58,7 +58,7 @@
     .filter(el => pattern.test(label(el)) || pattern.test(el.innerText || '')));
   const available = el => el && !el.disabled && el.getAttribute('aria-disabled') !== 'true' &&
     !/\b(?:upgrade|locked)\b/i.test(label(el)) &&
-    // The live page draws a lock as <mat-icon fonticon="lock"> with no text.
+    // Angular Material renders fontIcon="lock" as an attribute with no text.
     !all('mat-icon,[role=img]', el).some(icon => [icon.getAttribute('fonticon'), icon.textContent]
       .some(name => /^lock(?:_outline)?$/.test((name || '').trim())));
   const bound = window.__alcuinGemini;

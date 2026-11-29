@@ -12,9 +12,10 @@ const ANSWER: &str = "PUBLIC original Gemini runner answer";
 /// pressed state and the Send button after a delay; "active" opens in Temporary Chat.
 /// Each other case breaks one guarantee: "focus" leaves Temporary Chat when the composer
 /// takes focus, "no-high" offers only a locked High level, "lock-icon" marks High locked
-/// only by a text-free `<mat-icon fonticon="lock">`, as the live page does, "after-send"
-/// leaves Temporary Chat once Send is clicked, "no-send" disables Send once the dispatch is journalled and
-/// "nav-fail" fails navigation and "no-answer" never returns a response.
+/// only by a text-free `<mat-icon fonticon="lock">` (Angular Material renders `fontIcon`
+/// as an attribute), "after-send" leaves Temporary Chat once Send is clicked, "no-send"
+/// disables Send once the dispatch is journalled and "nav-fail" fails navigation and
+/// "no-answer" never returns a response.
 fn document(case: &str) -> String {
     let config = json!({"case":case,"answer":ANSWER});
     format!(
