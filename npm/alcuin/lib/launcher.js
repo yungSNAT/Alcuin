@@ -298,7 +298,9 @@ async function main(bin) {
     process.on('SIGINT', () => {});
     for (const signal of ['SIGTERM', 'SIGHUP']) process.on(signal, () => child.kill(signal));
     child.on('error', (error) => {
-      console.error(`alcuin npm launcher: could not start ${bin} (${error.message}).`);
+      // A cache filled on another system (a shared home) skips the glibc check in ensure.
+      const glibc = process.platform === 'linux' ? '; the Linux releases need glibc 2.39 or later' : '';
+      console.error(`alcuin npm launcher: could not start ${bin} (${error.message})${glibc}.`);
       process.exit(1);
     });
     child.on('exit', (code, signal) => {
