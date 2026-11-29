@@ -290,16 +290,20 @@ async function main(bin) {
       cacheDir: cacheRoot(process.env, process.platform, os.homedir()),
       fetch: globalThis.fetch,
     });
-    const child = spawn(path.join(dir, bin + (process.platform === 'win32' ? '.exe' : '')), process.argv.slice(2), {
-      stdio: 'inherit',
-    });
     // A terminal's Ctrl+C reaches the child too, so wait for it to exit instead of dying first. A
-    // SIGINT sent to the launcher's pid alone is not passed on; SIGTERM and SIGHUP are.
+    // SIGINT sent to the launcher's pid alone is not passed on; SIGTERM and SIGHUP are. The
+    // handlers go in before the spawn, in the same tick, so no signal falls between the two.
+    let child;
     process.on('SIGINT', () => {});
     for (const signal of ['SIGTERM', 'SIGHUP']) process.on(signal, () => child.kill(signal));
+    child = spawn(path.join(dir, bin + (process.platform === 'win32' ? '.exe' : '')), process.argv.slice(2), {
+      stdio: 'inherit',
+    });
     child.on('error', (error) => {
-      // A cache filled on another system (a shared home) skips the glibc check in ensure.
-      const glibc = process.platform === 'linux' ? '; the Linux releases need glibc 2.39 or later' : '';
+      // A cache filled on another system (a shared home) skips the glibc check in ensure: on musl
+      // the glibc loader is missing (ENOENT), whereas an older glibc's loader names the version.
+      const glibc =
+        process.platform === 'linux' && error.code === 'ENOENT' ? '; the Linux releases need glibc 2.39 or later' : '';
       console.error(`alcuin npm launcher: could not start ${bin} (${error.message})${glibc}.`);
       process.exit(1);
     });
