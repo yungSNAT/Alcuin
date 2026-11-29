@@ -301,9 +301,19 @@ impl DirectoryLock {
         Self::acquire_with(path, timeout, &mut |_| {})
     }
     pub(crate) fn acquire_until(path: &Path, deadline: Instant) -> Result<Self> {
+        Self::acquire_with_wait_until(path, deadline, deadline)
+    }
+    /// Limit retries on a busy lock separately from durable owner publication.
+    pub(crate) fn acquire_with_wait_until(
+        path: &Path,
+        wait_until: Instant,
+        deadline: Instant,
+    ) -> Result<Self> {
         Self::acquire_with_deadline(
             path,
-            deadline.saturating_duration_since(Instant::now()),
+            wait_until
+                .min(deadline)
+                .saturating_duration_since(Instant::now()),
             Some(deadline),
             &mut |_| {},
         )
@@ -713,6 +723,24 @@ mod lock_race_tests {
         let path = home.path().join("PUBLIC-expired.lock");
         assert!(DirectoryLock::acquire_until(&path, Instant::now()).is_err());
         assert!(!path.exists());
+    }
+    #[test]
+    fn expired_wait_still_allows_uncontended_owner_publication() {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("PUBLIC-no-wait.lock");
+        let wait_until = Instant::now();
+        let deadline = wait_until + Duration::from_secs(5);
+        let lock = DirectoryLock::acquire_with_wait_until(&path, wait_until, deadline).unwrap();
+        let error = DirectoryLock::acquire_with_wait_until(&path, wait_until, deadline)
+            .err()
+            .expect("Never acquire a second lock over the existing owner");
+        assert!(
+            error
+                .to_string()
+                .contains("Timed out waiting for Alcuin directory lock")
+        );
+        lock.require_owned().unwrap();
+        lock.release().unwrap();
     }
     #[test]
     fn expiry_after_directory_creation_does_not_leave_an_ownerless_lock() {
