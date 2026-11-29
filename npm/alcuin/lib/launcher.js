@@ -35,8 +35,13 @@ function releaseTarget(platform, arch) {
 
 // A relative value is ignored, as the XDG specification says, and a relative home folder (HOME=
 // or HOME=.) stops the run when it is used: either would let the working folder supply what runs.
+// On Windows a path needs a drive or share as well, as \foo resolves on the working folder's drive.
 function cacheRoot(env, platform, home) {
-  const absolute = (value) => (value && path.isAbsolute(value) ? value : undefined);
+  const rooted =
+    platform === 'win32'
+      ? (value) => path.win32.isAbsolute(value) && path.win32.parse(value).root.length > 1
+      : path.isAbsolute;
+  const absolute = (value) => (value && rooted(value) ? value : undefined);
   const underHome = (variables, ...parts) => {
     if (!absolute(home)) throw new LauncherError(`the home folder is not an absolute path; set ${variables} to one.`);
     return path.join(home, ...parts);
@@ -289,8 +294,8 @@ function readChecksums() {
 
 // The bin entry point: exits with the binary's status, or 1 with a message.
 async function main(bin) {
-  const { version } = require('../package.json');
   try {
+    const { version } = require('../package.json');
     const dir = await ensure({
       version,
       checksums: readChecksums(),
