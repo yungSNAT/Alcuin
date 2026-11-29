@@ -132,7 +132,7 @@ fn unsent_grok(store: &SessionStore, parent: &Value) -> Result<bool> {
     let grok = store.require(
         parent["browser"]["consultation"]["active"]["childId"]
             .as_str()
-            .context("Provider switch has no Grok attempt")?,
+            .context("Provider switch has no alternate provider attempt")?,
     )?;
     Ok(super::unsent_grok(parent, &grok))
 }
@@ -388,7 +388,7 @@ impl Guard {
             link.provider == Provider::Chatgpt
                 || child["lifecycle"]["processIdentity"] == parent["lifecycle"]["processIdentity"]
                     && child["browser"]["runtime"]["provider"] == link.provider.id(),
-            "Grok recovery requires its exact original parent worker and provider evidence"
+            "Alternate provider recovery requires its exact original parent worker and provider evidence"
         );
         if completed {
             original_owner(&child)?;
