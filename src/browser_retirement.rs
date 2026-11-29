@@ -599,18 +599,20 @@ async fn close_failed(
     let parent_lock = parent
         .as_deref()
         .map(|parent| {
-            DirectoryLock::acquire_until(
+            DirectoryLock::acquire_with_wait_until(
                 &store
                     .directory(parent)?
                     .join("native-browser-recovery.lock"),
                 wait,
+                deadline,
             )
         })
         .transpose()
         .context("Failed run's consultation is being recovered")?;
-    let lock = DirectoryLock::acquire_until(
+    let lock = DirectoryLock::acquire_with_wait_until(
         &store.directory(id)?.join("native-browser-recovery.lock"),
         wait,
+        deadline,
     )
     .context("Failed run is being recovered")?;
     let closed = async {
