@@ -17,6 +17,9 @@ after(() => fs.rmSync(TMP, { recursive: true, force: true }));
 
 const LINUX = 'x86_64-unknown-linux-gnu';
 const WINDOWS = 'x86_64-pc-windows-msvc';
+// Windows home and LocalAppData folders, so the win32 cache rules see Windows paths on any host.
+const WH = 'C:\\Users\\x';
+const WL = 'C:\\Users\\x\\AppData\\Local';
 
 // A ustar archive, gzipped, of [name, contents, type] entries.
 function tarGz(entries) {
@@ -333,10 +336,9 @@ test('targets and cache folders follow the platform', () => {
   assert.equal(releaseTarget('linux', 'arm64'), 'aarch64-unknown-linux-gnu');
   assert.equal(releaseTarget('darwin', 'arm64'), 'aarch64-apple-darwin');
   const H = path.resolve('H');
-  const L = path.resolve('L');
   const X = path.resolve('X');
-  assert.equal(cacheRoot({ LOCALAPPDATA: L }, 'win32', H), path.join(L, 'alcuin', 'npm'));
-  assert.equal(cacheRoot({}, 'win32', H), path.join(H, 'AppData', 'Local', 'alcuin', 'npm'));
+  assert.equal(cacheRoot({ LOCALAPPDATA: WL }, 'win32', WH), path.join(WL, 'alcuin', 'npm'));
+  assert.equal(cacheRoot({}, 'win32', WH), path.join(WH, 'AppData', 'Local', 'alcuin', 'npm'));
   assert.equal(cacheRoot({}, 'darwin', H), path.join(H, 'Library', 'Caches', 'alcuin', 'npm'));
   assert.equal(cacheRoot({ XDG_CACHE_HOME: X }, 'linux', H), path.join(X, 'alcuin', 'npm'));
   assert.equal(cacheRoot({}, 'linux', H), path.join(H, '.cache', 'alcuin', 'npm'));
@@ -346,7 +348,26 @@ test('a relative cache variable is ignored, as the XDG specification says', () =
   // Otherwise the working folder, such as a cloned repository, could supply what runs.
   const H = path.resolve('H');
   assert.equal(cacheRoot({ XDG_CACHE_HOME: '.cache' }, 'linux', H), path.join(H, '.cache', 'alcuin', 'npm'));
-  assert.equal(cacheRoot({ LOCALAPPDATA: 'L' }, 'win32', H), path.join(H, 'AppData', 'Local', 'alcuin', 'npm'));
+  assert.equal(cacheRoot({ LOCALAPPDATA: 'L' }, 'win32', WH), path.join(WH, 'AppData', 'Local', 'alcuin', 'npm'));
+});
+
+test('on Windows a cache folder needs a drive or a network share, not only a leading slash', () => {
+  // \foo resolves on the working folder's drive, where a planted cache would run unchecked.
+  for (const rootRelative of ['\\foo', '/foo']) {
+    assert.equal(cacheRoot({ LOCALAPPDATA: rootRelative }, 'win32', WH), path.join(WH, 'AppData', 'Local', 'alcuin', 'npm'));
+    assert.throws(() => cacheRoot({}, 'win32', rootRelative), /not an absolute path; set USERPROFILE or LOCALAPPDATA/);
+    assert.throws(() => cacheRoot({ LOCALAPPDATA: rootRelative }, 'win32', rootRelative), /set USERPROFILE or LOCALAPPDATA/);
+  }
+  for (const root of ['C:\\Users\\x', '\\\\server\\share\\x']) {
+    assert.equal(cacheRoot({ LOCALAPPDATA: root }, 'win32', '.'), path.join(root, 'alcuin', 'npm'));
+    assert.equal(cacheRoot({}, 'win32', root), path.join(root, 'AppData', 'Local', 'alcuin', 'npm'));
+  }
+});
+
+test('a POSIX home or cache folder still counts as absolute', { skip: process.platform === 'win32' }, () => {
+  assert.equal(cacheRoot({ XDG_CACHE_HOME: '/home/x/c' }, 'linux', '.'), path.join('/home/x/c', 'alcuin', 'npm'));
+  assert.equal(cacheRoot({}, 'linux', '/home/x'), path.join('/home/x', '.cache', 'alcuin', 'npm'));
+  assert.equal(cacheRoot({}, 'darwin', '/home/x'), path.join('/home/x', 'Library', 'Caches', 'alcuin', 'npm'));
 });
 
 test('a relative home folder stops the run unless a cache variable replaces it', () => {
@@ -358,10 +379,23 @@ test('a relative home folder stops the run unless a cache variable replaces it',
     assert.throws(() => cacheRoot({}, 'win32', home), /not an absolute path; set USERPROFILE or LOCALAPPDATA/);
   }
   const X = path.resolve('X');
-  const L = path.resolve('L');
   assert.equal(cacheRoot({ XDG_CACHE_HOME: X }, 'linux', ''), path.join(X, 'alcuin', 'npm'));
   assert.equal(cacheRoot({ XDG_CACHE_HOME: X }, 'linux', '.'), path.join(X, 'alcuin', 'npm'));
-  assert.equal(cacheRoot({ LOCALAPPDATA: L }, 'win32', '.'), path.join(L, 'alcuin', 'npm'));
+  assert.equal(cacheRoot({ LOCALAPPDATA: WL }, 'win32', '.'), path.join(WL, 'alcuin', 'npm'));
+});
+
+// A corrupt package.json would stop Node itself before the launcher runs, so this one is missing.
+test('a package.json that cannot be read ends with the launcher message, not a stack trace', () => {
+  const pkg = fs.mkdtempSync(path.join(TMP, 'alcuin-pkg-'));
+  for (const file of ['bin/alcuin.js', 'lib/launcher.js']) {
+    fs.mkdirSync(path.join(pkg, path.dirname(file)), { recursive: true });
+    fs.copyFileSync(path.join(__dirname, '..', file), path.join(pkg, file));
+  }
+  const run = spawnSync(process.execPath, [path.join(pkg, 'bin', 'alcuin.js')], { cwd: pkg, encoding: 'utf8' });
+  // The message ends with Node's require stack, but no JavaScript stack trace follows it.
+  assert.equal(run.status, 1);
+  assert.match(run.stderr, /^alcuin npm launcher: could not start alcuin \(Cannot find module '\.\.\/package\.json'[^]*\)\.\n$/);
+  assert.doesNotMatch(run.stderr, /\n +at /);
 });
 
 // Runs bin/alcuin.js, and so main, with `run` (spawnSync or spawn) against a cache holding a shell
