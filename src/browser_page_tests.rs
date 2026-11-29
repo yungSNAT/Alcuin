@@ -473,3 +473,48 @@ pub(crate) async fn native_cases(page: &Cdp) -> Result<()> {
     .context("Composer without mode controls was refused")?;
     mount(page, "", "", "()=>{}").await
 }
+
+/// The selector list a script assigns to `const <name>`, with any `:is(...)` wrapper removed.
+fn selector_list<'a>(script: &'a str, name: &str) -> &'a str {
+    let value = script
+        .split(&format!("const {name} = '"))
+        .nth(1)
+        .and_then(|rest| rest.split("';").next())
+        .unwrap_or_default();
+    value
+        .strip_prefix(":is(")
+        .and_then(|inner| inner.strip_suffix(')'))
+        .unwrap_or(value)
+}
+
+/// The notice readers keep their own copies of the message selectors; a copy that drifts makes
+/// one of them read the conversation as a notice, or a notice as the conversation.
+#[test]
+fn notice_readers_share_the_message_selectors() {
+    let scripts = [
+        ("health-guard.js", crate::browser_health::GUARD),
+        (
+            "result-prelude.js",
+            include_str!("../browser-scripts/result-prelude.js"),
+        ),
+    ];
+    for name in ["user", "reply", "answer"] {
+        let canonical = selector_list(UI_WARNINGS, name);
+        assert!(!canonical.is_empty(), "ui-warnings.js has no `{name}`");
+        for (script, source) in scripts {
+            assert_eq!(
+                selector_list(source, name),
+                canonical,
+                "browser-scripts/{script} `{name}` differs from ui-warnings.js"
+            );
+        }
+    }
+    let rootless =
+        "const roots = node.matches(reply) ? Array.from(node.querySelectorAll(answer)) : [];";
+    for source in [UI_WARNINGS, crate::browser_health::GUARD] {
+        assert!(
+            source.contains(rootless),
+            "a notice reader dropped the rootless-message rule"
+        );
+    }
+}
