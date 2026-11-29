@@ -332,26 +332,35 @@ test('ALCUIN_DOWNLOAD_URL must be HTTPS or on this machine', async () => {
 test('targets and cache folders follow the platform', () => {
   assert.equal(releaseTarget('linux', 'arm64'), 'aarch64-unknown-linux-gnu');
   assert.equal(releaseTarget('darwin', 'arm64'), 'aarch64-apple-darwin');
-  assert.equal(cacheRoot({ LOCALAPPDATA: 'L' }, 'win32', 'H'), path.join('L', 'alcuin', 'npm'));
+  const L = path.resolve('L');
+  const X = path.resolve('X');
+  assert.equal(cacheRoot({ LOCALAPPDATA: L }, 'win32', 'H'), path.join(L, 'alcuin', 'npm'));
   assert.equal(cacheRoot({}, 'win32', 'H'), path.join('H', 'AppData', 'Local', 'alcuin', 'npm'));
   assert.equal(cacheRoot({}, 'darwin', 'H'), path.join('H', 'Library', 'Caches', 'alcuin', 'npm'));
-  assert.equal(cacheRoot({ XDG_CACHE_HOME: 'X' }, 'linux', 'H'), path.join('X', 'alcuin', 'npm'));
+  assert.equal(cacheRoot({ XDG_CACHE_HOME: X }, 'linux', 'H'), path.join(X, 'alcuin', 'npm'));
   assert.equal(cacheRoot({}, 'linux', 'H'), path.join('H', '.cache', 'alcuin', 'npm'));
+});
+
+test('a relative cache variable is ignored, as the XDG specification says', () => {
+  // Otherwise the working folder, such as a cloned repository, could supply what runs.
+  assert.equal(cacheRoot({ XDG_CACHE_HOME: '.cache' }, 'linux', 'H'), path.join('H', '.cache', 'alcuin', 'npm'));
+  assert.equal(cacheRoot({ LOCALAPPDATA: 'L' }, 'win32', 'H'), path.join('H', 'AppData', 'Local', 'alcuin', 'npm'));
 });
 
 // Runs bin/alcuin.js, and so main, with `run` (spawnSync or spawn) against a cache holding a shell
 // script in place of alcuin.
-function runCached(args, bin = 'alcuin.js', { mcpMode = 0o755, run = spawnSync } = {}) {
+// An interpreter that is not there fails to start as a glibc build does on musl (ENOENT).
+function runCached(args, bin = 'alcuin.js', { mcpMode = 0o755, mcp = '#!/nonexistent/sh\n', run = spawnSync } = {}) {
   const cache = fs.mkdtempSync(path.join(TMP, 'alcuin-npm-'));
   const { version } = require('../package.json');
   const dir = path.join(cache, 'alcuin', 'npm', version, releaseTarget(process.platform, process.arch));
   fs.mkdirSync(dir, { recursive: true });
+  const exe = process.platform === 'win32' ? '.exe' : '';
   const script = '#!/bin/sh\nprintf "%s\\n" "$@"\n[ "$1" = pipe ] && kill -PIPE $$\n[ "$1" = term ] && kill -TERM $$\n[ "$1" = sleep ] && echo $$ && exec sleep 30\nexit 7\n';
-  fs.writeFileSync(path.join(dir, 'alcuin'), script, { mode: 0o755 });
-  // An interpreter that is not there fails to start as a glibc build does on musl (ENOENT).
-  fs.writeFileSync(path.join(dir, 'alcuin-mcp'), '#!/nonexistent/sh\n', { mode: mcpMode });
+  fs.writeFileSync(path.join(dir, `alcuin${exe}`), script, { mode: 0o755 });
+  fs.writeFileSync(path.join(dir, `alcuin-mcp${exe}`), mcp, { mode: mcpMode });
   return run(process.execPath, [path.join(__dirname, '..', 'bin', bin), ...args], {
-    env: { ...process.env, XDG_CACHE_HOME: cache },
+    env: { ...process.env, XDG_CACHE_HOME: cache, LOCALAPPDATA: cache },
     encoding: 'utf8',
   });
 }
@@ -385,6 +394,14 @@ test('a binary that cannot start for another reason names no glibc', { skip: pro
   const run = runCached([], 'alcuin-mcp.js', { mcpMode: 0o644 });
   assert.equal(run.status, 1);
   assert.match(run.stderr, /could not start alcuin-mcp \(.*EACCES\)\.\n$/);
+});
+
+// On Windows spawn throws this failure (EFTYPE) instead of emitting it. On Linux the same file runs
+// as an empty shell script, and no file in the cache makes spawn throw there, so this is Windows only.
+test('a zero-length binary ends with the same could-not-start line', { skip: process.platform !== 'win32' }, () => {
+  const run = runCached([], 'alcuin-mcp.js', { mcp: '' });
+  assert.equal(run.status, 1);
+  assert.match(run.stderr, /^alcuin npm launcher: could not start alcuin-mcp \(.+\)\.\n$/);
 });
 
 test('a SIGTERM sent to the launcher ends the binary, then the launcher of the same signal', { skip: process.platform !== 'linux' }, async () => {
