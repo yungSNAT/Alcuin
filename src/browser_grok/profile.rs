@@ -69,7 +69,7 @@ pub(crate) fn require_config(config: &Value) -> Result<()> {
         config.as_object().is_some_and(|object| object
             .keys()
             .all(|key| COPIED.contains(&key.as_str()) || FIXED.contains(&key.as_str()))),
-        "Grok config contains an inherited or unsupported browser capability"
+        "Alternate provider config contains an inherited or unsupported browser capability"
     );
     ensure!(
         config["manualLogin"] == true
@@ -83,7 +83,7 @@ pub(crate) fn require_config(config: &Value) -> Result<()> {
             && config["maxConcurrentTabs"]
                 .as_u64()
                 .is_some_and(|value| value > 0),
-        "Grok requires its separate manual-login profile without cookie sync"
+        "An alternate provider requires its separate manual-login profile without cookie sync"
     );
     for key in COPIED {
         if let Some(value) = config.get(*key) {
@@ -94,7 +94,7 @@ pub(crate) fn require_config(config: &Value) -> Result<()> {
                 }
                 _ => value.is_boolean(),
             };
-            ensure!(valid, "Invalid Grok operational setting {key}");
+            ensure!(valid, "Invalid setting {key} for an alternate provider");
         }
     }
     Ok(())
@@ -109,13 +109,13 @@ pub(crate) fn require_text_request(request: &BrowserRequest, options: &Value) ->
                 .is_none_or(|uploads| uploads.files.is_empty())
             && request.fallback.is_none()
             && !request.fallback_used,
-        "Native Grok attachments require qualification before browser allocation"
+        "Alternate provider attachments require qualification before browser allocation"
     );
     ensure!(
         crate::browser_turns::prompts(options)?.is_empty()
             && options["generateImage"].is_null()
             && options["outputPath"].is_null(),
-        "Native Grok sequential turns and generated assets require qualification before allocation"
+        "Alternate provider sequential turns and generated assets require qualification before allocation"
     );
     Ok(())
 }
@@ -148,13 +148,13 @@ pub(crate) fn require_distinct(
         let parent = candidate(&parent)?;
         ensure!(
             !overlap(&grok, &parent),
-            "Grok and ChatGPT profiles overlap; refusing shared login state"
+            "Alternate provider and ChatGPT profiles overlap; refusing shared login state"
         );
         if grok.try_exists()? && parent.try_exists()? {
             ensure!(
                 NativeEntry::open(&grok, true)?.identity
                     != NativeEntry::open(&parent, true)?.identity,
-                "Grok and ChatGPT profiles have the same native directory identity"
+                "Alternate provider and ChatGPT profiles have the same native directory identity"
             );
         }
     }
