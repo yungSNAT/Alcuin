@@ -19,6 +19,7 @@ fn watch(window: Duration, headless: bool) -> BlockerWatch {
     BlockerWatch {
         session: SESSION.to_owned(),
         headless,
+        recovery: false,
         window,
         since: None,
     }
@@ -121,6 +122,19 @@ async fn usage_limit_and_challenge_notices_stop_an_idle_page_with_what_was_seen(
             )]
         );
     }
+}
+
+#[tokio::test]
+async fn a_recovery_read_stopped_by_a_limit_says_it_found_no_answer() {
+    let mut watch = watch(Duration::ZERO, false);
+    watch.recovery = true;
+    let seen = stop_for(notice("usage_limit_reached"), &idle(), Some(&mut watch)).await;
+    let message = seen.stop.unwrap().to_string();
+    assert!(
+        message.starts_with("ChatGPT showed a usage or rate limit notice before any answer; stopped without waiting for the answer deadline. This read found no answer; send again once the limit resets."),
+        "{message}"
+    );
+    assert!(!message.contains("--live"), "{message}");
 }
 
 #[tokio::test]
@@ -253,6 +267,12 @@ async fn other_notices_and_no_notice_leave_the_wait_running() {
         notice("Something went wrong. Try again later."),
         notice("Saved to memory"),
         notice("Get unlimited access with a Plus plan"),
+        // The turn is still answered (by another model), or no limit is reached yet.
+        notice(
+            "You've hit the Plus plan limit for GPT-5. Responses will use another model until your limit resets after 7:46 PM.",
+        ),
+        notice("You are nearing your usage limit"),
+        notice("You're approaching your message limit for GPT-6 Pro."),
     ] {
         let mut watch = watch(Duration::ZERO, false);
         let seen = stop_for(notices.clone(), &idle(), Some(&mut watch)).await;

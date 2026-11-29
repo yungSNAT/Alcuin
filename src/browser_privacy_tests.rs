@@ -2502,6 +2502,10 @@ async fn blocker_words_cases(page: &Cdp) -> Result<()> {
             "usage limit in an earlier message with no answer root",
             format!("{}{follow_up}", rootless(limit)),
         ),
+        (
+            "usage limit in an earlier turn beside its message",
+            format!("{user}{}{follow_up}", answer("", limit)),
+        ),
     ] {
         let raw = run(warnings, &turns).await?;
         anyhow::ensure!(
