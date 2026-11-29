@@ -1,6 +1,7 @@
 'use strict';
 
 const assert = require('node:assert/strict');
+const { spawnSync } = require('node:child_process');
 const crypto = require('node:crypto');
 const fs = require('node:fs');
 const os = require('node:os');
@@ -90,7 +91,12 @@ function fakeFetch(body) {
   const calls = [];
   const fetch = async (url) => {
     calls.push(url);
-    return { ok: true, status: 200, arrayBuffer: async () => body.buffer.slice(body.byteOffset, body.byteOffset + body.length) };
+    return {
+      ok: true,
+      status: 200,
+      headers: new Headers({ 'content-length': String(body.length) }),
+      arrayBuffer: async () => body.buffer.slice(body.byteOffset, body.byteOffset + body.length),
+    };
   };
   return { fetch, calls };
 }
@@ -101,6 +107,7 @@ function options(overrides) {
     checksums: { [LINUX]: sha256(linuxArchive) },
     platform: 'linux',
     arch: 'x64',
+    glibc: () => '2.39',
     env: {},
     cacheDir: fs.mkdtempSync(path.join(os.tmpdir(), 'alcuin-npm-')),
     ...overrides,
@@ -171,13 +178,43 @@ test('an unsupported platform fails closed before any download', async () => {
   assert.equal(calls.length, 0);
 });
 
-test('a network error or HTTP failure fails closed', async () => {
-  const refused = async () => {
-    throw new Error('ECONNREFUSED');
+test('a network error or HTTP failure fails closed, naming the cause', async () => {
+  // fetch reports every network failure as 'fetch failed' and keeps the reason in its cause.
+  const offline = async () => {
+    throw new TypeError('fetch failed', { cause: Object.assign(new Error('getaddrinfo ENOTFOUND github.com'), { code: 'ENOTFOUND' }) });
   };
-  await assert.rejects(ensure(options({ fetch: refused })), /could not download .*\(ECONNREFUSED\); nothing was run/);
+  await assert.rejects(ensure(options({ fetch: offline })), /could not download .*\(ENOTFOUND\); nothing was run/);
   const missing = async () => ({ ok: false, status: 404 });
   await assert.rejects(ensure(options({ fetch: missing })), /could not download .*\(HTTP 404\)/);
+});
+
+test('a download is announced, and one declaring more than 256 MiB is refused', async (t) => {
+  const log = t.mock.method(console, 'error', () => {});
+  const huge = async () => ({ ok: true, status: 200, headers: new Headers({ 'content-length': String(2 ** 40) }) });
+  await assert.rejects(ensure(options({ fetch: huge })), /could not download .*\(1099511627776 bytes is more than 268435456\)/);
+  assert.match(log.mock.calls[0].arguments[0], /^alcuin npm launcher: downloading https:\/\/github\.com\/.*\.tar\.gz$/);
+});
+
+test('Linux without glibc 2.39 is refused before any download', async () => {
+  const { fetch, calls } = fakeFetch(linuxArchive);
+  await assert.rejects(ensure(options({ fetch, glibc: () => undefined })), /need glibc 2\.39 or later; build from source/);
+  await assert.rejects(ensure(options({ fetch, glibc: () => '2.35' })), /need glibc 2\.39 or later/);
+  assert.equal(calls.length, 0);
+  await ensure(options({ fetch, glibc: () => '2.40' }));
+});
+
+test('a cache folder that cannot be made stops with a message', async () => {
+  const { fetch } = fakeFetch(linuxArchive);
+  const file = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'alcuin-npm-')), 'file');
+  fs.writeFileSync(file, '');
+  await assert.rejects(ensure(options({ fetch, cacheDir: path.join(file, 'cache') })), /could not write .*file/);
+});
+
+test('the cache folders are private to the user', { skip: process.platform === 'win32' }, async () => {
+  const { fetch } = fakeFetch(linuxArchive);
+  const opts = options({ fetch });
+  const dir = await ensure(opts);
+  assert.equal(fs.statSync(path.dirname(dir)).mode & 0o777, 0o700);
 });
 
 test('an archive entry that climbs out of its folder is refused and nothing is written', async () => {
@@ -207,6 +244,10 @@ test('a damaged archive is refused', async () => {
   const { fetch } = fakeFetch(damaged);
   await assert.rejects(ensure(options({ fetch, checksums: { [LINUX]: sha256(damaged) } })), /archive is damaged/);
   assert.throws(() => extract(damaged, WINDOWS), /archive is damaged/);
+  // A negative size would move the reader backwards for ever.
+  const tar = zlib.gunzipSync(tarGz([[`alcuin-${LINUX}/alcuin`, CLI]]));
+  tar.write('-0002000\0\0\0\0', 124, 'ascii');
+  assert.throws(() => extract(zlib.gzipSync(tar), LINUX), /archive is damaged/);
 });
 
 test('the Windows zip is unpacked with .exe names', async () => {
@@ -268,6 +309,14 @@ test('ALCUIN_DOWNLOAD_URL must be HTTPS or on this machine', async () => {
   const { fetch, calls } = fakeFetch(linuxArchive);
   await assert.rejects(ensure(options({ fetch, env: { ALCUIN_DOWNLOAD_URL: 'http://mirror.example/x' } })), /must be HTTPS/);
   await assert.rejects(ensure(options({ fetch, env: { ALCUIN_DOWNLOAD_URL: 'not a url' } })), /not a URL/);
+  // A user name or password is refused without being printed; a query or fragment would end up
+  // before the archive's name.
+  const secret = ensure(options({ fetch, env: { ALCUIN_DOWNLOAD_URL: 'https://user:hunter2@mirror.example/x' } }));
+  await assert.rejects(secret, (error) => /must not hold a user name, password, query or fragment/.test(error.message)
+    && !error.message.includes('hunter2'));
+  for (const url of ['https://mirror.example/x?t=1', 'https://mirror.example/x#a']) {
+    await assert.rejects(ensure(options({ fetch, env: { ALCUIN_DOWNLOAD_URL: url } })), /must not hold/);
+  }
   await ensure(options({ fetch, env: { ALCUIN_DOWNLOAD_URL: 'http://127.0.0.1:8000/' } }));
   await ensure(options({ fetch, env: { ALCUIN_DOWNLOAD_URL: 'https://mirror.example/x' } }));
   assert.deepEqual(calls, [
@@ -284,4 +333,29 @@ test('targets and cache folders follow the platform', () => {
   assert.equal(cacheRoot({}, 'darwin', 'H'), path.join('H', 'Library', 'Caches', 'alcuin', 'npm'));
   assert.equal(cacheRoot({ XDG_CACHE_HOME: 'X' }, 'linux', 'H'), path.join('X', 'alcuin', 'npm'));
   assert.equal(cacheRoot({}, 'linux', 'H'), path.join('H', '.cache', 'alcuin', 'npm'));
+});
+
+// Runs bin/alcuin.js, and so main, against a cache holding a shell script in place of alcuin.
+function runCached(args) {
+  const cache = fs.mkdtempSync(path.join(os.tmpdir(), 'alcuin-npm-'));
+  const { version } = require('../package.json');
+  const dir = path.join(cache, 'alcuin', 'npm', version, releaseTarget(process.platform, process.arch));
+  fs.mkdirSync(dir, { recursive: true });
+  const script = '#!/bin/sh\nprintf "%s\\n" "$@"\n[ "$1" = pipe ] && kill -PIPE $$\nexit 7\n';
+  for (const bin of ['alcuin', 'alcuin-mcp']) fs.writeFileSync(path.join(dir, bin), script, { mode: 0o755 });
+  return spawnSync(process.execPath, [path.join(__dirname, '..', 'bin', 'alcuin.js'), ...args], {
+    env: { ...process.env, XDG_CACHE_HOME: cache },
+    encoding: 'utf8',
+  });
+}
+
+test('main passes the arguments and exit status through', { skip: process.platform !== 'linux' }, () => {
+  const run = runCached(['--flag', 'two words']);
+  assert.equal(run.stdout, '--flag\ntwo words\n');
+  assert.equal(run.status, 7);
+});
+
+test('main ends with 128 plus the signal that ended the binary, even one Node ignores', { skip: process.platform !== 'linux' }, () => {
+  const run = runCached(['pipe']);
+  assert.equal(run.status, 128 + os.constants.signals.SIGPIPE);
 });
