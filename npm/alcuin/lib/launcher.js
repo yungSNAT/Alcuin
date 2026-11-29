@@ -50,7 +50,12 @@ function downloadBase(env, version) {
   try {
     url = new URL(mirror);
   } catch {
-    throw new LauncherError(`ALCUIN_DOWNLOAD_URL is not a URL: ${mirror}`);
+    throw new LauncherError('ALCUIN_DOWNLOAD_URL is not a URL.');
+  }
+  // Refused without echoing the value, which may hold a password; a query or fragment would sit
+  // before the archive's name.
+  if (url.username || url.password || url.search || url.hash) {
+    throw new LauncherError('ALCUIN_DOWNLOAD_URL must not hold a user name, password, query or fragment.');
   }
   const loopback = ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname);
   if (url.protocol !== 'https:' && !(url.protocol === 'http:' && loopback)) {
@@ -97,7 +102,7 @@ function* tarEntries(buf) {
   while (offset + 512 <= buf.length && buf[offset] !== 0) {
     const header = buf.subarray(offset, offset + 512);
     const size = Number.parseInt(cString(header, 124, 12).trim() || '0', 8);
-    if (!Number.isSafeInteger(size) || offset + 512 + size > buf.length) {
+    if (!Number.isSafeInteger(size) || size < 0 || offset + 512 + size > buf.length) {
       throw damaged();
     }
     const data = buf.subarray(offset + 512, offset + 512 + size);
@@ -181,19 +186,26 @@ function extract(buf, target) {
   return found;
 }
 
+const MAX_ARCHIVE = 256 * 1024 * 1024;
+
 async function download(url, fetchImpl) {
+  console.error(`alcuin npm launcher: downloading ${url}`);
   try {
     const response = await fetchImpl(url);
     if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    const length = Number(response.headers.get('content-length'));
+    if (length > MAX_ARCHIVE) throw new Error(`${length} bytes is more than ${MAX_ARCHIVE}`);
     return Buffer.from(await response.arrayBuffer());
   } catch (error) {
-    throw new LauncherError(`could not download ${url} (${error.message}); nothing was run.`);
+    // fetch keeps the network failure's reason (ENOTFOUND, ECONNREFUSED) in its cause.
+    const reason = error.cause?.code ?? error.cause?.message ?? error.message;
+    throw new LauncherError(`could not download ${url} (${reason}); nothing was run.`);
   }
 }
 
 // Returns the cache folder holding both binaries for this release and platform, downloading and
 // checking them first if it is not complete.
-async function ensure({ version, checksums, platform, arch, env, cacheDir, fetch: fetchImpl }) {
+async function ensure({ version, checksums, platform, arch, glibc, env, cacheDir, fetch: fetchImpl }) {
   const target = releaseTarget(platform, arch);
   const exe = platform === 'win32' ? '.exe' : '';
   const dir = path.join(cacheDir, version, target);
@@ -202,6 +214,14 @@ async function ensure({ version, checksums, platform, arch, env, cacheDir, fetch
   const complete = () => BINARIES.every((bin) => fs.existsSync(path.join(dir, bin + exe)));
   if (complete()) return dir;
 
+  // The Linux builds link glibc 2.39; on musl or an older glibc they would download and then fail
+  // to start with a misleading 'not found'.
+  if (platform === 'linux') {
+    const [major, minor] = (glibc() ?? '0.0').split('.').map(Number);
+    if (major < 2 || (major === 2 && minor < 39)) {
+      throw new LauncherError(`the Linux releases need glibc 2.39 or later; build from source instead (${GUIDE}#from-source).`);
+    }
+  }
   const expected = checksums[target];
   if (!/^[0-9a-f]{64}$/.test(expected ?? '')) {
     throw new LauncherError(`this package has no checksum for ${target}; install a published release of it.`);
@@ -220,17 +240,22 @@ async function ensure({ version, checksums, platform, arch, env, cacheDir, fetch
     throw new LauncherError(`the archive is damaged (${error.message}); nothing was run.`);
   }
 
-  // Write beside the cache folder and rename, so a run cut short never leaves half a cache.
-  fs.mkdirSync(path.dirname(dir), { recursive: true });
-  const staging = fs.mkdtempSync(`${dir}.partial-`);
+  // Write beside the cache folder and rename, so a run cut short never leaves half a cache. The
+  // folders are the user's alone, as later runs start what is in them without checking it.
+  let staging;
   try {
+    fs.mkdirSync(path.dirname(dir), { recursive: true, mode: 0o700 });
+    staging = fs.mkdtempSync(`${dir}.partial-`);
     for (const bin of BINARIES) {
       fs.writeFileSync(path.join(staging, bin + exe), files[bin], { mode: 0o755 });
     }
     try {
       fs.renameSync(staging, dir);
     } catch {
-      // Another run may have filled the cache first; otherwise replace what is there.
+      // Another run may have filled the cache first; otherwise replace what is there. 2 first
+      // runs that both found it incomplete can still race: one's rmSync can remove the pair the
+      // other has just renamed in (on Windows it fails on the other's running .exe). Closing that
+      // needs a lock; the next run finds the folder incomplete and fills it again.
       if (complete()) return dir;
       fs.rmSync(dir, { recursive: true, force: true });
       fs.renameSync(staging, dir);
@@ -238,7 +263,7 @@ async function ensure({ version, checksums, platform, arch, env, cacheDir, fetch
   } catch (error) {
     if (!complete()) throw new LauncherError(`could not write ${dir} (${error.message}).`);
   } finally {
-    fs.rmSync(staging, { recursive: true, force: true });
+    if (staging) fs.rmSync(staging, { recursive: true, force: true });
   }
   return dir;
 }
@@ -260,6 +285,7 @@ async function main(bin) {
       checksums: readChecksums(),
       platform: process.platform,
       arch: process.arch,
+      glibc: () => process.report.getReport().header.glibcVersionRuntime,
       env: process.env,
       cacheDir: cacheRoot(process.env, process.platform, os.homedir()),
       fetch: globalThis.fetch,
@@ -267,7 +293,8 @@ async function main(bin) {
     const child = spawn(path.join(dir, bin + (process.platform === 'win32' ? '.exe' : '')), process.argv.slice(2), {
       stdio: 'inherit',
     });
-    // The terminal sends Ctrl+C to the child too; wait for it to exit instead of dying first.
+    // A terminal's Ctrl+C reaches the child too, so wait for it to exit instead of dying first. A
+    // SIGINT sent to the launcher's pid alone is not passed on; SIGTERM and SIGHUP are.
     process.on('SIGINT', () => {});
     for (const signal of ['SIGTERM', 'SIGHUP']) process.on(signal, () => child.kill(signal));
     child.on('error', (error) => {
@@ -278,6 +305,8 @@ async function main(bin) {
       if (signal) {
         process.removeAllListeners(signal);
         process.kill(process.pid, signal);
+        // Node ignores some signals (SIGPIPE) and handles others itself (SIGUSR1).
+        process.exit(128 + os.constants.signals[signal]);
       } else {
         process.exit(code);
       }
