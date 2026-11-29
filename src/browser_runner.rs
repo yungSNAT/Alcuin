@@ -5129,6 +5129,31 @@ async fn wait_original_answer(
 /// How many terminal stability windows a 'Response complete' announcement with no answer unit
 /// must last before the wait fails (2 minutes at the default 1.2 s).
 const ANSWERLESS_WINDOWS: u32 = 100;
+/// How many terminal stability windows a usage-limit or challenge notice must stay up on an idle
+/// page with no answer before it ends the wait (6 seconds at the default 1.2 s).
+const BLOCKER_WINDOWS: u32 = 5;
+/// The usage-limit and challenge watch for `consultation`'s answer wait, reported under `session`.
+/// A consultation naming a fallback provider has none, so the fallback can still take the turn
+/// after the answer deadline and its recovery. That test is wider than the switch's: a switch
+/// also needs consent from the request or personal config and a first text-only turn with no
+/// attached files, artifacts, native capture or resumed conversation (`switch_eligible`). Such a
+/// run with a fallback that cannot switch waits out the answer deadline on the notice, as every
+/// run did before this watch.
+fn blocker_watch(
+    consultation: &Value,
+    session: &str,
+    limits: &RunnerLimits,
+) -> Option<crate::browser_page::BlockerWatch> {
+    let config = &consultation["browser"]["config"];
+    crate::browser_attempt::Provider::alternate(&config["fallbackProvider"])
+        .is_none()
+        .then(|| crate::browser_page::BlockerWatch {
+            session: session.to_owned(),
+            headless: config["headless"] == true,
+            window: Duration::from_millis(limits.stable_ms) * BLOCKER_WINDOWS,
+            since: None,
+        })
+}
 /// How many command budgets the answer wait rides out page reads that give no result (10 minutes
 /// at the default 60 s). ChatGPT keeps generating meanwhile, and giving up loses the answer.
 const PAGE_STALL_COMMANDS: u32 = 10;
@@ -5211,12 +5236,7 @@ async fn wait_answer(
         .as_str()
         .unwrap_or(id)
         .to_owned();
-    // A usage-limit or challenge notice ends the wait at once unless a consented fallback
-    // provider may still take the turn after the deadline and its recovery.
-    let blockers = crate::browser_attempt::Provider::alternate(
-        &store.require(&progress)?["browser"]["config"]["fallbackProvider"],
-    )
-    .is_none();
+    let mut watch = blocker_watch(&store.require(&progress)?, &progress, limits);
     let mut research_observed = false;
     let mut plan_seen = metadata["browser"]["runtime"]["researchPlan"].clone();
     // Reference monitorDeepResearch progress lines for a new research turn.
@@ -5379,14 +5399,14 @@ async fn wait_answer(
                 None => failed,
             });
         }
-        // With no answer yet, ChatGPT's connection, usage-limit or challenge notice means none is
-        // coming. An answer being written is never stopped, whatever its words.
+        // With no answer yet, ChatGPT's connection notice, or a usage-limit or challenge notice
+        // that stays up on an idle page, means none is coming. A turn ChatGPT is working on, or
+        // whose answer is being written, is never stopped by a notice.
         if !deep
-            && observed["pending"] == true
             && let Some(stop) = crate::browser_page::answer_stop(
                 reservation.page(),
-                "the assistant",
-                blockers,
+                &observed,
+                watch.as_mut(),
                 limits.command,
                 cancel,
                 &|line| page_log(store, id, line),
@@ -6407,6 +6427,9 @@ async fn retire_absent_target(
     let result=store.update(id,|meta|{anyhow::ensure!(meta==saved_raw,"Recovery owner changed during absence inspection");Ok(Some(json!({"recoveryRequired":false,"cleanupWarning":null,"browser":merge_object(&meta["browser"],&json!({"runtime":merge_object(&meta["browser"]["runtime"],&json!({"targetDispositionPending":false,"targetRetiredAt":timestamp()}))}))})))})?;
     Ok(result)
 }
+#[cfg(test)]
+#[path = "browser_runner_blocker_tests.rs"]
+mod blocker_tests;
 #[cfg(test)]
 #[path = "browser_runner_coverage2_tests.rs"]
 mod coverage2_tests;

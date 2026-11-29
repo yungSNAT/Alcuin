@@ -419,69 +419,95 @@ pub(crate) async fn ui_warning(
     let (kind, message) = first_ui_warning(&raw)?;
     Some(warning_error(kind, &message, wait_target, log))
 }
-/// ChatGPT refused the turn behind a usage limit or a bot or sign-in check, so no answer is
-/// coming. Alcuin never passes a check; it reports the notice and stops.
-#[derive(Debug)]
-pub(crate) enum Blocked {
-    Limit(String),
-    Challenge(String),
+/// Watches the answer wait of a consultation with no fallback provider for a usage-limit or
+/// challenge notice. The notice stops the wait only once it has stayed up for `window` on an
+/// idle page with no answer; `since` is when this sighting began.
+pub(crate) struct BlockerWatch {
+    pub(crate) session: String,
+    pub(crate) headless: bool,
+    pub(crate) window: Duration,
+    pub(crate) since: Option<Instant>,
 }
-impl std::fmt::Display for Blocked {
-    fn fmt(&self, output: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Limit(warning) => write!(
-                output,
-                "ChatGPT refused the turn with a usage or rate limit; stopped without waiting for the answer deadline. Retry once the limit resets. {warning}"
-            ),
-            Self::Challenge(warning) => write!(
-                output,
-                "ChatGPT asked for a bot or sign-in check, which Alcuin never passes; stopped without waiting for the answer deadline. Complete the check in the open browser, then rerun. {warning}"
-            ),
-        }
+/// A usage-limit (true) or challenge (false) notice, by its words as `holds_retry_back` reads
+/// them: 'try again later' classes 'You've reached your message limit' as temporary.
+fn blocker(text: String) -> Option<(bool, String)> {
+    let words = warning_words(&text);
+    if LIMIT.is_match(&words) || RATE_LIMIT.is_match(&words) {
+        Some((true, text))
+    } else {
+        CHALLENGE.is_match(&words).then_some((false, text))
     }
 }
-impl std::error::Error for Blocked {}
+static LIMIT: LazyLock<regex::Regex> =
+    LazyLock::new(|| regex::Regex::new(r"(?-u:\b)limits?(?-u:\b)").expect("limit pattern"));
 
-/// A notice that ends the answer wait at once, worded and logged as `ui_warning` words it:
-/// ChatGPT's connection notice (reference 0.23.1) and, with `blockers`, a usage-limit or
-/// challenge notice. Other warnings wait for the answer deadline. A failed read finds none.
+/// A notice that ends the answer wait whilst no assistant message follows the prompt, worded and
+/// logged as `ui_warning` words it. ChatGPT's connection notice ends it at once (reference
+/// 0.23.1). With a `watch`, a usage-limit or challenge notice ends it once it has stayed up for the
+/// watch's window on an idle page (no stop button, no thinking); any other poll restarts the
+/// window, so a turn ChatGPT is working on is never stopped. Other warnings wait for the answer
+/// deadline. A failed read finds none.
 pub(crate) async fn answer_stop(
     page: &Cdp,
-    wait_target: &str,
-    blockers: bool,
+    observed: &Value,
+    watch: Option<&mut BlockerWatch>,
     timeout: Duration,
     cancel: &CancellationToken,
     log: &(dyn Fn(&str) + Sync),
 ) -> Option<anyhow::Error> {
-    let raw = page
-        .evaluate_with_arguments(UI_WARNINGS, &json!([{}]), timeout, cancel)
-        .await
-        .ok()?;
+    let raw = if observed["pending"] == true {
+        page.evaluate_with_arguments(UI_WARNINGS, &json!([{}]), timeout, cancel)
+            .await
+            .unwrap_or_default()
+    } else {
+        Value::Null
+    };
     if let Some(message) =
         ui_warning_texts(&raw).find(|text| CONNECTION.is_match(&warning_words(text)))
     {
-        let warning = warning_error("temporary_unavailable", &message, wait_target, log);
+        let warning = warning_error("temporary_unavailable", &message, "the assistant", log);
         return Some(
             anyhow::Error::from(crate::browser_provider::Failure::GenerationFailed)
                 .context(warning),
         );
     }
-    if !blockers {
+    let watch = watch?;
+    let idle = observed["stopExists"] == false && observed["strongThinkingActive"] == false;
+    let found = if idle {
+        ui_warning_texts(&raw).find_map(blocker)
+    } else {
+        None
+    };
+    let Some((limit, message)) = found else {
+        watch.since = None;
+        return None;
+    };
+    if watch.since.get_or_insert_with(Instant::now).elapsed() < watch.window {
         return None;
     }
-    let (kind, message) = ui_warning_texts(&raw).find_map(|text| {
-        Some((classify_ui_warning(&text)?, text))
-            .filter(|(kind, _)| matches!(*kind, "rate_limit" | "auth_or_challenge"))
-    })?;
-    let warning = warning_error(kind, &message, wait_target, log);
-    Some(
-        if kind == "rate_limit" {
-            Blocked::Limit(warning)
-        } else {
-            Blocked::Challenge(warning)
-        }
-        .into(),
-    )
+    let kind = if limit {
+        "rate_limit"
+    } else {
+        "auth_or_challenge"
+    };
+    let warning = warning_error(kind, &message, "the assistant", log);
+    let read = format!(
+        "read this turn with `alcuin session {} --live`",
+        watch.session
+    );
+    Some(anyhow::anyhow!(if limit {
+        format!(
+            "ChatGPT showed a usage or rate limit notice before any answer; stopped without waiting for the answer deadline. Once the limit resets, {read} before sending again. {warning}"
+        )
+    } else if watch.headless {
+        format!(
+            "ChatGPT showed a bot or sign-in check before any answer, which Alcuin never passes; stopped without waiting for the answer deadline. A headless browser cannot show the check: {read} first, and rerun with --headful only if it shows no answer. {warning}"
+        )
+    } else {
+        format!(
+            "ChatGPT showed a bot or sign-in check before any answer, which Alcuin never passes; stopped without waiting for the answer deadline. Complete the check in the browser this run used, then {read}; rerun only if it shows no answer. {warning}"
+        )
+    }))
 }
 fn warning_error(
     kind: &str,
