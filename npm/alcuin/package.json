@@ -1,6 +1,7 @@
 {
   "name": "alcuin",
   "version": "0.0.0",
+  "private": true,
   "description": "Ask ChatGPT about the source files you choose, and keep each answer as a durable session. Runs the checksummed alcuin and alcuin-mcp release binaries.",
   "homepage": "https://github.com/yungSNAT/Alcuin",
   "repository": {

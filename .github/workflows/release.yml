@@ -254,7 +254,7 @@ jobs:
             target=${target%.zip}
             out="$RUNNER_TEMP/unpacked/$target"
             mkdir -p "$out"
-            node -e 'const fs = require("node:fs"); const { extract } = require("./npm/alcuin/lib/launcher.js"); const [archive, target, out] = process.argv.slice(1); for (const [bin, data] of Object.entries(extract(fs.readFileSync(archive), target))) fs.writeFileSync(`${out}/${bin}`, data);' "$archive" "$target" "$out"
+            node -e 'const fs = require("node:fs"); const { extract } = require("./npm/alcuin/lib/launcher.js"); const [archive, target, out] = process.argv.slice(1); for (const [bin, data] of Object.entries(extract(fs.readFileSync(archive), target))) fs.writeFileSync(require("node:path").join(out, bin), data);' "$archive" "$target" "$out"
             for bin in alcuin alcuin-mcp; do
               case "$archive" in
                 *.zip) unzip -p "$archive" "alcuin-$target/$bin.exe" ;;
@@ -275,6 +275,7 @@ jobs:
           mkdir -p "$RUNNER_TEMP/npm"
           cd npm/alcuin
           npm pkg set version="$version"
+          npm pkg delete private
           npm pack --pack-destination "$RUNNER_TEMP/npm"
           cd "$RUNNER_TEMP/npm"
           tar -xzOf "alcuin-$version.tgz" package/package.json | jq -e --arg v "$version" '.version == $v and (has("private") | not)'
