@@ -332,38 +332,69 @@ test('ALCUIN_DOWNLOAD_URL must be HTTPS or on this machine', async () => {
 test('targets and cache folders follow the platform', () => {
   assert.equal(releaseTarget('linux', 'arm64'), 'aarch64-unknown-linux-gnu');
   assert.equal(releaseTarget('darwin', 'arm64'), 'aarch64-apple-darwin');
+  const H = path.resolve('H');
   const L = path.resolve('L');
   const X = path.resolve('X');
-  assert.equal(cacheRoot({ LOCALAPPDATA: L }, 'win32', 'H'), path.join(L, 'alcuin', 'npm'));
-  assert.equal(cacheRoot({}, 'win32', 'H'), path.join('H', 'AppData', 'Local', 'alcuin', 'npm'));
-  assert.equal(cacheRoot({}, 'darwin', 'H'), path.join('H', 'Library', 'Caches', 'alcuin', 'npm'));
-  assert.equal(cacheRoot({ XDG_CACHE_HOME: X }, 'linux', 'H'), path.join(X, 'alcuin', 'npm'));
-  assert.equal(cacheRoot({}, 'linux', 'H'), path.join('H', '.cache', 'alcuin', 'npm'));
+  assert.equal(cacheRoot({ LOCALAPPDATA: L }, 'win32', H), path.join(L, 'alcuin', 'npm'));
+  assert.equal(cacheRoot({}, 'win32', H), path.join(H, 'AppData', 'Local', 'alcuin', 'npm'));
+  assert.equal(cacheRoot({}, 'darwin', H), path.join(H, 'Library', 'Caches', 'alcuin', 'npm'));
+  assert.equal(cacheRoot({ XDG_CACHE_HOME: X }, 'linux', H), path.join(X, 'alcuin', 'npm'));
+  assert.equal(cacheRoot({}, 'linux', H), path.join(H, '.cache', 'alcuin', 'npm'));
 });
 
 test('a relative cache variable is ignored, as the XDG specification says', () => {
   // Otherwise the working folder, such as a cloned repository, could supply what runs.
-  assert.equal(cacheRoot({ XDG_CACHE_HOME: '.cache' }, 'linux', 'H'), path.join('H', '.cache', 'alcuin', 'npm'));
-  assert.equal(cacheRoot({ LOCALAPPDATA: 'L' }, 'win32', 'H'), path.join('H', 'AppData', 'Local', 'alcuin', 'npm'));
+  const H = path.resolve('H');
+  assert.equal(cacheRoot({ XDG_CACHE_HOME: '.cache' }, 'linux', H), path.join(H, '.cache', 'alcuin', 'npm'));
+  assert.equal(cacheRoot({ LOCALAPPDATA: 'L' }, 'win32', H), path.join(H, 'AppData', 'Local', 'alcuin', 'npm'));
+});
+
+test('a relative home folder stops the run unless a cache variable replaces it', () => {
+  // HOME= or HOME=. would put the cache, and so what runs, in the working folder.
+  for (const home of ['', '.', 'H']) {
+    assert.throws(() => cacheRoot({}, 'linux', home), /not an absolute path; set HOME or XDG_CACHE_HOME/);
+    assert.throws(() => cacheRoot({ XDG_CACHE_HOME: '.cache' }, 'linux', home), /set HOME or XDG_CACHE_HOME/);
+    assert.throws(() => cacheRoot({}, 'darwin', home), /not an absolute path; set HOME to one/);
+    assert.throws(() => cacheRoot({}, 'win32', home), /not an absolute path; set USERPROFILE or LOCALAPPDATA/);
+  }
+  const X = path.resolve('X');
+  const L = path.resolve('L');
+  assert.equal(cacheRoot({ XDG_CACHE_HOME: X }, 'linux', ''), path.join(X, 'alcuin', 'npm'));
+  assert.equal(cacheRoot({ XDG_CACHE_HOME: X }, 'linux', '.'), path.join(X, 'alcuin', 'npm'));
+  assert.equal(cacheRoot({ LOCALAPPDATA: L }, 'win32', '.'), path.join(L, 'alcuin', 'npm'));
 });
 
 // Runs bin/alcuin.js, and so main, with `run` (spawnSync or spawn) against a cache holding a shell
 // script in place of alcuin.
 // An interpreter that is not there fails to start as a glibc build does on musl (ENOENT).
-function runCached(args, bin = 'alcuin.js', { mcpMode = 0o755, mcp = '#!/nonexistent/sh\n', run = spawnSync } = {}) {
+// With `home`, the cache is planted as a cloned repository would ship it, under .cache in the
+// working folder, and HOME is set to `home` with no XDG_CACHE_HOME.
+function runCached(args, bin = 'alcuin.js', { mcpMode = 0o755, mcp = '#!/nonexistent/sh\n', run = spawnSync, home } = {}) {
   const cache = fs.mkdtempSync(path.join(TMP, 'alcuin-npm-'));
   const { version } = require('../package.json');
-  const dir = path.join(cache, 'alcuin', 'npm', version, releaseTarget(process.platform, process.arch));
+  const root = home === undefined ? cache : path.join(cache, '.cache');
+  const dir = path.join(root, 'alcuin', 'npm', version, releaseTarget(process.platform, process.arch));
   fs.mkdirSync(dir, { recursive: true });
   const exe = process.platform === 'win32' ? '.exe' : '';
   const script = '#!/bin/sh\nprintf "%s\\n" "$@"\n[ "$1" = pipe ] && kill -PIPE $$\n[ "$1" = term ] && kill -TERM $$\n[ "$1" = sleep ] && echo $$ && exec sleep 30\nexit 7\n';
   fs.writeFileSync(path.join(dir, `alcuin${exe}`), script, { mode: 0o755 });
   fs.writeFileSync(path.join(dir, `alcuin-mcp${exe}`), mcp, { mode: mcpMode });
-  return run(process.execPath, [path.join(__dirname, '..', 'bin', bin), ...args], {
-    env: { ...process.env, XDG_CACHE_HOME: cache, LOCALAPPDATA: cache },
-    encoding: 'utf8',
-  });
+  const env = { ...process.env, XDG_CACHE_HOME: cache, LOCALAPPDATA: cache };
+  if (home !== undefined) {
+    delete env.XDG_CACHE_HOME;
+    env.HOME = home;
+  }
+  return run(process.execPath, [path.join(__dirname, '..', 'bin', bin), ...args], { env, cwd: cache, encoding: 'utf8' });
 }
+
+test('an empty or relative HOME stops the run before a cache in the working folder can run', { skip: process.platform !== 'linux' }, () => {
+  for (const home of ['', '.']) {
+    const run = runCached(['--flag'], 'alcuin.js', { home });
+    assert.equal(run.stdout, '');
+    assert.equal(run.status, 1);
+    assert.match(run.stderr, /^alcuin npm launcher: the home folder is not an absolute path; set HOME or XDG_CACHE_HOME to one\.\n$/);
+  }
+});
 
 test('main passes the arguments and exit status through', { skip: process.platform !== 'linux' }, () => {
   const run = runCached(['--flag', 'two words']);
