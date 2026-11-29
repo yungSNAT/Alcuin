@@ -58,7 +58,9 @@
     .filter(el => pattern.test(label(el)) || pattern.test(el.innerText || '')));
   const available = el => el && !el.disabled && el.getAttribute('aria-disabled') !== 'true' &&
     !/\b(?:upgrade|locked)\b/i.test(label(el)) &&
-    !all('mat-icon,[role=img]', el).some(icon => /^lock(?:_outline)?$/.test(icon.textContent.trim()));
+    // Angular Material renders fontIcon="lock" as an attribute with no text.
+    !all('mat-icon,[role=img]', el).some(icon => [icon.getAttribute('fonticon'), icon.textContent]
+      .some(name => /^lock(?:_outline)?$/.test((name || '').trim())));
   const bound = window.__alcuinGemini;
   const startClean = () => all('user-query,model-response').length === 0;
   const current = () => picker()?.getAttribute('aria-label') || '';
