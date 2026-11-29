@@ -252,6 +252,11 @@ pub(crate) async fn native_cases(browser: &Cdp, endpoint: &AttachmentEndpoint) -
             }
             let child_capture = delivered?;
             let runtime = &child_capture["browser"]["runtime"];
+            let answer = if case.starts_with("copy-") {
+                MARKDOWN
+            } else {
+                ANSWER
+            };
             anyhow::ensure!(
                 child_capture["status"] == "running"
                     && child_capture["dispatch"]["state"] == "acknowledged"
@@ -259,7 +264,7 @@ pub(crate) async fn native_cases(browser: &Cdp, endpoint: &AttachmentEndpoint) -
                     && runtime["modelSelection"] == crate::browser_gemini::model()
                     && runtime["thinkingSelection"] == crate::browser_gemini::thinking()
                     && runtime["geminiCommitReceipt"]["temporaryChat"] == true
-                    && runtime["acceptedObservation"]["text"] == ANSWER,
+                    && runtime["acceptedObservation"]["text"] == answer,
                 "Gemini child lacks its provider evidence: {child_capture}"
             );
             if case == "active" {
@@ -285,11 +290,6 @@ pub(crate) async fn native_cases(browser: &Cdp, endpoint: &AttachmentEndpoint) -
                     && parent["options"] == original_options,
                 "Public parent completion or original options changed"
             );
-            let answer = if case.starts_with("copy-") {
-                MARKDOWN
-            } else {
-                ANSWER
-            };
             let capture = String::from_utf8(captured(store, parent_id)?)?;
             anyhow::ensure!(
                 capture == answer && fs::read_to_string(&prepared.output)?.contains(answer),
