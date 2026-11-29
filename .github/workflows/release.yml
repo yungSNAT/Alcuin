@@ -238,8 +238,15 @@ jobs:
           path: dist
           pattern: alcuin-*-*
           merge-multiple: true
+      # The oldest Node.js the package accepts (engines.node), so every step below runs on it.
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 20
+          package-manager-cache: false
       - name: Test the launcher
-        run: node --test npm/alcuin/test/launcher.test.js
+        run: |
+          node --version
+          node --test npm/alcuin/test/launcher.test.js
       - name: Unpack every build archive with the launcher
         # The binaries the launcher's own readers take out of each archive must match what tar and
         # unzip take out, so a macOS or Windows archive form they misread fails here, not for a user.

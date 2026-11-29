@@ -1,15 +1,19 @@
 'use strict';
 
 const assert = require('node:assert/strict');
-const { spawnSync } = require('node:child_process');
+const { spawn, spawnSync } = require('node:child_process');
 const crypto = require('node:crypto');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { test } = require('node:test');
+const { after, test } = require('node:test');
 const zlib = require('node:zlib');
 
 const { cacheRoot, ensure, extract, releaseTarget } = require('../lib/launcher.js');
+
+// Every test's folders sit under one temporary folder, removed when the file's tests end.
+const TMP = fs.mkdtempSync(path.join(os.tmpdir(), 'alcuin-npm-test-'));
+after(() => fs.rmSync(TMP, { recursive: true, force: true }));
 
 const LINUX = 'x86_64-unknown-linux-gnu';
 const WINDOWS = 'x86_64-pc-windows-msvc';
@@ -109,7 +113,7 @@ function options(overrides) {
     arch: 'x64',
     glibc: () => '2.39',
     env: {},
-    cacheDir: fs.mkdtempSync(path.join(os.tmpdir(), 'alcuin-npm-')),
+    cacheDir: fs.mkdtempSync(path.join(TMP, 'alcuin-npm-')),
     ...overrides,
   };
 }
@@ -205,7 +209,7 @@ test('Linux without glibc 2.39 is refused before any download', async () => {
 
 test('a cache folder that cannot be made stops with a message', async () => {
   const { fetch } = fakeFetch(linuxArchive);
-  const file = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'alcuin-npm-')), 'file');
+  const file = path.join(fs.mkdtempSync(path.join(TMP, 'alcuin-npm-')), 'file');
   fs.writeFileSync(file, '');
   await assert.rejects(ensure(options({ fetch, cacheDir: path.join(file, 'cache') })), /could not write .*file/);
 });
@@ -335,17 +339,18 @@ test('targets and cache folders follow the platform', () => {
   assert.equal(cacheRoot({}, 'linux', 'H'), path.join('H', '.cache', 'alcuin', 'npm'));
 });
 
-// Runs bin/alcuin.js, and so main, against a cache holding a shell script in place of alcuin.
-function runCached(args, bin = 'alcuin.js') {
-  const cache = fs.mkdtempSync(path.join(os.tmpdir(), 'alcuin-npm-'));
+// Runs bin/alcuin.js, and so main, with `run` (spawnSync or spawn) against a cache holding a shell
+// script in place of alcuin.
+function runCached(args, bin = 'alcuin.js', { mcpMode = 0o755, run = spawnSync } = {}) {
+  const cache = fs.mkdtempSync(path.join(TMP, 'alcuin-npm-'));
   const { version } = require('../package.json');
   const dir = path.join(cache, 'alcuin', 'npm', version, releaseTarget(process.platform, process.arch));
   fs.mkdirSync(dir, { recursive: true });
-  const script = '#!/bin/sh\nprintf "%s\\n" "$@"\n[ "$1" = pipe ] && kill -PIPE $$\n[ "$1" = term ] && kill -TERM $$\nexit 7\n';
+  const script = '#!/bin/sh\nprintf "%s\\n" "$@"\n[ "$1" = pipe ] && kill -PIPE $$\n[ "$1" = term ] && kill -TERM $$\n[ "$1" = sleep ] && echo $$ && exec sleep 30\nexit 7\n';
   fs.writeFileSync(path.join(dir, 'alcuin'), script, { mode: 0o755 });
   // An interpreter that is not there fails to start as a glibc build does on musl (ENOENT).
-  fs.writeFileSync(path.join(dir, 'alcuin-mcp'), '#!/nonexistent/sh\n', { mode: 0o755 });
-  return spawnSync(process.execPath, [path.join(__dirname, '..', 'bin', bin), ...args], {
+  fs.writeFileSync(path.join(dir, 'alcuin-mcp'), '#!/nonexistent/sh\n', { mode: mcpMode });
+  return run(process.execPath, [path.join(__dirname, '..', 'bin', bin), ...args], {
     env: { ...process.env, XDG_CACHE_HOME: cache },
     encoding: 'utf8',
   });
@@ -373,4 +378,28 @@ test('a binary that cannot start on Linux names the glibc it needs', { skip: pro
   const run = runCached([], 'alcuin-mcp.js');
   assert.equal(run.status, 1);
   assert.match(run.stderr, /could not start alcuin-mcp \(.*ENOENT\); the Linux releases need glibc 2\.39 or later\./);
+});
+
+test('a binary that cannot start for another reason names no glibc', { skip: process.platform !== 'linux' }, () => {
+  // Not executable, as on a noexec cache folder (EACCES).
+  const run = runCached([], 'alcuin-mcp.js', { mcpMode: 0o644 });
+  assert.equal(run.status, 1);
+  assert.match(run.stderr, /could not start alcuin-mcp \(.*EACCES\)\.\n$/);
+});
+
+test('a SIGTERM sent to the launcher ends the binary, then the launcher of the same signal', { skip: process.platform !== 'linux' }, async () => {
+  const launcher = runCached(['sleep'], 'alcuin.js', { run: spawn });
+  launcher.stdout.setEncoding('utf8');
+  const pid = await new Promise((resolve) => {
+    let out = '';
+    launcher.stdout.on('data', (chunk) => {
+      out += chunk;
+      const match = /^sleep\n(\d+)\n/.exec(out);
+      if (match) resolve(Number(match[1]));
+    });
+  });
+  const ended = new Promise((resolve) => launcher.on('exit', (code, signal) => resolve([code, signal])));
+  launcher.kill('SIGTERM');
+  assert.deepEqual(await ended, [null, 'SIGTERM']);
+  assert.throws(() => process.kill(pid, 0), { code: 'ESRCH' });
 });
