@@ -54,8 +54,9 @@ that manifest builds and bundles without publishing.
 
 The release also carries `alcuin-<version>.tgz`, the npm launcher in `npm/alcuin`
 packed with that release's archive checksums. Nothing publishes it to npm, and the
-checked-in `npm/alcuin/package.json` is private, so `npm publish` from a checkout
-refuses. To publish, download the tag's `alcuin-<version>.tgz` from the release (never
-a manual run's artefact: its checksums match no release archive), check it with
+checked-in `npm/alcuin/package.json` is private and only a tag push packs it public,
+so `npm publish` refuses a checkout and a manual or pull request run's package (whose
+checksums match no release archive). To publish, download the tag's
+`alcuin-<version>.tgz` from the release, check it with
 `gh attestation verify alcuin-<version>.tgz --repo yungSNAT/Alcuin`, then run
 `npm publish alcuin-<version>.tgz --access public`.
