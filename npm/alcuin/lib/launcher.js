@@ -33,12 +33,15 @@ function releaseTarget(platform, arch) {
   return target;
 }
 
+// A relative value is ignored, as the XDG specification says: it would let the working folder
+// supply what runs.
 function cacheRoot(env, platform, home) {
+  const absolute = (value) => (value && path.isAbsolute(value) ? value : undefined);
   if (platform === 'win32') {
-    return path.join(env.LOCALAPPDATA || path.join(home, 'AppData', 'Local'), 'alcuin', 'npm');
+    return path.join(absolute(env.LOCALAPPDATA) ?? path.join(home, 'AppData', 'Local'), 'alcuin', 'npm');
   }
   if (platform === 'darwin') return path.join(home, 'Library', 'Caches', 'alcuin', 'npm');
-  return path.join(env.XDG_CACHE_HOME || path.join(home, '.cache'), 'alcuin', 'npm');
+  return path.join(absolute(env.XDG_CACHE_HOME) ?? path.join(home, '.cache'), 'alcuin', 'npm');
 }
 
 // The archive's checksum comes from this package, so a mirror cannot change what runs; it must
@@ -224,7 +227,7 @@ async function ensure({ version, checksums, platform, arch, glibc, env, cacheDir
   }
   const expected = checksums[target];
   if (!/^[0-9a-f]{64}$/.test(expected ?? '')) {
-    throw new LauncherError(`this package has no checksum for ${target}; install a published release of it.`);
+    throw new LauncherError(`this package has no checksum for ${target}; install alcuin-${version}.tgz from a GitHub release.`);
   }
   const archive = `alcuin-${target}${exe ? '.zip' : '.tar.gz'}`;
   const buf = await download(`${downloadBase(env, version)}/${archive}`, fetchImpl);
@@ -291,8 +294,10 @@ async function main(bin) {
       fetch: globalThis.fetch,
     });
     // A terminal's Ctrl+C reaches the child too, so wait for it to exit instead of dying first. A
-    // SIGINT sent to the launcher's pid alone is not passed on; SIGTERM and SIGHUP are. The
-    // handlers go in before the spawn, in the same tick, so no signal falls between the two.
+    // SIGINT sent to the launcher's pid alone is not passed on; SIGTERM and SIGHUP are, except on
+    // Windows, which delivers no SIGTERM: a forced end of the launcher there leaves the binary
+    // running until its input closes. The handlers go in before the spawn, in the same tick, so
+    // no signal falls between the two.
     let child;
     process.on('SIGINT', () => {});
     for (const signal of ['SIGTERM', 'SIGHUP']) process.on(signal, () => child.kill(signal));
@@ -318,8 +323,10 @@ async function main(bin) {
       }
     });
   } catch (error) {
-    if (!(error instanceof LauncherError)) throw error;
-    console.error(`alcuin npm launcher: ${error.message}`);
+    // spawn throws some start failures (EFTYPE on Windows) instead of emitting them, and
+    // os.homedir throws when there is no home folder.
+    const message = error instanceof LauncherError ? error.message : `could not start ${bin} (${error.message}).`;
+    console.error(`alcuin npm launcher: ${message}`);
     process.exit(1);
   }
 }
