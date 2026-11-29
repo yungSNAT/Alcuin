@@ -49,62 +49,71 @@ fn abandoned_delivery_releases_unused_admission_but_preserves_target_authority()
 }
 
 #[tokio::test]
-async fn cancellation_after_promotion_reports_unsettled_cleanup_when_registry_is_unreadable() {
+async fn cancellation_after_promotion_releases_admission_or_reports_unsettled_cleanup() {
     tokio::task::spawn_blocking(|| {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .max_blocking_threads(1)
             .enable_all()
             .build()
             .unwrap();
-        runtime.block_on(async {
-            let home = tempfile::tempdir().unwrap();
-            let registry = ProfileRegistry::open(home.path()).unwrap();
-            let lock = DirectoryLock::acquire_until(
-                &registry.path().join("oracle-tab-leases.lock"),
-                deadline_cleanup(),
-            )
-            .unwrap();
-            let cancel = CancellationToken::new();
-            let mut admission = std::pin::pin!(registry.acquire_with_limit(
-                "PUBLIC-undelivered",
-                1,
-                Duration::from_secs(2),
-                &cancel,
-            ));
+        for malformed in [None, Some("{PUBLIC-incomplete")] {
+            runtime.block_on(async {
+                let home = tempfile::tempdir().unwrap();
+                let registry = ProfileRegistry::open(home.path()).unwrap();
+                let lock = DirectoryLock::acquire_until(
+                    &registry.path().join("oracle-tab-leases.lock"),
+                    deadline_cleanup(),
+                )
+                .unwrap();
+                let cancel = CancellationToken::new();
+                let mut admission = std::pin::pin!(registry.acquire_with_limit(
+                    "PUBLIC-undelivered",
+                    1,
+                    Duration::from_secs(2),
+                    &cancel,
+                ));
 
-            // Start the worker while the lock prevents promotion. Then let it finish
-            // without polling the future that would deliver the lease to its caller.
-            assert!(futures_util::poll!(admission.as_mut()).is_pending());
-            lock.release().unwrap();
-            tokio::task::spawn_blocking(|| {}).await.unwrap();
+                // Start the worker while the lock prevents promotion. Then let it finish
+                // without polling the future that would deliver the lease to its caller.
+                assert!(futures_util::poll!(admission.as_mut()).is_pending());
+                lock.release().unwrap();
+                tokio::task::spawn_blocking(|| {}).await.unwrap();
 
-            let path = registry.path().join(REGISTRY);
-            let persisted: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-            let leases = persisted["leases"].as_array().unwrap();
-            assert_eq!(leases.len(), 1);
-            assert_eq!(leases[0]["sessionId"], "PUBLIC-undelivered");
+                let path = registry.path().join(REGISTRY);
+                let persisted: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+                let leases = persisted["leases"].as_array().unwrap();
+                assert_eq!(leases.len(), 1);
+                assert_eq!(leases[0]["sessionId"], "PUBLIC-undelivered");
 
-            let malformed = "{PUBLIC-incomplete";
-            fs::write(&path, malformed).unwrap();
-            cancel.cancel();
-            let error = admission
-                .await
-                .err()
-                .expect("a cancelled delivery must not grant admission");
-            failed_releases().retain(|(path, _)| path != registry.path());
+                if let Some(malformed) = malformed {
+                    fs::write(&path, malformed).unwrap();
+                }
+                cancel.cancel();
+                let error = admission
+                    .await
+                    .err()
+                    .expect("a cancelled delivery must not grant admission");
+                failed_releases().retain(|(path, _)| path != registry.path());
 
-            assert!(
-                error.downcast_ref::<UnsettledAdmission>().is_some(),
-                "{error:#}"
-            );
-            assert!(
-                error.to_string().contains(
-                    "Browser admission was cancelled; exact admission cleanup remains pending"
-                ),
-                "{error:#}"
-            );
-            assert_eq!(fs::read_to_string(path).unwrap(), malformed);
-        });
+                if let Some(malformed) = malformed {
+                    assert!(
+                        error.downcast_ref::<UnsettledAdmission>().is_some(),
+                        "{error:#}"
+                    );
+                    assert!(
+                        error.to_string().contains(
+                            "Browser admission was cancelled; exact admission cleanup remains pending"
+                        ),
+                        "{error:#}"
+                    );
+                    assert_eq!(fs::read_to_string(path).unwrap(), malformed);
+                } else {
+                    assert!(error.downcast_ref::<UnsettledAdmission>().is_none(), "{error:#}");
+                    assert_eq!(error.to_string(), "Browser admission was cancelled");
+                    assert_eq!(registry.records().unwrap()["leases"], json!([]));
+                }
+            });
+        }
     })
     .await
     .unwrap();

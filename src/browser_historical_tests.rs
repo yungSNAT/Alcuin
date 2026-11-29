@@ -553,6 +553,132 @@ fn creatorless_completion_refuses_malformed_authority_and_failed_outputs() {
     }
 }
 #[tokio::test]
+async fn creatorless_completion_publishes_the_answer_before_closing_its_tab() {
+    use crate::cdp::fake::{self, Reply};
+
+    for drift in [false, true] {
+        let (home, store, initial, mut snapshot, _) = fixture();
+        let id = initial["id"].as_str().unwrap();
+        let initial = without_creator(&store, id, false);
+        let claim = initial["browser"]["runtime"]["ownedRecoveryTarget"]["claimId"].clone();
+        let output = home.path().join("PUBLIC answer.md");
+        let peer_output = output.clone();
+        let peer_store = store.clone();
+        let peer_id = id.to_owned();
+        let mut closed = false;
+        let fake = fake::browser(json!([]), move |request| match request.method.as_str() {
+            "Target.getTargets" => {
+                let mut targets = vec![json!({"targetId":"PUBLIC-user-tab","type":"page"})];
+                if !closed {
+                    targets.push(json!({"targetId":"PUBLIC-owned","type":"page"}));
+                }
+                Reply::Result(json!({"targetInfos":targets}))
+            }
+            "Target.attachToTarget" => {
+                assert_eq!(request.params["targetId"], "PUBLIC-owned");
+                Reply::Result(json!({"sessionId":"PUBLIC-cdp-session"}))
+            }
+            "Runtime.evaluate" => {
+                assert_eq!(request.session.as_deref(), Some("PUBLIC-cdp-session"));
+                let current = peer_store.stored_for_update(&peer_id).unwrap();
+                let marker = &current["browser"]["runtime"]["creatorlessRetirement"]["id"];
+                assert!(marker.is_string());
+                assert_eq!(request.arg()["retirementId"], *marker);
+                assert_eq!(request.arg()["claimId"], claim);
+                match request.dom() {
+                    Some("claimed-mark" | "claimed-rollback") => Reply::value(json!(true)),
+                    Some("claimed-inspect") => Reply::value(json!(!drift)),
+                    _ => panic!("unexpected retirement operation"),
+                }
+            }
+            "Target.closeTarget" => {
+                assert!(!drift && !closed);
+                assert_eq!(request.params["targetId"], "PUBLIC-owned");
+                let saved = peer_store.stored_for_update(&peer_id).unwrap();
+                assert_eq!(saved["status"], "completed");
+                assert_eq!(
+                    std::fs::read_to_string(&peer_output).unwrap(),
+                    "GPT-6 Pro said:\n\n**PUBLIC answer**\n"
+                );
+                closed = true;
+                Reply::Result(json!({"success":true}))
+            }
+            method => panic!("unexpected browser method {method}"),
+        })
+        .await;
+        let endpoint = fake.browser_ws();
+        let port = fake.port;
+        store
+            .update(id, |current| {
+                let mut browser = current["browser"].clone();
+                browser["runtime"]["chromePort"] = json!(port);
+                browser["runtime"]["chromeBrowserWSEndpoint"] = json!(endpoint);
+                browser["runtime"]["ownedRecoveryTarget"]["port"] = json!(port);
+                browser["runtime"]["ownedRecoveryTarget"]["browserWSEndpoint"] = json!(endpoint);
+                let options =
+                    sessions::merge_object(&current["options"], &json!({"writeOutputPath":output}));
+                Ok(Some(json!({"browser":browser,"options":options})))
+            })
+            .unwrap();
+        snapshot.endpoint.port = port;
+        snapshot.endpoint.browser_ws_endpoint = endpoint;
+        snapshot.tab["port"] = json!(port);
+        let cancel = CancellationToken::new();
+        let completion = crate::browser_chrome::TEST_STARTUP_LOCK
+            .scope(
+                home.path().join("PUBLIC-startup.lock"),
+                complete_owned(&store, id, &snapshot, &cancel),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(completion.session["status"], "completed");
+        assert_eq!(
+            std::fs::read_to_string(&output).unwrap(),
+            "GPT-6 Pro said:\n\n**PUBLIC answer**\n"
+        );
+        if drift {
+            assert!(completion.disposition.is_none());
+            assert!(
+                completion
+                    .cleanup_error
+                    .unwrap()
+                    .contains("marker or conversation changed")
+            );
+            let trace = fake.trace.lock().unwrap();
+            assert!(
+                trace.last().unwrap()["params"]["expression"]
+                    .as_str()
+                    .unwrap()
+                    .contains("alcuin-dom:claimed-rollback")
+            );
+        } else {
+            assert!(completion.cleanup_error.is_none());
+            assert_eq!(
+                completion.disposition.unwrap()["reason"],
+                "exact-target-absent"
+            );
+            assert_eq!(
+                completion.session["browser"]["runtime"]["targetDispositionPending"],
+                false
+            );
+        }
+        let mut methods = vec![
+            "Target.getTargets",
+            "Target.attachToTarget",
+            "Runtime.evaluate",
+            "Runtime.evaluate",
+        ];
+        methods.extend(if drift {
+            vec!["Runtime.evaluate"]
+        } else {
+            vec!["Target.closeTarget", "Target.getTargets"]
+        });
+        assert_eq!(fake.methods(), methods);
+    }
+}
+
+#[tokio::test]
 async fn creatorless_retirement_closes_only_after_fresh_authority_and_exact_marker() {
     use futures_util::{SinkExt, StreamExt};
     use tokio_tungstenite::{
@@ -1291,6 +1417,37 @@ fn historical_completion_cannot_reinterpret_a_native_journal() {
             .is_none()
     );
 }
+
+#[tokio::test]
+async fn native_completion_requires_its_recorded_admission_directory() {
+    let (home, store, saved, snapshot, creator) = fixture();
+    let id = saved["id"].as_str().unwrap();
+    let output = home.path().join("PUBLIC native answer.md");
+    let identity = ProcessIdentity::current().unwrap();
+    let saved = store
+        .update(id, |current| {
+            Ok(Some(json!({
+                "lifecycle": sessions::merge_object(&current["lifecycle"], &json!({"processIdentity": identity})),
+                "options": sessions::merge_object(&current["options"], &json!({"writeOutputPath": output})),
+            })))
+        })
+        .unwrap();
+    assert!(eligible(&saved, &snapshot).unwrap().is_some());
+    let journal = TargetJournal::open(&store).unwrap();
+    let record = journal.read(&creator["allocationId"]).unwrap();
+
+    let Err(error) = complete_owned(&store, id, &snapshot, &CancellationToken::new()).await else {
+        panic!("native completion accepted an absent admission directory");
+    };
+    assert_eq!(
+        error.to_string(),
+        "Native recovery has no recorded admission directory"
+    );
+    assert_eq!(store.stored_for_update(id).unwrap(), saved);
+    assert_eq!(journal.read(&creator["allocationId"]).unwrap(), record);
+    assert!(!output.exists());
+}
+
 #[tokio::test]
 async fn historical_review_cross_store_live_lease_prevents_completion() {
     let (home, store, saved, snapshot, creator) = fixture();
