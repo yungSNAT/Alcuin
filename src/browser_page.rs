@@ -40,7 +40,7 @@ pub(crate) struct CloudflareChallenge {
 impl std::fmt::Display for CloudflareChallenge {
     fn fmt(&self, output: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         output.write_str(if self.headless {
-            "Cloudflare challenge detected in headless mode. Re-run with --headful so you can solve the challenge."
+            "Cloudflare challenge detected in headless mode. Re-run without --browser-headless so you can solve the challenge."
         } else {
             "Cloudflare challenge detected. Complete the “Just a moment…” check in the open browser, then rerun."
         })
@@ -514,7 +514,7 @@ pub(crate) async fn answer_stop(
         )
     } else if watch.headless {
         format!(
-            "ChatGPT showed a bot or sign-in check before any answer, which Alcuin never passes; stopped without waiting for the answer deadline. A headless browser cannot show the check: {read} first, and rerun with --headful only if it shows no answer. {warning}"
+            "ChatGPT showed a bot or sign-in check before any answer, which Alcuin never passes; stopped without waiting for the answer deadline. A headless browser cannot show the check: {read} first, and rerun without --browser-headless only if it shows no answer. {warning}"
         )
     } else {
         format!(
