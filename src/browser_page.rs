@@ -421,18 +421,23 @@ pub(crate) async fn ui_warning(
 }
 /// Watches the answer wait of a consultation with no fallback provider for a usage-limit or
 /// challenge notice. The notice stops the wait only once it has stayed up for `window` on an
-/// idle page with no answer; `since` is when this sighting began.
+/// idle page with no answer; `since` is when this sighting began. `recovery` marks a read of a
+/// turn already sent, such as `alcuin session <id> --live`.
 pub(crate) struct BlockerWatch {
     pub(crate) session: String,
     pub(crate) headless: bool,
+    pub(crate) recovery: bool,
     pub(crate) window: Duration,
     pub(crate) since: Option<Instant>,
 }
 /// A usage-limit (true) or challenge (false) notice, by its words as `holds_retry_back` reads
-/// them: 'try again later' classes 'You've reached your message limit' as temporary.
+/// them: 'try again later' classes 'You've reached your message limit' as temporary. A notice
+/// that a limit is near, or that another model will answer, refuses nothing.
 fn blocker(text: String) -> Option<(bool, String)> {
     let words = warning_words(&text);
-    if LIMIT.is_match(&words) || RATE_LIMIT.is_match(&words) {
+    if NOT_REFUSED.is_match(&words) {
+        None
+    } else if LIMIT.is_match(&words) || RATE_LIMIT.is_match(&words) {
         Some((true, text))
     } else {
         CHALLENGE.is_match(&words).then_some((false, text))
@@ -440,6 +445,10 @@ fn blocker(text: String) -> Option<(bool, String)> {
 }
 static LIMIT: LazyLock<regex::Regex> =
     LazyLock::new(|| regex::Regex::new(r"(?-u:\b)limits?(?-u:\b)").expect("limit pattern"));
+static NOT_REFUSED: LazyLock<regex::Regex> = LazyLock::new(|| {
+    regex::Regex::new(r"(?-u:\b)(nearing|approaching|will use another model)(?-u:\b)")
+        .expect("not refused pattern")
+});
 
 /// A notice that ends the answer wait whilst no assistant message follows the prompt, worded and
 /// logged as `ui_warning` words it. ChatGPT's connection notice ends it at once (reference
@@ -495,7 +504,11 @@ pub(crate) async fn answer_stop(
         "read this turn with `alcuin session {} --live`",
         watch.session
     );
-    Some(anyhow::anyhow!(if limit {
+    Some(anyhow::anyhow!(if limit && watch.recovery {
+        format!(
+            "ChatGPT showed a usage or rate limit notice before any answer; stopped without waiting for the answer deadline. This read found no answer; send again once the limit resets. {warning}"
+        )
+    } else if limit {
         format!(
             "ChatGPT showed a usage or rate limit notice before any answer; stopped without waiting for the answer deadline. Once the limit resets, {read} before sending again. {warning}"
         )

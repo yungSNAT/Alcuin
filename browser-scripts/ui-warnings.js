@@ -28,14 +28,14 @@ return (() => {
         };
         const readsConversation = (element) => !turnNotice(element) &&
           conversation.some((node) => node.contains(element) || element.contains(node));
-        // A notice inside an assistant message before the latest prompt belongs to that earlier
-        // turn, so it never stops or describes a follow-up.
+        // A notice inside an assistant message, or a turn, before the latest prompt belongs to that
+        // earlier turn, so it never stops or describes a follow-up.
         const prompts = document.querySelectorAll(user);
         const latestPrompt = prompts[prompts.length - 1];
         const earlierTurn = (element) => {
-          const message = element.closest(reply);
-          return Boolean(message && latestPrompt) &&
-            Boolean(message.compareDocumentPosition(latestPrompt) & Node.DOCUMENT_POSITION_FOLLOWING);
+          const turn = element.closest(`${reply}, article, [data-turn-key]`);
+          return Boolean(turn && latestPrompt) && !turn.contains(latestPrompt) &&
+            Boolean(turn.compareDocumentPosition(latestPrompt) & Node.DOCUMENT_POSITION_FOLLOWING);
         };
         const selectors = [
           '[role="alert"]',

@@ -5130,8 +5130,9 @@ async fn wait_original_answer(
 /// must last before the wait fails (2 minutes at the default 1.2 s).
 const ANSWERLESS_WINDOWS: u32 = 100;
 /// How many terminal stability windows a usage-limit or challenge notice must stay up on an idle
-/// page with no answer before it ends the wait (6 seconds at the default 1.2 s).
-const BLOCKER_WINDOWS: u32 = 5;
+/// page with no answer before it ends the wait (30 seconds at the default 1.2 s): an answer can
+/// still arrive after the stop button goes, as `ANSWERLESS_WINDOWS` allows for.
+const BLOCKER_WINDOWS: u32 = 25;
 /// The usage-limit and challenge watch for `consultation`'s answer wait, reported under `session`.
 /// A consultation naming a fallback provider has none, so the fallback can still take the turn
 /// after the answer deadline and its recovery. That test is wider than the switch's: a switch
@@ -5143,6 +5144,7 @@ fn blocker_watch(
     consultation: &Value,
     session: &str,
     limits: &RunnerLimits,
+    recovery: bool,
 ) -> Option<crate::browser_page::BlockerWatch> {
     let config = &consultation["browser"]["config"];
     crate::browser_attempt::Provider::alternate(&config["fallbackProvider"])
@@ -5150,6 +5152,7 @@ fn blocker_watch(
         .then(|| crate::browser_page::BlockerWatch {
             session: session.to_owned(),
             headless: config["headless"] == true,
+            recovery,
             window: Duration::from_millis(limits.stable_ms) * BLOCKER_WINDOWS,
             since: None,
         })
@@ -5236,7 +5239,7 @@ async fn wait_answer(
         .as_str()
         .unwrap_or(id)
         .to_owned();
-    let mut watch = blocker_watch(&store.require(&progress)?, &progress, limits);
+    let mut watch = blocker_watch(&store.require(&progress)?, &progress, limits, recovery);
     let mut research_observed = false;
     let mut plan_seen = metadata["browser"]["runtime"]["researchPlan"].clone();
     // Reference monitorDeepResearch progress lines for a new research turn.
@@ -5272,6 +5275,10 @@ async fn wait_answer(
         let verified =
             crate::browser_privacy::require(reservation.page(), limits.command, cancel).await;
         if stalls.check(verified)?.is_none() {
+            // A notice counts only across polls that saw it, never across a stall.
+            if let Some(watch) = watch.as_mut() {
+                watch.since = None;
+            }
             pause(nap(), cancel).await?;
             continue;
         }
@@ -5384,6 +5391,9 @@ async fn wait_answer(
                 )
                 .await;
             let Some(read) = stalls.check(read)? else {
+                if let Some(watch) = watch.as_mut() {
+                    watch.since = None;
+                }
                 pause(nap(), cancel).await?;
                 continue;
             };
