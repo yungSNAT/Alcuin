@@ -277,7 +277,7 @@ jobs:
           mkdir -p "$RUNNER_TEMP/npm"
           cd npm/alcuin
           npm pkg set version="$version"
-          npm pkg delete private
+          if [ "$tag" = true ]; then npm pkg delete private; fi
           npm pack --pack-destination "$RUNNER_TEMP/npm"
           cd "$RUNNER_TEMP/npm"
           # Only a tag's package can be published: a manual or pull request run's checksums match no release.
