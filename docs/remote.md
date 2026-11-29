@@ -39,6 +39,8 @@ alcuin bridge client --connect bridge-connection.json
 
 This writes `browser.remoteHost` and `browser.remoteToken` to `~/.oracle/config.json` and checks that the service answers. `--no-write-config` checks without writing, and `--no-test` writes without checking. A config value wins over the environment variables, and a project's `.oracle/config.json` cannot set either ([Configuration](configuration.md#what-a-project-file-may-set)).
 
+The service opens ChatGPT only. A run or `alcuin restart` that asks for Grok or Gemini directly (`--browser-provider grok` or `gemini`) is refused before anything is sent; drop `--browser-provider`, or run without a remote host. A fallback set with `--browser-fallback`, the MCP `consult` tool's `browserFallback` argument or `fallbackProvider` under `browser` in your user config never fires on a remote run: the prompt goes to the service's ChatGPT only, and a failure stays a failure.
+
 `alcuin bridge doctor` reports the remote host and token it would use, where each came from, and whether the browser prerequisites are met.
 
 ## Recover a remote result
