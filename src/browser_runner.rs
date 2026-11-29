@@ -5211,6 +5211,12 @@ async fn wait_answer(
         .as_str()
         .unwrap_or(id)
         .to_owned();
+    // A usage-limit or challenge notice ends the wait at once unless a consented fallback
+    // provider may still take the turn after the deadline and its recovery.
+    let blockers = crate::browser_attempt::Provider::alternate(
+        &store.require(&progress)?["browser"]["config"]["fallbackProvider"],
+    )
+    .is_none();
     let mut research_observed = false;
     let mut plan_seen = metadata["browser"]["runtime"]["researchPlan"].clone();
     // Reference monitorDeepResearch progress lines for a new research turn.
@@ -5373,22 +5379,21 @@ async fn wait_answer(
                 None => failed,
             });
         }
-        // With no answer yet, ChatGPT's connection notice means none is coming.
+        // With no answer yet, ChatGPT's connection, usage-limit or challenge notice means none is
+        // coming. An answer being written is never stopped, whatever its words.
         if !deep
             && observed["pending"] == true
-            && let Some(warning) = crate::browser_page::connection_warning(
+            && let Some(stop) = crate::browser_page::answer_stop(
                 reservation.page(),
                 "the assistant",
+                blockers,
                 limits.command,
                 cancel,
                 &|line| page_log(store, id, line),
             )
             .await
         {
-            return Err(
-                anyhow::Error::from(crate::browser_provider::Failure::GenerationFailed)
-                    .context(warning),
-            );
+            return Err(stop);
         }
         if let Some(line) = monitor.line(started.elapsed().as_millis() as u64, &observed) {
             let log = store.require(&progress)?;

@@ -419,27 +419,69 @@ pub(crate) async fn ui_warning(
     let (kind, message) = first_ui_warning(&raw)?;
     Some(warning_error(kind, &message, wait_target, log))
 }
-/// ChatGPT's connection notice, worded and logged as `ui_warning` words it. The reference fails
-/// the answer wait on it at once (0.23.1), where other warnings wait for the answer deadline. A
-/// failed read finds no warning.
-pub(crate) async fn connection_warning(
+/// ChatGPT refused the turn behind a usage limit or a bot or sign-in check, so no answer is
+/// coming. Alcuin never passes a check; it reports the notice and stops.
+#[derive(Debug)]
+pub(crate) enum Blocked {
+    Limit(String),
+    Challenge(String),
+}
+impl std::fmt::Display for Blocked {
+    fn fmt(&self, output: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Limit(warning) => write!(
+                output,
+                "ChatGPT refused the turn with a usage or rate limit; stopped without waiting for the answer deadline. Retry once the limit resets. {warning}"
+            ),
+            Self::Challenge(warning) => write!(
+                output,
+                "ChatGPT asked for a bot or sign-in check, which Alcuin never passes; stopped without waiting for the answer deadline. Complete the check in the open browser, then rerun. {warning}"
+            ),
+        }
+    }
+}
+impl std::error::Error for Blocked {}
+
+/// A notice that ends the answer wait at once, worded and logged as `ui_warning` words it:
+/// ChatGPT's connection notice (reference 0.23.1) and, with `blockers`, a usage-limit or
+/// challenge notice. Other warnings wait for the answer deadline. A failed read finds none.
+pub(crate) async fn answer_stop(
     page: &Cdp,
     wait_target: &str,
+    blockers: bool,
     timeout: Duration,
     cancel: &CancellationToken,
     log: &(dyn Fn(&str) + Sync),
-) -> Option<String> {
+) -> Option<anyhow::Error> {
     let raw = page
         .evaluate_with_arguments(UI_WARNINGS, &json!([{}]), timeout, cancel)
         .await
         .ok()?;
-    let message = ui_warning_texts(&raw).find(|text| CONNECTION.is_match(&warning_words(text)))?;
-    Some(warning_error(
-        "temporary_unavailable",
-        &message,
-        wait_target,
-        log,
-    ))
+    if let Some(message) =
+        ui_warning_texts(&raw).find(|text| CONNECTION.is_match(&warning_words(text)))
+    {
+        let warning = warning_error("temporary_unavailable", &message, wait_target, log);
+        return Some(
+            anyhow::Error::from(crate::browser_provider::Failure::GenerationFailed)
+                .context(warning),
+        );
+    }
+    if !blockers {
+        return None;
+    }
+    let (kind, message) = ui_warning_texts(&raw).find_map(|text| {
+        Some((classify_ui_warning(&text)?, text))
+            .filter(|(kind, _)| matches!(*kind, "rate_limit" | "auth_or_challenge"))
+    })?;
+    let warning = warning_error(kind, &message, wait_target, log);
+    Some(
+        if kind == "rate_limit" {
+            Blocked::Limit(warning)
+        } else {
+            Blocked::Challenge(warning)
+        }
+        .into(),
+    )
 }
 fn warning_error(
     kind: &str,
@@ -571,6 +613,9 @@ async fn press_chat(
     Ok(())
 }
 
+#[cfg(test)]
+#[path = "browser_page_blocker_tests.rs"]
+mod blocker_tests;
 #[cfg(test)]
 #[path = "browser_page_coverage2_tests.rs"]
 mod coverage2_tests;
