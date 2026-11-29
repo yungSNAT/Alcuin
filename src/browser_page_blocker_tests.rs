@@ -143,7 +143,7 @@ async fn a_headless_challenge_reads_the_turn_before_any_rerun() {
     let seen = stop_for(notice("captcha_required"), &idle(), Some(&mut watch)).await;
     let message = seen.stop.unwrap().to_string();
     assert!(
-        message.contains("A headless browser cannot show the check: read this turn with `alcuin session PUBLIC-session --live` first, and rerun with --headful only if it shows no answer."),
+        message.contains("A headless browser cannot show the check: read this turn with `alcuin session PUBLIC-session --live` first, and rerun without --browser-headless only if it shows no answer."),
         "{message}"
     );
     assert!(!message.contains("Complete the check"), "{message}");
