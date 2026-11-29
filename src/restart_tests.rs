@@ -454,6 +454,16 @@ fn restart_keeps_the_saved_direct_provider_and_a_remote_host_refuses_it() {
         );
         assert_eq!(store.list(false).unwrap().len(), sessions);
     }
+    // A saved value this build does not accept is refused, never read as ChatGPT.
+    let mut meta = metadata("browser");
+    meta["options"]["browserProvider"] = json!("claude");
+    let error = saved_request(&meta, home.path(), &Environment::new())
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("Browser provider must be chatgpt, grok or gemini"),
+        "{error}"
+    );
 }
 #[test]
 fn restart_routes_saved_azure_options_without_current_azure_environment() {
