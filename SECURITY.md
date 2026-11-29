@@ -4,9 +4,11 @@
 
 Alcuin runs as a local CLI and a stdio MCP server under your account. It:
 
-- drives a signed-in ChatGPT (and, if you enable the fallback, Grok) session in a Chrome profile it controls, and can attach to a Chrome you already run when you ask it to;
+- drives a signed-in ChatGPT session in a Chrome profile it controls, and can attach to a Chrome you already run when you ask it to; a Grok or Gemini run uses its own separate signed-in profile (`grok-browser-profile` or `gemini-browser-profile` under `~/.oracle`, or under `ORACLE_HOME_DIR` when set), never ChatGPT's or its cookies;
 - can read Chrome cookies for chatgpt.com when you enable cookie sync;
-- sends your prompt and the files you select to the provider you chose: OpenAI (ChatGPT or the API), Azure OpenAI, or xAI (grok.com, when the fallback is enabled);
+- sends your prompt and the files you select to the provider you chose: OpenAI (ChatGPT or the API) or Azure OpenAI;
+- sends your prompt and system prompt, never files, to xAI (grok.com) or Google (gemini.google.com) only when you choose that provider: directly with `--browser-provider grok` or `gemini`, or as the fallback with `--browser-fallback grok` or `gemini` (or `fallbackProvider` under `browser` in your config), which fires only after a ChatGPT failure that [docs/browser.md](docs/browser.md#gemini) describes and may send a prompt ChatGPT already received;
+- with `--remote-host`, sends your prompt and files to the `alcuin serve` host you name, which runs them in its own browser;
 - reads API keys from the environment for API runs;
 - stores prompts, answers and session logs under `~/.oracle`.
 
