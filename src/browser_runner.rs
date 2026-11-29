@@ -5256,6 +5256,9 @@ async fn wait_answer(
         )?;
     }
     loop {
+        // A notice counts only across polls that reach the notice check, never across a stall:
+        // this poll's window start is restored only just before that check.
+        let since = watch.as_mut().and_then(|watch| watch.since.take());
         anyhow::ensure!(
             !cancel.is_cancelled(),
             "Browser operation cancelled; recovery retained"
@@ -5275,10 +5278,6 @@ async fn wait_answer(
         let verified =
             crate::browser_privacy::require(reservation.page(), limits.command, cancel).await;
         if stalls.check(verified)?.is_none() {
-            // A notice counts only across polls that saw it, never across a stall.
-            if let Some(watch) = watch.as_mut() {
-                watch.since = None;
-            }
             pause(nap(), cancel).await?;
             continue;
         }
@@ -5391,9 +5390,6 @@ async fn wait_answer(
                 )
                 .await;
             let Some(read) = stalls.check(read)? else {
-                if let Some(watch) = watch.as_mut() {
-                    watch.since = None;
-                }
                 pause(nap(), cancel).await?;
                 continue;
             };
@@ -5408,6 +5404,9 @@ async fn wait_answer(
                 )),
                 None => failed,
             });
+        }
+        if let Some(watch) = watch.as_mut() {
+            watch.since = since;
         }
         // With no answer yet, ChatGPT's connection notice, or a usage-limit or challenge notice
         // that stays up on an idle page, means none is coming. A turn ChatGPT is working on, or
