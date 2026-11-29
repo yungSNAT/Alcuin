@@ -11,8 +11,9 @@ const ANSWER: &str = "PUBLIC original Gemini runner answer";
 /// A public stand-in for gemini.google.com/app. "late" renders Temporary Chat, its
 /// pressed state and the Send button after a delay; "active" opens in Temporary Chat.
 /// Each other case breaks one guarantee: "focus" leaves Temporary Chat when the composer
-/// takes focus, "no-high" offers only a locked High level, "after-send" leaves Temporary
-/// Chat once Send is clicked, "no-send" disables Send once the dispatch is journalled and
+/// takes focus, "no-high" offers only a locked High level, "lock-icon" marks High locked
+/// only by a text-free `<mat-icon fonticon="lock">`, as the live page does, "after-send"
+/// leaves Temporary Chat once Send is clicked, "no-send" disables Send once the dispatch is journalled and
 /// "nav-fail" fails navigation and "no-answer" never returns a response.
 fn document(case: &str) -> String {
     let config = json!({"case":case,"answer":ANSWER});
@@ -33,7 +34,7 @@ if(cfg.case==='no-send'){{const set=Storage.prototype.setItem;Storage.prototype.
 if(cfg.case==='focus')editor.addEventListener('focus',()=>temporary.setAttribute('aria-pressed','false'));
 picker.onclick=()=>{{menu.hidden=!menu.hidden;menu.innerHTML='<gem-menu-item data-mode-id="neon">Deeper analysis 4 Neon</gem-menu-item><gem-menu-item>Thinking level</gem-menu-item>';
 menu.children[0].onclick=()=>{{picker.setAttribute('aria-label','Open mode picker, currently Neon Low');setTimeout(()=>{{menu.hidden=true;menu.innerHTML='';}},50);}};
-menu.children[1].onclick=()=>{{const level=document.createElement('gem-menu-item');level.innerText='High';if(cfg.case==='no-high')level.setAttribute('aria-disabled','true');level.onclick=()=>{{picker.setAttribute('aria-label','Open mode picker, currently Neon High');menu.hidden=true;}};menu.append(level);}};}};
+menu.children[1].onclick=()=>{{const level=document.createElement('gem-menu-item');level.innerText='High';if(cfg.case==='no-high')level.setAttribute('aria-disabled','true');if(cfg.case==='lock-icon'){{const icon=document.createElement('mat-icon');icon.setAttribute('fonticon','lock');level.append(icon);}}level.onclick=()=>{{picker.setAttribute('aria-label','Open mode picker, currently Neon High');menu.hidden=true;}};menu.append(level);}};}};
 sendButton.onclick=()=>{{PUBLICGeminiSend('send');
 const user=document.createElement('user-query');user.innerHTML='<div class="query-text"></div>';
 for(const block of editor.children){{const line=document.createElement('p');line.className='query-text-line';line.textContent=block.textContent;user.firstChild.append(line);}}
@@ -62,6 +63,7 @@ pub(crate) async fn native_cases(browser: &Cdp, endpoint: &AttachmentEndpoint) -
         "active",
         "focus",
         "no-high",
+        "lock-icon",
         "after-send",
         "no-send",
         "nav-fail",
@@ -180,7 +182,7 @@ pub(crate) async fn native_cases(browser: &Cdp, endpoint: &AttachmentEndpoint) -
             let saved = store.require(&link.child_id)?;
             let refusal = match case {
                 "focus" => Some((0, "Gemini composer could not be prepared (focus)", false)),
-                "no-high" => Some((
+                "no-high" | "lock-icon" => Some((
                     0,
                     "Gemini 4 Neon and High thinking could not be verified (select-high)",
                     false,
