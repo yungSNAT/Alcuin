@@ -167,7 +167,11 @@ async fn a_notice_stops_only_once_it_has_stayed_up_for_the_window() {
     let first = watch.since.expect("the first sighting starts the window");
     let seen = stop_for(limit.clone(), &idle(), Some(&mut watch)).await;
     assert!(seen.stop.is_none());
-    assert_eq!(watch.since, Some(first), "a second sighting keeps the start");
+    assert_eq!(
+        watch.since,
+        Some(first),
+        "a second sighting keeps the start"
+    );
     // Any poll without the notice on an idle page restarts the window.
     for (notices, observed) in [
         (json!([]), idle()),
@@ -182,7 +186,10 @@ async fn a_notice_stops_only_once_it_has_stayed_up_for_the_window() {
         assert!(seen.stop.is_none());
         assert!(watch.since.is_none(), "{observed}");
     }
-    watch.since = Instant::now().checked_sub(window);
+    // The same notice once the window has passed stops the wait.
+    watch.window = Duration::from_millis(10);
+    watch.since = Some(Instant::now());
+    tokio::time::sleep(Duration::from_millis(20)).await;
     let seen = stop_for(limit, &idle(), Some(&mut watch)).await;
     assert!(
         seen.stop
