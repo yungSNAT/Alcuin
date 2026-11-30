@@ -5129,6 +5129,34 @@ async fn wait_original_answer(
 /// How many terminal stability windows a 'Response complete' announcement with no answer unit
 /// must last before the wait fails (2 minutes at the default 1.2 s).
 const ANSWERLESS_WINDOWS: u32 = 100;
+/// How many terminal stability windows a usage-limit or challenge notice must stay up on an idle
+/// page with no answer before it ends the wait (30 seconds at the default 1.2 s): an answer can
+/// still arrive after the stop button goes, as `ANSWERLESS_WINDOWS` allows for.
+const BLOCKER_WINDOWS: u32 = 25;
+/// The usage-limit and challenge watch for `consultation`'s answer wait, reported under `session`.
+/// A consultation naming a fallback provider has none, so the fallback can still take the turn
+/// after the answer deadline and its recovery. That test is wider than the switch's: a switch
+/// also needs consent from the request or personal config and a first text-only turn with no
+/// attached files, artifacts, native capture or resumed conversation (`switch_eligible`). Such a
+/// run with a fallback that cannot switch waits out the answer deadline on the notice, as every
+/// run did before this watch.
+fn blocker_watch(
+    consultation: &Value,
+    session: &str,
+    limits: &RunnerLimits,
+    recovery: bool,
+) -> Option<crate::browser_page::BlockerWatch> {
+    let config = &consultation["browser"]["config"];
+    crate::browser_attempt::Provider::alternate(&config["fallbackProvider"])
+        .is_none()
+        .then(|| crate::browser_page::BlockerWatch {
+            session: session.to_owned(),
+            headless: config["headless"] == true,
+            recovery,
+            window: Duration::from_millis(limits.stable_ms) * BLOCKER_WINDOWS,
+            since: None,
+        })
+}
 /// How many command budgets the answer wait rides out page reads that give no result (10 minutes
 /// at the default 60 s). ChatGPT keeps generating meanwhile, and giving up loses the answer.
 const PAGE_STALL_COMMANDS: u32 = 10;
@@ -5211,6 +5239,7 @@ async fn wait_answer(
         .as_str()
         .unwrap_or(id)
         .to_owned();
+    let mut watch = blocker_watch(&store.require(&progress)?, &progress, limits, recovery);
     let mut research_observed = false;
     let mut plan_seen = metadata["browser"]["runtime"]["researchPlan"].clone();
     // Reference monitorDeepResearch progress lines for a new research turn.
@@ -5227,6 +5256,9 @@ async fn wait_answer(
         )?;
     }
     loop {
+        // A notice counts only across polls that reach the notice check, never across a stall:
+        // this poll's window start is restored only just before that check.
+        let since = watch.as_mut().and_then(|watch| watch.since.take());
         anyhow::ensure!(
             !cancel.is_cancelled(),
             "Browser operation cancelled; recovery retained"
@@ -5373,22 +5405,24 @@ async fn wait_answer(
                 None => failed,
             });
         }
-        // With no answer yet, ChatGPT's connection notice means none is coming.
+        if let Some(watch) = watch.as_mut() {
+            watch.since = since;
+        }
+        // With no answer yet, ChatGPT's connection notice, or a usage-limit or challenge notice
+        // that stays up on an idle page, means none is coming. A turn ChatGPT is working on, or
+        // whose answer is being written, is never stopped by a notice.
         if !deep
-            && observed["pending"] == true
-            && let Some(warning) = crate::browser_page::connection_warning(
+            && let Some(stop) = crate::browser_page::answer_stop(
                 reservation.page(),
-                "the assistant",
+                &observed,
+                watch.as_mut(),
                 limits.command,
                 cancel,
                 &|line| page_log(store, id, line),
             )
             .await
         {
-            return Err(
-                anyhow::Error::from(crate::browser_provider::Failure::GenerationFailed)
-                    .context(warning),
-            );
+            return Err(stop);
         }
         if let Some(line) = monitor.line(started.elapsed().as_millis() as u64, &observed) {
             let log = store.require(&progress)?;
@@ -6402,6 +6436,9 @@ async fn retire_absent_target(
     let result=store.update(id,|meta|{anyhow::ensure!(meta==saved_raw,"Recovery owner changed during absence inspection");Ok(Some(json!({"recoveryRequired":false,"cleanupWarning":null,"browser":merge_object(&meta["browser"],&json!({"runtime":merge_object(&meta["browser"]["runtime"],&json!({"targetDispositionPending":false,"targetRetiredAt":timestamp()}))}))})))})?;
     Ok(result)
 }
+#[cfg(test)]
+#[path = "browser_runner_blocker_tests.rs"]
+mod blocker_tests;
 #[cfg(test)]
 #[path = "browser_runner_coverage2_tests.rs"]
 mod coverage2_tests;
