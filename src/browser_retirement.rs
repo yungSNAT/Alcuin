@@ -3829,8 +3829,16 @@ pub(crate) mod tests {
     async fn a_harvest_of_a_session_the_store_cannot_read_closes_nothing() {
         let home = tempfile::tempdir().unwrap();
         let store = SessionStore::new(home.path().join(".oracle"));
+        // A missing session reads as a placeholder; metadata naming another session does not.
+        let dir = store.directory("PUBLIC-unknown").unwrap();
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("meta.json"), r#"{"id":"PUBLIC-other"}"#).unwrap();
         close_harvested(&store, "PUBLIC-unknown", "PUBLIC-failed-target").await;
         assert!(store.stored_for_update("PUBLIC-unknown").is_err());
+        assert_eq!(
+            std::fs::read_to_string(dir.join("meta.json")).unwrap(),
+            r#"{"id":"PUBLIC-other"}"#
+        );
     }
     /// A failed consultation whose failed attempt (status `status`) sent its prompt a minute
     /// ago, so its tab `PUBLIC-failed-target` is still kept for recovery, on a live local
