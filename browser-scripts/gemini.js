@@ -72,8 +72,8 @@ async (cfg) => { // NOSONAR: the file is one function expression, which Rust cal
     .some(el => /(?:usage limit|switch(?:ed|ing) to|try again later|upgrade to)/i.test(label(el)));
 
   // Gemini's Copy writes the answer as Markdown, which innerText loses (list numbers, link
-  // URLs, code fences). Keep both clipboard routes intercepted until Copy writes or times out.
-  // Cache only a successful capture for this dispatch and rendering.
+  // URLs, code fences). Keep the clipboard routes intercepted until Copy writes or times out.
+  // Cache the capture, or its absence, for this dispatch and rendering, so Copy is clicked once.
   const copied = async (content, button) => {
     const html = content.innerHTML;
     const saved = window.__alcuinGeminiCopy;
@@ -103,9 +103,10 @@ async (cfg) => { // NOSONAR: the file is one function expression, which Rust cal
       const text = await Promise.race([captured, new Promise(resolve => {
         timer = setTimeout(() => resolve(null), 250);
       })]);
-      if (!text?.trim() || content.innerHTML !== html) return null;
-      window.__alcuinGeminiCopy = {id: cfg.id, html, text};
-      return text;
+      if (content.innerHTML !== html) return null;
+      const result = text?.trim() ? text : null;
+      window.__alcuinGeminiCopy = {id: cfg.id, html, text: result};
+      return result;
     } finally {
       clearTimeout(timer);
       if (clipboard) Object.assign(clipboard, {writeText, write});
