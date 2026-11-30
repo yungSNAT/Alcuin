@@ -1570,8 +1570,12 @@ mod tests {
             // child writes its coverage profile and leave a truncated .profraw that fails the
             // coverage report. The next attempt waits out a 2 s backoff, so nothing is running.
             if let Ok(text) = std::fs::read_to_string(marker.with_extension("attempts"))
-                && let Some(second) = text.lines().nth(1)
-                && crate::process::ProcessIdentity::read(second.parse().unwrap())
+                && let Some(second) = text
+                    .split_inclusive('\n')
+                    .nth(1)
+                    .and_then(|line| line.strip_suffix('\n'))
+                    .and_then(|pid| pid.parse().ok())
+                && crate::process::ProcessIdentity::read(second)
                     .is_ok_and(|identity| identity.is_none())
             {
                 break;
