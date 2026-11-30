@@ -579,3 +579,61 @@ fn a_reopened_tab_closes_only_for_a_harvest_with_a_complete_answer() {
     }
     assert!(!closes_reopened(true, None));
 }
+/// A tab named with `--browser-tab` is the caller's: a harvest reads it as it stands and leaves
+/// it open, even when the caller asked for reopened tabs to close.
+#[tokio::test]
+async fn an_explicit_harvest_reads_the_named_tab_and_leaves_it_open() {
+    use crate::cdp::fake::{self, Reply};
+    const URL: &str = "https://chatgpt.com/c/public-conversation";
+    let page = json!({"targetId":"PUBLIC-named","type":"page","url":URL});
+    let listed = json!([page.clone()]);
+    let browser = fake::browser(listed, move |request| match request.method.as_str() {
+        "Target.getTargets" => Reply::Result(json!({"targetInfos":[page.clone()]})),
+        "Target.attachToTarget" => Reply::Result(json!({"sessionId":"PUBLIC-observation"})),
+        "Runtime.evaluate" => Reply::value(json!({"url":URL,"assistantCount":1,
+            "assistantFollowsLatestUser":true,"lastAssistantText":"PUBLIC answer",
+            "assistantSnapshot":{"text":"PUBLIC answer"},"lastUserText":"PUBLIC prompt",
+            "promptReady":true,"stopExists":false,"completionVisible":true})),
+        _ => Reply::ok(),
+    })
+    .await;
+    let home = tempfile::tempdir().unwrap();
+    let store = SessionStore::new(home.path().join(".oracle"));
+    let meta = store
+        .create(
+            json!({"prompt":"PUBLIC prompt","model":"gpt-6-pro","mode":"browser"}),
+            home.path(),
+            None,
+        )
+        .unwrap();
+    let id = meta["id"].as_str().unwrap();
+    let ws = browser.browser_ws();
+    store.update(id,|_|Ok(Some(json!({"mode":"browser","browser":{"config":{"inputTimeoutMs":10_000},"runtime":{
+        "chromeHost":"127.0.0.1","chromePort":browser.port,"chromeBrowserWSEndpoint":ws,"submittedPromptHash":"PUBLIC-hash"}}})))).unwrap();
+    let options = InspectionOptions {
+        reference: Some("PUBLIC-named".into()),
+        recover: false,
+        close_recovered: true,
+        ..Default::default()
+    };
+    let snapshot = harvest(
+        &store,
+        id,
+        &options,
+        &Environment::new(),
+        &CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(snapshot.tab["targetId"], "PUBLIC-named");
+    assert_eq!(snapshot.tab["lastAssistantMarkdown"], "PUBLIC answer");
+    assert!(snapshot.integrity.explicit_target);
+    assert!(
+        !browser
+            .methods()
+            .iter()
+            .any(|method| method == "Target.closeTarget"),
+        "{:?}",
+        browser.methods()
+    );
+}

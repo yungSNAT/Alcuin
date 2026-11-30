@@ -3564,3 +3564,6 @@ mod heartbeat_option_tests {
         );
     }
 }
+#[cfg(test)]
+#[path = "cli_harvest_tests.rs"]
+mod harvest_tests;
