@@ -1571,10 +1571,8 @@ mod tests {
             // coverage report. The next attempt waits out a 2 s backoff, so nothing is running.
             if let Ok(text) = std::fs::read_to_string(marker.with_extension("attempts"))
                 && let Some(second) = text.lines().nth(1)
-                && matches!(
-                    crate::process::ProcessIdentity::read(second.parse().unwrap()),
-                    Ok(None)
-                )
+                && crate::process::ProcessIdentity::read(second.parse().unwrap())
+                    .is_ok_and(|identity| identity.is_none())
             {
                 break;
             }
