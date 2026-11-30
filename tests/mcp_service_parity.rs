@@ -280,6 +280,12 @@ async fn validation_and_engine_texts_match_the_reference() {
             json!({"prompt":PROMPT,"models":["gpt-6-pro"]}),
             "Unrecognized key(s) in object: 'models'",
         ),
+        // A direct provider is a CLI choice; MCP cannot reach a host that would drop it.
+        (
+            "consult",
+            json!({"prompt":PROMPT,"engine":"browser","browserProvider":"gemini"}),
+            "Unrecognized key(s) in object: 'browserProvider'",
+        ),
         (
             "consult",
             json!({"prompt":PROMPT,"engine":"browser","browserResearchMode":"deep"}),
