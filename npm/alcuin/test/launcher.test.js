@@ -360,9 +360,65 @@ test('a download that stops sending is abandoned, before or after its headers', 
       await stall(signal);
     })(),
   });
-  for (const fetch of [silent, stalled]) {
+  // Node 20.0 to 20.5 abort a body with a plain AbortError, dropping the reason.
+  const plain = async (url, { signal }) => ({
+    ok: true,
+    status: 200,
+    headers: new Headers(),
+    body: (async function* () {
+      await stall(signal).catch(() => {
+        throw new DOMException('This operation was aborted', 'AbortError');
+      });
+    })(),
+  });
+  for (const fetch of [silent, stalled, plain]) {
     await assert.rejects(ensure(options({ fetch, stallMs: 20 })), /could not download .*\(no data for 0\.02 s\); nothing was run/);
   }
+});
+
+test('the stall timer restarts when the headers arrive', async (t) => {
+  t.mock.method(console, 'error', () => {});
+  // Each wait is under stallMs and both together are over it; an abort ends either one.
+  const pause = (signal) =>
+    new Promise((resolve, reject) => {
+      setTimeout(resolve, 150);
+      signal.addEventListener('abort', () => reject(signal.reason));
+    });
+  const slow = async (url, { signal }) => {
+    await pause(signal);
+    return {
+      ok: true,
+      status: 200,
+      headers: new Headers(),
+      body: (async function* () {
+        await pause(signal);
+        yield linuxArchive;
+      })(),
+    };
+  };
+  await ensure(options({ fetch: slow, stallMs: 250 }));
+});
+
+test('a declared length is read into one buffer of that size, and more than it is refused', async (t) => {
+  t.mock.method(console, 'error', () => {});
+  // The body reuses one scratch buffer, so a launcher that kept each chunk until the end would
+  // hold the archive twice and here would also check the wrong bytes.
+  const declared = (body, length) => async () => ({
+    ok: true,
+    status: 200,
+    headers: new Headers({ 'content-length': String(length) }),
+    body: (function* () {
+      const scratch = new Uint8Array(64);
+      for (let at = 0; at < body.length; at += scratch.length) {
+        const piece = body.subarray(at, at + scratch.length);
+        scratch.set(piece);
+        yield scratch.subarray(0, piece.length);
+      }
+    })(),
+  });
+  assert.ok(linuxArchive.length > 128);
+  await ensure(options({ fetch: declared(linuxArchive, linuxArchive.length) }));
+  await assert.rejects(ensure(options({ fetch: declared(linuxArchive, 10) })), /could not download .*\(more than the 10 bytes declared\); nothing was run/);
 });
 
 test('targets and cache folders follow the platform', () => {
