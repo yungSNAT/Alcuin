@@ -86,6 +86,14 @@ fn prepare_with_base(
         request.browser["endMarker"] != true,
         "The browser end marker is a local browser check; --remote-host does not negotiate this capability yet. Use local Chrome or --browser-attach-running."
     );
+    // The host opens ChatGPT only (remote_driver builds its options without a provider).
+    anyhow::ensure!(
+        request.options["browserProvider"].is_null(),
+        "--browser-provider {} cannot be sent to a remote browser host, which opens ChatGPT only. Nothing was sent. Run without a remote host (no --remote-host, ORACLE_REMOTE_HOST or remoteHost under browser in your user config), or start a new run without --browser-provider.",
+        request.options["browserProvider"]
+            .as_str()
+            .unwrap_or_default()
+    );
     connection.client(store)?;
     let mut request = request.clone();
     if let Some(options) = request.options.as_object_mut() {
