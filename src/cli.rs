@@ -2790,13 +2790,13 @@ async fn inspect_session(
         {
             eprintln!("Recovered answer saved; browser cleanup is incomplete: {error}");
         }
-        if completion.is_none()
-            && let Some(target) = harvested_tab_to_close(
-                flag(m, "harvest") && written && options.reference.is_none(),
-                tab,
-                &snapshot.integrity.status,
-            )
-        {
+        let close = harvested_tab_to_close(
+            flag(m, "harvest") && written && options.reference.is_none(),
+            tab,
+            &snapshot.integrity.status,
+        )
+        .filter(|_| completion.is_none());
+        if let Some(target) = close {
             crate::browser_retirement::close_harvested(store, id, target).await;
         }
         Ok::<_, anyhow::Error>(0)
