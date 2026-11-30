@@ -158,7 +158,7 @@ async fn restart_cli_creates_a_fresh_api_run_and_preserves_its_active_source_and
                 .env("HOME", home.path())
                 .env("USERPROFILE", home.path())
                 .env("ORACLE_HOME_DIR", store.home())
-                .env("OPENAI_API_KEY", "PUBLIC-synthetic-key")
+                .env("AZURE_OPENAI_API_KEY", "PUBLIC-synthetic-key")
                 .current_dir(home.path())
                 .args(["restart", "one", if wait { "--wait" } else { "--no-wait" }])
                 .kill_on_drop(true)
@@ -1427,6 +1427,10 @@ fn browser_provider_grok_accepts_only_text_prompts_before_creating_a_session() {
         ("chatgpt", vec!["--file", file.as_str()], true),
         ("grok", vec!["--file", file.as_str()], false),
         ("grok", vec!["--browser-research", "deep"], false),
+        ("gemini", vec![], true),
+        ("gemini", vec!["--file", file.as_str()], false),
+        ("gemini", vec!["--browser-research", "deep"], false),
+        ("Gemini", vec![], false),
         ("Grok", vec![], false),
         ("xai", vec![], false),
     ] {
@@ -2188,7 +2192,7 @@ async fn background_cli_releases_its_callers_pipes_while_its_worker_runs() {
             .env("HOME", home.path())
             .env("USERPROFILE", home.path())
             .env("ORACLE_HOME_DIR", store.home())
-            .env("OPENAI_API_KEY", "PUBLIC-synthetic-key")
+            .env("AZURE_OPENAI_API_KEY", "PUBLIC-synthetic-key")
             .current_dir(home.path())
             .args(["restart", "held", "--no-wait"])
             .kill_on_drop(true)

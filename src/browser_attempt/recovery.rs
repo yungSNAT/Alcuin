@@ -95,7 +95,8 @@ fn receipt(child: &Value) -> Value {
         runtime["submittedPromptHash"],
         runtime["submittedPromptHashFormat"],
         runtime["ownedRecoveryTarget"],
-        runtime["grokCommitReceipt"]
+        runtime["grokCommitReceipt"],
+        runtime["geminiCommitReceipt"]
     ])
 }
 fn original_owner(meta: &Value) -> Result<ProcessIdentity> {
@@ -121,7 +122,7 @@ fn exited_switch(parent: &Value) -> bool {
     let state = &parent["browser"]["consultation"];
     state["switch"].is_object()
         && state["switch"]["outcome"].is_null()
-        && state["active"]["provider"] == "grok"
+        && Provider::alternate(&state["active"]["provider"]).is_some()
         && state["selected"].is_null()
         && state["adoption"].is_null()
         && parent["capturedAnswer"].is_null()
@@ -131,7 +132,7 @@ fn unsent_grok(store: &SessionStore, parent: &Value) -> Result<bool> {
     let grok = store.require(
         parent["browser"]["consultation"]["active"]["childId"]
             .as_str()
-            .context("Provider switch has no Grok attempt")?,
+            .context("Provider switch has no alternate provider attempt")?,
     )?;
     Ok(super::unsent_grok(parent, &grok))
 }
@@ -386,8 +387,8 @@ impl Guard {
         ensure!(
             link.provider == Provider::Chatgpt
                 || child["lifecycle"]["processIdentity"] == parent["lifecycle"]["processIdentity"]
-                    && child["browser"]["runtime"]["provider"] == "grok",
-            "Grok recovery requires its exact original parent worker and provider evidence"
+                    && child["browser"]["runtime"]["provider"] == link.provider.id(),
+            "Alternate provider recovery requires its exact original parent worker and provider evidence"
         );
         if completed {
             original_owner(&child)?;
@@ -839,11 +840,47 @@ impl Guard {
                     "submittedPromptHash":request.prompt_sha256,"submittedPromptHashFormat":"grok-request-v1"}))})),
                 "dispatch":merge_object(&current["dispatch"],&json!({"state":"acknowledged"}))})))
         })?;
-        let (_, current) = self.require_base()?;
+        self.finish_acknowledgement(
+            next,
+            "Child changed during recovered Grok commitment persistence",
+        )
+    }
+
+    pub(crate) fn acknowledge_gemini(&self, before: &Value, observed: &Value) -> Result<Value> {
+        self.require_session(&self.link.child_id, before)?;
         ensure!(
-            current == next,
-            "Child changed during recovered Grok commitment persistence"
+            self.link.provider == Provider::Gemini
+                && before["dispatch"]["state"] == "started"
+                && self.sealed_receipt.get().is_none(),
+            "Gemini recovery cannot replace an existing acknowledgement"
         );
+        let runtime = &before["browser"]["runtime"];
+        let owner = serde_json::from_value(runtime["submissionOwner"].clone())?;
+        let request = browser_runner::request(&self.store, &self.link.child_id)?;
+        let committed = crate::browser_gemini::receipt(&owner, &before["dispatch"]);
+        let changes = json!({"browser":merge_object(&before["browser"],&json!({"runtime":merge_object(runtime,
+            &json!({"geminiCommitReceipt":committed,"submittedPromptHash":request.prompt_sha256,
+            "submittedPromptHashFormat":"gemini-request-v1"}))})),
+            "dispatch":merge_object(&before["dispatch"],&json!({"state":"acknowledged"}))});
+        crate::browser_gemini::accept_saved_answer(
+            &request,
+            &merge_object(before, &changes),
+            observed,
+        )?;
+        let next = self.store.update(&self.link.child_id, |current| {
+            self.require_session(&self.link.child_id, current)?;
+            ensure!(
+                current == before,
+                "Gemini attempt changed during read-only recovery"
+            );
+            Ok(Some(changes))
+        })?;
+        self.finish_acknowledgement(next, "Gemini commitment changed after recovery")
+    }
+
+    fn finish_acknowledgement(&self, next: Value, changed: &str) -> Result<Value> {
+        let (_, current) = self.require_base()?;
+        ensure!(current == next, "{changed}");
         self.sealed_receipt
             .set(receipt(&next))
             .map_err(|_| anyhow::anyhow!("Recovery commitment was already sealed"))?;
@@ -1858,3 +1895,9 @@ mod tests {
         );
     }
 }
+#[cfg(test)]
+#[path = "recovery_coverage2_tests.rs"]
+mod coverage2_tests;
+#[cfg(test)]
+#[path = "recovery_coverage_tests.rs"]
+mod coverage_tests;

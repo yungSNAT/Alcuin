@@ -19,15 +19,15 @@ Guides: [Quickstart](docs/quickstart.md) · [Install, update and remove](docs/in
 
 </div>
 
-Alcuin sends a question and the source files you choose to ChatGPT, or to the OpenAI or Azure OpenAI API, and saves the answer as a durable session. It runs as a CLI (`alcuin`) and a stdio MCP server (`alcuin-mcp`) on Windows, Linux and macOS (Apple silicon, from the first release after v0.1.0).
+Alcuin sends a question and the source files you choose to ChatGPT, or to the OpenAI or Azure OpenAI API, and saves the answer as a durable session. It runs as a CLI (`alcuin`) and a stdio MCP server (`alcuin-mcp`) on Windows, Linux and macOS (Apple silicon, from v0.2.0).
 
-It is a Rust port of [Oracle](https://github.com/steipete/oracle) by Peter Steinberger, made from a private fork of Oracle that has since been retired. Use Oracle itself for Gemini, Claude or multi-model runs, or on an Intel Mac: see [When to choose something else](#when-to-choose-something-else).
+It is a Rust port of [Oracle](https://github.com/steipete/oracle) by Peter Steinberger, made from a private fork of Oracle that has since been retired. See [When to choose something else](#when-to-choose-something-else) for API and platform alternatives.
 
 ## Install
 
 One command installs both binaries from the latest release, after checking the archive's SHA-256 checksum and that the binary runs on your machine.
 
-Linux, or macOS from the first release after v0.1.0, into `~/.local/bin`:
+Linux, or macOS on Apple silicon, into `~/.local/bin`:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/yungSNAT/Alcuin/main/install.sh | sh
@@ -38,6 +38,8 @@ Windows, in PowerShell, into `%LOCALAPPDATA%\Programs\Alcuin`, which it adds to 
 ```powershell
 irm https://raw.githubusercontent.com/yungSNAT/Alcuin/main/install.ps1 | iex
 ```
+
+With Node.js 20 or later, from the first release after v0.2.0, the release's `alcuin-<version>.tgz` is an npm launcher: `npm install -g https://github.com/yungSNAT/Alcuin/releases/download/v<version>/alcuin-<version>.tgz` installs `alcuin` and `alcuin-mcp` commands that download that release's binaries on first run and check them against checksums shipped inside the package ([npm/alcuin](npm/alcuin/README.md)).
 
 [Install](docs/install.md) covers the scripts' options and, to check each step yourself, including the build provenance, the manual download for each platform from the [latest release](https://github.com/yungSNAT/Alcuin/releases/latest). Keep `alcuin` and `alcuin-mcp` in the same folder: the MCP server starts the CLI beside it for detached runs.
 
@@ -111,8 +113,8 @@ Alcuin keeps Oracle's names so existing setups carry over: settings use `ORACLE_
 
 ## Known limitations
 
-- Windows, Linux and macOS on Apple silicon; macOS from the first release after v0.1.0. On macOS, CI runs the offline tests and the Chrome fixture test; no browser run has been checked against live ChatGPT there. Intel Macs, WSL-launched Chrome and the terminal UI (`tui`) are not supported.
-- Providers are ChatGPT in the browser, the OpenAI and Azure OpenAI APIs, and Grok in the browser as an optional fallback (`--browser-fallback grok`) or directly (`--browser-provider grok`, which never opens ChatGPT); a run that uploads attachments never falls back to Grok, and Grok-direct refuses `--file`. Gemini, Claude, multi-model and custom gateways from Oracle are not included.
+- Windows, Linux and macOS on Apple silicon; macOS from v0.2.0. On macOS, CI runs the offline tests and the Chrome fixture test; no browser run has been checked against live ChatGPT there. Intel Macs, WSL-launched Chrome and the terminal UI (`tui`) are not supported.
+- Providers are ChatGPT in the browser, the OpenAI and Azure OpenAI APIs, and Gemini or Grok in the browser, each in its own signed-in profile, as an optional fallback (`--browser-fallback gemini` or `grok`) or directly (`--browser-provider gemini` or `grok`, which never opens ChatGPT). Gemini runs require Temporary Chat, Gemini 4 Neon and High thinking; Grok runs use Private Chat. A run that uploads attachments never falls back, and the direct routes refuse `--file`. The fallback fires only when the first ChatGPT dispatch is uncertain and its bounded read-only recovery has expired; a certainly-unsent failure takes the fresh-tab ChatGPT retry and never switches. With the fallback configured or passed, a prompt ChatGPT may already have received is sent once to the second provider. Claude, multi-model and custom gateways from Oracle are not included.
 - A failed API dispatch saves the transport reason and response metadata, not Oracle's structured `error` object.
 - Model labels in the ChatGPT interface do not prove which backend model answered.
 - Deep Research is unavailable. ChatGPT offers it only in ordinary chats, and Alcuin runs every ChatGPT request in Temporary Chat, so `--browser-research deep` is refused before anything is sent and the MCP `consult` tool does not offer it.
@@ -129,10 +131,10 @@ Read [SECURITY.md](SECURITY.md) before attaching files: everything you attach go
 
 Alcuin suits you if you want a model from another vendor to answer about a fixed set of files, and to keep every answer. Other tools fit other needs:
 
-- **A second look from the same family, with nothing to install:** Claude Code's [advisor tool](https://code.claude.com/docs/en/advisor) lets Claude consult a stronger Claude model, which reads the whole conversation.
-- **Review without driving a web page:** OpenAI's [codex-plugin-cc](https://github.com/openai/codex-plugin-cc) runs Codex reviews from Claude Code. Codex reads what it chooses, not a packet you fix in advance.
-- **Several models at once:** [consult-llm](https://github.com/raine/consult-llm) and [pal-mcp-server](https://github.com/BeehiveInnovations/pal-mcp-server) consult several providers through their APIs or local CLIs.
-- **Gemini, Claude or an Intel Mac:** [Oracle](https://github.com/steipete/oracle), the tool Alcuin is ported from.
+- **A second look from the same family, with nothing to install:** some coding agents can consult a stronger model of their own family, which reads the whole conversation.
+- **Review without driving a web page:** comparable tools run another vendor's coding agent as a reviewer inside yours. That agent reads what it chooses, not a packet you fix in advance.
+- **Several models at once:** comparable tools consult several providers through their APIs or local CLIs.
+- **The Gemini API, Claude or an Intel Mac:** the tool Alcuin is ported from, named above.
 
 ## Development
 

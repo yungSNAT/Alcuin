@@ -43,10 +43,20 @@ runs it locally.
 
 ## Releases
 
-Set the new `version` in `Cargo.toml` and `Cargo.lock`, date its `CHANGELOG.md`
+Set the new `version` in `Cargo.toml` and `Cargo.lock`, and the plugin entry's
+`version` and `ref` in `.claude-plugin/marketplace.json`, date its `CHANGELOG.md`
 heading and merge that change. Then push a tag `v<version>` on the merge commit.
 [release.yml](.github/workflows/release.yml) refuses a tag that does not match
 `Cargo.toml`, builds `alcuin` and `alcuin-mcp` for Linux, macOS and Windows, bundles
 `alcuin-mcp` as `alcuin.mcpb` from `packaging/mcpb/manifest.json`, attests the
 archives and publishes the release. A pull request that changes the workflow or
 that manifest builds and bundles without publishing.
+
+The release also carries `alcuin-<version>.tgz`, the npm launcher in `npm/alcuin`
+packed with that release's archive checksums. Nothing publishes it to npm, and the
+checked-in `npm/alcuin/package.json` is private and only a tag push packs it public,
+so `npm publish` refuses a checkout and a manual or pull request run's package (whose
+checksums match no release archive). To publish, download the tag's
+`alcuin-<version>.tgz` from the release, check it with
+`gh attestation verify alcuin-<version>.tgz --repo yungSNAT/Alcuin`, then run
+`npm publish alcuin-<version>.tgz --access public`.

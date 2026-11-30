@@ -73,6 +73,12 @@ Alcuin keeps its own ChatGPT sign-in in a profile at `~/.oracle/browser-profile`
 - `--browser-end-marker` asks ChatGPT to finish with a line unique to the run and saves an answer without it as `partial` ([Partial answers](sessions.md#partial-answers)). It needs one turn and a local browser.
 - `--browser-archive auto`, `always` or `never` archives the ChatGPT conversation once Alcuin has saved the answer. `auto` archives only successful single-turn runs outside a project.
 
+## Gemini
+
+The fallback fires only when the first ChatGPT dispatch is uncertain and its bounded read-only recovery has expired; a certainly-unsent failure takes the fresh-tab ChatGPT retry and never switches. With the fallback configured or passed, a prompt ChatGPT may already have received is sent once to the second provider. `--browser-fallback none` always turns the switch off.
+
+`--browser-fallback gemini` allows a single Gemini attempt after a qualifying ChatGPT failure and bounded read-only recovery. `--browser-provider gemini` opens Gemini directly. Both routes use a separate manual sign-in profile, `gemini-browser-profile` under `~/.oracle` (or under `ORACLE_HOME_DIR` when set), and require Temporary Chat, Gemini 4 Neon and High thinking. To sign in, run `alcuin --engine browser --browser-provider gemini --browser-input-timeout 5m -p "Reply with OK."` and sign in with a personal Google account in the window it opens; until the timeout, the run waits for Temporary Chat and then continues. This step follows the code and is not yet confirmed against a live sign-in. If the sign-in leaves the tab on gemini.google.com outside `/app`, for example at `/u/1/app` for a second signed-in account, the run ends with 'Gemini app origin and top-level document are required' instead of waiting. Gemini accepts a new text prompt only. Alcuin verifies all 3 settings and the complete draft before clicking Send, then saves the answer from the original tab as the page's rendered plain text, so list numbers, link URLs and code fences are lost.
+
 ## Grok
 
 `--browser-fallback grok` consults grok.com once, in its own sign-in profile, after ChatGPT fails and Alcuin's read-only recovery of the ChatGPT answer has run out. `--browser-provider grok` asks Grok directly without opening ChatGPT. Grok takes text prompts only: a run that uploads files never falls back to Grok, and `--browser-provider grok` refuses `--file`.

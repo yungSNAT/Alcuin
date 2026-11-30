@@ -40,7 +40,7 @@ pub(crate) struct CloudflareChallenge {
 impl std::fmt::Display for CloudflareChallenge {
     fn fmt(&self, output: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         output.write_str(if self.headless {
-            "Cloudflare challenge detected in headless mode. Re-run with --headful so you can solve the challenge."
+            "Cloudflare challenge detected in headless mode. Re-run without --browser-headless so you can solve the challenge."
         } else {
             "Cloudflare challenge detected. Complete the “Just a moment…” check in the open browser, then rerun."
         })
@@ -304,7 +304,7 @@ pub(crate) async fn dismiss_dialogs(
 }
 
 static RATE_LIMIT: LazyLock<regex::Regex> = LazyLock::new(|| {
-    regex::Regex::new(r"(?-u:\b)(?:too many requests|sending too many requests|too quickly|temporarily limited access|please wait a few minutes|rate limit(?:ed)?|slow down)(?-u:\b)").expect("rate-limit pattern")
+    regex::Regex::new(r"(?-u:\b)(?:too many requests|sending too many requests|too quickly|temporarily limited access|please wait a few minutes|rate limit(?:ed)?|usage limit|slow down)(?-u:\b)").expect("rate-limit pattern")
 });
 static UNAVAILABLE: LazyLock<regex::Regex> = LazyLock::new(|| {
     regex::Regex::new(r"(?-u:\b)(?:temporarily unavailable|something went wrong|failed to generate|try again later)(?-u:\b)").expect("unavailable pattern")
@@ -315,7 +315,7 @@ static CONNECTION: LazyLock<regex::Regex> = LazyLock::new(|| {
         .expect("connection pattern")
 });
 static CHALLENGE: LazyLock<regex::Regex> = LazyLock::new(|| {
-    regex::Regex::new(r"(?-u:\b)(?:verify you are human|unusual activity|cloudflare|challenge|login required|sign in)(?-u:\b)").expect("challenge pattern")
+    regex::Regex::new(r"(?-u:\b)(?:verify you are human|unusual activity|cloudflare|challenge|(?:re|h)?captcha|login required|sign in)(?-u:\b)").expect("challenge pattern")
 });
 static SEPARATORS: LazyLock<regex::Regex> =
     LazyLock::new(|| regex::Regex::new(r"[_-]+").expect("separator pattern"));
@@ -419,27 +419,108 @@ pub(crate) async fn ui_warning(
     let (kind, message) = first_ui_warning(&raw)?;
     Some(warning_error(kind, &message, wait_target, log))
 }
-/// ChatGPT's connection notice, worded and logged as `ui_warning` words it. The reference fails
-/// the answer wait on it at once (0.23.1), where other warnings wait for the answer deadline. A
-/// failed read finds no warning.
-pub(crate) async fn connection_warning(
+/// Watches the answer wait of a consultation with no fallback provider for a usage-limit or
+/// challenge notice. The notice stops the wait only once it has stayed up for `window` on an
+/// idle page with no answer; `since` is when this sighting began. `recovery` marks a read of a
+/// turn already sent, such as `alcuin session <id> --live`.
+pub(crate) struct BlockerWatch {
+    pub(crate) session: String,
+    pub(crate) headless: bool,
+    pub(crate) recovery: bool,
+    pub(crate) window: Duration,
+    pub(crate) since: Option<Instant>,
+}
+/// A usage-limit (true) or challenge (false) notice, by its words as `holds_retry_back` reads
+/// them: 'try again later' classes 'You've reached your message limit' as temporary. A notice
+/// that a limit is near, or that another model will answer, refuses nothing.
+fn blocker(text: String) -> Option<(bool, String)> {
+    let words = warning_words(&text);
+    if NOT_REFUSED.is_match(&words) {
+        None
+    } else if LIMIT.is_match(&words) || RATE_LIMIT.is_match(&words) {
+        Some((true, text))
+    } else {
+        CHALLENGE.is_match(&words).then_some((false, text))
+    }
+}
+static LIMIT: LazyLock<regex::Regex> =
+    LazyLock::new(|| regex::Regex::new(r"(?-u:\b)limits?(?-u:\b)").expect("limit pattern"));
+static NOT_REFUSED: LazyLock<regex::Regex> = LazyLock::new(|| {
+    regex::Regex::new(r"(?-u:\b)(nearing|approaching|will use another model)(?-u:\b)")
+        .expect("not refused pattern")
+});
+
+/// A notice that ends the answer wait whilst no assistant message follows the prompt, worded and
+/// logged as `ui_warning` words it. ChatGPT's connection notice ends it at once (reference
+/// 0.23.1). With a `watch`, a usage-limit or challenge notice ends it once it has stayed up for the
+/// watch's window on an idle page (no stop button, no thinking); any other poll restarts the
+/// window, so a turn ChatGPT is working on is never stopped. Other warnings wait for the answer
+/// deadline. A failed read finds none.
+pub(crate) async fn answer_stop(
     page: &Cdp,
-    wait_target: &str,
+    observed: &Value,
+    watch: Option<&mut BlockerWatch>,
     timeout: Duration,
     cancel: &CancellationToken,
     log: &(dyn Fn(&str) + Sync),
-) -> Option<String> {
-    let raw = page
-        .evaluate_with_arguments(UI_WARNINGS, &json!([{}]), timeout, cancel)
-        .await
-        .ok()?;
-    let message = ui_warning_texts(&raw).find(|text| CONNECTION.is_match(&warning_words(text)))?;
-    Some(warning_error(
-        "temporary_unavailable",
-        &message,
-        wait_target,
-        log,
-    ))
+) -> Option<anyhow::Error> {
+    let raw = if observed["pending"] == true {
+        page.evaluate_with_arguments(UI_WARNINGS, &json!([{}]), timeout, cancel)
+            .await
+            .unwrap_or_default()
+    } else {
+        Value::Null
+    };
+    if let Some(message) =
+        ui_warning_texts(&raw).find(|text| CONNECTION.is_match(&warning_words(text)))
+    {
+        let warning = warning_error("temporary_unavailable", &message, "the assistant", log);
+        return Some(
+            anyhow::Error::from(crate::browser_provider::Failure::GenerationFailed)
+                .context(warning),
+        );
+    }
+    let watch = watch?;
+    let idle = observed["stopExists"] == false && observed["strongThinkingActive"] == false;
+    let found = if idle {
+        ui_warning_texts(&raw).find_map(blocker)
+    } else {
+        None
+    };
+    let Some((limit, message)) = found else {
+        watch.since = None;
+        return None;
+    };
+    if watch.since.get_or_insert_with(Instant::now).elapsed() < watch.window {
+        return None;
+    }
+    let kind = if limit {
+        "rate_limit"
+    } else {
+        "auth_or_challenge"
+    };
+    let warning = warning_error(kind, &message, "the assistant", log);
+    let read = format!(
+        "read this turn with `alcuin session {} --live`",
+        watch.session
+    );
+    Some(anyhow::anyhow!(if limit && watch.recovery {
+        format!(
+            "ChatGPT showed a usage or rate limit notice before any answer; stopped without waiting for the answer deadline. This read found no answer; send again once the limit resets. {warning}"
+        )
+    } else if limit {
+        format!(
+            "ChatGPT showed a usage or rate limit notice before any answer; stopped without waiting for the answer deadline. Once the limit resets, {read} before sending again. {warning}"
+        )
+    } else if watch.headless {
+        format!(
+            "ChatGPT showed a bot or sign-in check before any answer, which Alcuin never passes; stopped without waiting for the answer deadline. A headless browser cannot show the check: {read} first, and rerun without --browser-headless only if it shows no answer. {warning}"
+        )
+    } else {
+        format!(
+            "ChatGPT showed a bot or sign-in check before any answer, which Alcuin never passes; stopped without waiting for the answer deadline. Complete the check in the browser this run used, then {read}; rerun only if it shows no answer. {warning}"
+        )
+    }))
 }
 fn warning_error(
     kind: &str,
@@ -571,6 +652,15 @@ async fn press_chat(
     Ok(())
 }
 
+#[cfg(test)]
+#[path = "browser_page_blocker_tests.rs"]
+mod blocker_tests;
+#[cfg(test)]
+#[path = "browser_page_coverage2_tests.rs"]
+mod coverage2_tests;
+#[cfg(test)]
+#[path = "browser_page_coverage_tests.rs"]
+mod coverage_tests;
 #[cfg(test)]
 #[path = "browser_page_tests.rs"]
 pub(crate) mod tests;

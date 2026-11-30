@@ -20,7 +20,8 @@ concurrency:
 jobs:
   changelog:
     if: >-
-      !contains(github.event.pull_request.labels.*.name, 'skip-changelog')
+      github.event.pull_request.state == 'open'
+      && !contains(github.event.pull_request.labels.*.name, 'skip-changelog')
       && github.event.pull_request.user.login != 'dependabot[bot]'
     timeout-minutes: 5
     runs-on: ubuntu-latest
@@ -32,6 +33,6 @@ jobs:
       - name: Require a changelog line for shipped changes
         uses: yungSNAT/yungSNAT/.github/actions/changelog-line@5cd2765e4c78098b7602809e60830f07373fae44 # v1
         with:
-          shipped: '^(src/|build\.rs$|Cargo\.(toml|lock)$|browser-scripts/|data/|vendor/|skills/|packaging/mcpb/|fixtures/(cli-help\.txt|cli-debug-help\.txt|mcp-initialize\.json|mcp-tools\.json|mcp-resources\.json)$|LICENSE$|NOTICE$)'
+          shipped: '^(src/|build\.rs$|Cargo\.(toml|lock)$|browser-scripts/|data/|vendor/|skills/|packaging/mcpb/|npm/|fixtures/(cli-help\.txt|cli-debug-help\.txt|mcp-initialize\.json|mcp-tools\.json|mcp-resources\.json)$|LICENSE$|NOTICE$)'
           exclude: '_tests\.rs$'
           heading: "'## Unreleased'"
