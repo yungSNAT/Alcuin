@@ -21,9 +21,12 @@ const MARKDOWN: &str =
 /// as an attribute), "after-send" leaves Temporary Chat once Send is clicked, "no-send"
 /// disables Send once the dispatch is journalled and "nav-fail" fails navigation and
 /// "no-answer" never returns a response. "account" opens at the signed-in /u/1/app address.
-/// "copy-text" and "copy-command" render RENDERED and write MARKDOWN from Copy, through
-/// a deferred navigator.clipboard.writeText and a selected textarea with execCommand('copy'); a second
-/// Copy click writes different text.
+/// "copy-text", "copy-command" and "copy-item" render RENDERED and write MARKDOWN from Copy,
+/// through a deferred navigator.clipboard.writeText, a selected textarea with
+/// execCommand('copy') and a navigator.clipboard.write ClipboardItem; a second Copy click
+/// writes different text. "miss-copy" writes nothing on the first Copy click and
+/// "select-copy" selects the prompt and runs execCommand('copy') with no textarea: both
+/// save the rendered text.
 fn document(case: &str) -> String {
     let config = json!({"case":case,"answer":ANSWER,"rendered":RENDERED,"markdown":MARKDOWN});
     format!(
@@ -52,9 +55,13 @@ document.body.append(user);
 if(cfg.case==='no-answer')return;
 const answer=document.createElement('model-response');answer.innerHTML='<message-content><div class="markdown"></div></message-content><button aria-label="Copy response">Copy</button>';
 answer.querySelector('.markdown').textContent=cfg.answer;document.body.append(answer);
-if(cfg.case.startsWith('copy-')){{answer.querySelector('.markdown').innerHTML=cfg.rendered;let copies=0;
-answer.querySelector('button').onclick=()=>{{const text=++copies===1?cfg.markdown:'PUBLIC second Copy';
+if(cfg.case.startsWith('copy-'))answer.querySelector('.markdown').innerHTML=cfg.rendered;
+if(cfg.case.includes('copy')){{let copies=0;
+answer.querySelector('button').onclick=()=>{{const first=++copies===1,text=first?cfg.markdown:'PUBLIC second Copy';
+if(cfg.case==='miss-copy')return first||navigator.clipboard.writeText(text);
+if(cfg.case==='select-copy'){{getSelection().selectAllChildren(user);return document.execCommand('copy');}}
 if(cfg.case==='copy-text')return setTimeout(()=>navigator.clipboard.writeText(text),25);
+if(cfg.case==='copy-item')return navigator.clipboard.write([new ClipboardItem({{'text/html':new Blob(['<p>PUBLIC html</p>'],{{type:'text/html'}}),'text/plain':new Blob([text],{{type:'text/plain'}})}})]);
 const field=document.createElement('textarea');field.value=text;document.body.append(field);field.focus();field.select();document.execCommand('copy');field.remove();}};}}
 if(cfg.case==='after-send')temporary.setAttribute('aria-pressed','false');}};
 </script>"#
@@ -64,7 +71,14 @@ if(cfg.case==='after-send')temporary.setAttribute('aria-pressed','false');}};
 fn refused(case: &str) -> bool {
     !matches!(
         case,
-        "" | "late" | "active" | "account" | "copy-text" | "copy-command"
+        "" | "late"
+            | "active"
+            | "account"
+            | "copy-text"
+            | "copy-command"
+            | "copy-item"
+            | "miss-copy"
+            | "select-copy"
     )
 }
 
@@ -88,6 +102,9 @@ pub(crate) async fn native_cases(browser: &Cdp, endpoint: &AttachmentEndpoint) -
         "account",
         "copy-text",
         "copy-command",
+        "copy-item",
+        "miss-copy",
+        "select-copy",
     ] {
         let home = tempfile::tempdir()?;
         let mut prepared = prepare_parent(
