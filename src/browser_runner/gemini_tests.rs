@@ -22,7 +22,7 @@ const MARKDOWN: &str =
 /// disables Send once the dispatch is journalled and "nav-fail" fails navigation and
 /// "no-answer" never returns a response. "account" opens at the signed-in /u/1/app address.
 /// "copy-text" and "copy-command" render RENDERED and write MARKDOWN from Copy, through
-/// navigator.clipboard.writeText and a selected textarea with execCommand('copy'); a second
+/// a deferred navigator.clipboard.writeText and a selected textarea with execCommand('copy'); a second
 /// Copy click writes different text.
 fn document(case: &str) -> String {
     let config = json!({"case":case,"answer":ANSWER,"rendered":RENDERED,"markdown":MARKDOWN});
@@ -54,7 +54,7 @@ const answer=document.createElement('model-response');answer.innerHTML='<message
 answer.querySelector('.markdown').textContent=cfg.answer;document.body.append(answer);
 if(cfg.case.startsWith('copy-')){{answer.querySelector('.markdown').innerHTML=cfg.rendered;let copies=0;
 answer.querySelector('button').onclick=()=>{{const text=++copies===1?cfg.markdown:'PUBLIC second Copy';
-if(cfg.case==='copy-text')return navigator.clipboard.writeText(text);
+if(cfg.case==='copy-text')return setTimeout(()=>navigator.clipboard.writeText(text),25);
 const field=document.createElement('textarea');field.value=text;document.body.append(field);field.focus();field.select();document.execCommand('copy');field.remove();}};}}
 if(cfg.case==='after-send')temporary.setAttribute('aria-pressed','false');}};
 </script>"#

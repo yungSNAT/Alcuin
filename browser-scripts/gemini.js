@@ -1,4 +1,4 @@
-(cfg) => { // NOSONAR: the file is one function expression, which Rust calls through CDP
+async (cfg) => { // NOSONAR: the file is one function expression, which Rust calls through CDP
   if (window !== window.top || location.origin !== 'https://gemini.google.com' || !/^(?:\/u\/\d+)?\/app(?:\/|$)/.test(location.pathname))
     throw Error('Gemini app origin and top-level document are required');
 
@@ -72,31 +72,38 @@
     .some(el => /(?:usage limit|switch(?:ed|ing) to|try again later|upgrade to)/i.test(label(el)));
 
   // Gemini's Copy writes the answer as Markdown, which innerText loses (list numbers, link
-  // URLs, code fences). Stub both clipboard routes for that one click, so the user's clipboard
-  // is untouched, and keep the result for this dispatch and rendering so later polls reuse it.
-  const copied = (content, button) => {
+  // URLs, code fences). Keep both clipboard routes intercepted until Copy writes or times out.
+  // Cache only a successful capture for this dispatch and rendering.
+  const copied = async (content, button) => {
     const html = content.innerHTML;
     const saved = window.__alcuinGeminiCopy;
     if (saved?.id === cfg.id && saved.html === html) return saved.text;
-    let text = null;
+    let capture;
+    const captured = new Promise(resolve => { capture = resolve; });
     const clipboard = navigator.clipboard;
     const writeText = clipboard?.writeText;
     const exec = document.execCommand;
-    if (clipboard) clipboard.writeText = value => { text = String(value); return Promise.resolve(); };
+    if (clipboard) clipboard.writeText = value => { capture(String(value)); return Promise.resolve(); };
     document.execCommand = function (command, ...rest) {
       if (String(command).toLowerCase() !== 'copy') return exec.call(this, command, ...rest);
       const field = document.activeElement;
-      text = field instanceof HTMLTextAreaElement ? field.value : String(getSelection());
+      capture(field instanceof HTMLTextAreaElement ? field.value : String(getSelection()));
       return true;
     };
+    let timer;
     try {
       button.click();
+      const text = await Promise.race([captured, new Promise(resolve => {
+        timer = setTimeout(() => resolve(null), 250);
+      })]);
+      if (!text?.trim() || content.innerHTML !== html) return null;
+      window.__alcuinGeminiCopy = {id: cfg.id, html, text};
+      return text;
     } finally {
+      clearTimeout(timer);
       if (clipboard) clipboard.writeText = writeText;
       document.execCommand = exec;
     }
-    window.__alcuinGeminiCopy = {id: cfg.id, html, text};
-    return text;
   };
 
   switch (cfg.action) {
@@ -191,7 +198,11 @@
       const actual = lines.length ? lines.map(readText).join('\n') : readText(source);
       if (actual.trim() !== expected)
         throw Error('Gemini rendered a different submitted prompt');
-      const text = (copied(content, copy) ?? content.innerText).trim();
+      const markdown = await copied(content, copy);
+      if (bound !== window.__alcuinGemini || downgrade())
+        throw Error('Gemini turn ownership or requested model became unverified');
+      if (!content.isConnected) return null;
+      const text = (markdown ?? content.innerText).trim();
       if (!text) return null;
       if (!neonHigh()) throw Error('Gemini 4 Neon with High thinking is no longer selected');
       return {kind:'gemini-temporary-answer', id:cfg.id, temporaryChat:true, model:bound.model, thinking:bound.thinking, text};
