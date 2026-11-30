@@ -130,7 +130,7 @@ mod browser_script_tests {
         .concat();
         assert_eq!(
             crate::artifacts::sha256(text.as_bytes()),
-            "4852d7e521e91c1a96ccbe9c0ca806feff99d5e40d40f2ba6070eae7521c521e"
+            "578d8896bfbb834d8e00e8ac36eefa2eece665791917b6ac5ec9a5dd8aaebb77"
         );
     }
 }

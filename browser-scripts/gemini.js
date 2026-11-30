@@ -91,10 +91,11 @@ async (cfg) => { // NOSONAR: the file is one function expression, which Rust cal
         if (item) capture(await (await item.getType('text/plain')).text());
       };
     }
+    // Only a focused textarea is Copy's own; a page selection may be the person's.
     document.execCommand = function (command, ...rest) {
       if (String(command).toLowerCase() !== 'copy') return exec.call(this, command, ...rest);
       const field = document.activeElement;
-      capture(field instanceof HTMLTextAreaElement ? field.value : String(getSelection()));
+      if (field instanceof HTMLTextAreaElement) capture(field.value);
       return true;
     };
     let timer;
@@ -209,6 +210,7 @@ async (cfg) => { // NOSONAR: the file is one function expression, which Rust cal
       const markdown = await copied(content, copy);
       if (bound !== window.__alcuinGemini || downgrade())
         throw Error('Gemini turn ownership or requested model became unverified');
+      if (!privateActive()) throw Error('Gemini Temporary Chat is unverified');
       if (!content.isConnected) return null;
       const text = (markdown ?? content.innerText).trim();
       if (!text) return null;
