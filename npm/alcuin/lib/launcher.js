@@ -223,7 +223,8 @@ async function download(url, fetchImpl, stallMs = STALL_MS) {
     if (!response.ok) throw new Error(`HTTP ${response.status}`);
     const length = Number(response.headers.get('content-length'));
     if (length > MAX_ARCHIVE) throw new Error(`${length} bytes is more than ${MAX_ARCHIVE}`);
-    const archive = length > 0 ? Buffer.allocUnsafe(length) : null;
+    // fetch decodes an encoded body but keeps its encoded length, so that body takes the counted path.
+    const archive = length > 0 && !response.headers.get('content-encoding') ? Buffer.allocUnsafe(length) : null;
     const chunks = [];
     let total = 0;
     for await (const chunk of response.body) {
