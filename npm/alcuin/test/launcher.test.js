@@ -417,7 +417,9 @@ test('a declared length is read into one buffer of that size, and more than it i
     })(),
   });
   assert.ok(linuxArchive.length > 128);
+  const alloc = t.mock.method(Buffer, 'allocUnsafe');
   await ensure(options({ fetch: declared(linuxArchive, linuxArchive.length) }));
+  assert.deepEqual(alloc.mock.calls.map((call) => call.arguments[0]).filter((size) => size === linuxArchive.length), [linuxArchive.length]);
   await assert.rejects(ensure(options({ fetch: declared(linuxArchive, 10) })), /could not download .*\(more than the 10 bytes declared\); nothing was run/);
   await assert.rejects(ensure(options({ fetch: declared(linuxArchive.subarray(0, 100), linuxArchive.length) })), new RegExp(`got ${sha256(linuxArchive.subarray(0, 100))}`));
 });
