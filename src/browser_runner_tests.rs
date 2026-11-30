@@ -239,6 +239,8 @@ enum Fault {
     OwnedWork,
     UiWarningTimeout,
     ConnectionLost,
+    /// A rate-limit notice on an idle page with no answer; the second result read never replies.
+    RateLimitNotice,
     PageStallAfterSend,
     PrivacyRefusalAfterSend,
     StreamEndThrows,
@@ -319,7 +321,10 @@ impl Exchange {
             return Some(
                 if matches!(
                     self.fault,
-                    Fault::UiWarningTimeout | Fault::ImageUiWarning | Fault::UnloadedRateLimited
+                    Fault::UiWarningTimeout
+                        | Fault::ImageUiWarning
+                        | Fault::UnloadedRateLimited
+                        | Fault::RateLimitNotice
                 ) {
                     json!([{"text":"  Too many requests.
  Contact PUBLIC@example.com  ","source":"selector","role":"alert","ariaLive":null,"selector":"[role=\"alert\"]"}])
@@ -1352,7 +1357,7 @@ impl Exchange {
             {
                 result = unloaded(result);
             }
-            Fault::RetriedThenTimesOut | Fault::ConnectionLost => {
+            Fault::RetriedThenTimesOut | Fault::ConnectionLost | Fault::RateLimitNotice => {
                 return json!({"pending":true,"stopExists":false,"strongThinkingActive":false});
             }
             Fault::RetriedThenGenerationFails => {
@@ -1588,6 +1593,16 @@ impl Exchange {
                 {
                     break;
                 }
+                continue;
+            }
+            if matches!(self.fault, Fault::RateLimitNotice)
+                && self.result_reads == 1
+                && request["method"] == "Runtime.evaluate"
+                && request["params"]["expression"]
+                    .as_str()
+                    .is_some_and(|expression| expression.contains("alcuin-dom:result"))
+            {
+                self.result_reads += 1;
                 continue;
             }
             if matches!(self.fault, Fault::StreamEndThrows)
@@ -10728,6 +10743,72 @@ async fn a_connection_warning_ends_the_answer_wait_without_a_retry() {
         f.store.log(&f.id).unwrap()
     );
     stop(f).await;
+}
+/// A provider attempt whose parent names no fallback stops on a limit notice that outlasts the
+/// window, counted afresh after a stalled read, and names the parent; with a fallback it waits.
+#[tokio::test]
+async fn a_limit_notice_stops_the_wait_unless_the_parent_names_a_fallback() {
+    // The second result read never replies, stalling one command budget, more than the window.
+    let limits = RunnerLimits {
+        command: Duration::from_secs(1),
+        answer: Duration::from_secs(4),
+        ..limits()
+    };
+    for fallback in [false, true] {
+        let f = fixture_attempt(Fault::RateLimitNotice, false, true, json!({})).await;
+        let child = f.store.require(&f.id).unwrap();
+        let parent = child["browser"]["attempt"]["parentId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        if fallback {
+            f.store
+                .update(&parent, |current| {
+                    let mut changed = current.clone();
+                    changed["browser"]["config"]["fallbackProvider"] = json!("grok");
+                    Ok(Some(changed))
+                })
+                .unwrap();
+        }
+        let error = run_within(&f, &limits).await.unwrap_err();
+        let deadline = matches!(
+            error.downcast_ref::<crate::browser_provider::Failure>(),
+            Some(crate::browser_provider::Failure::AnswerDeadline)
+        );
+        assert_eq!(deadline, fallback, "{error:#}");
+        if !fallback {
+            let message = error.to_string();
+            assert!(message.starts_with("ChatGPT showed a usage or rate limit notice before any answer; stopped without waiting for the answer deadline. Once the limit resets, read this turn with `alcuin session "), "{message}");
+            assert!(
+                message.contains(&format!("`alcuin session {parent} --live`")),
+                "{message}"
+            );
+            // The window restarts after the stall: more than one sighting follows it.
+            let trace = f.trace.lock().unwrap().clone();
+            let has = |r: &Value, marker: &str| {
+                r["params"]["expression"]
+                    .as_str()
+                    .is_some_and(|e| e.contains(marker))
+            };
+            let stalled = trace
+                .iter()
+                .enumerate()
+                .filter(|(_, r)| has(r, "alcuin-dom:result"))
+                .nth(1)
+                .unwrap()
+                .0;
+            let after = trace[stalled..]
+                .iter()
+                .filter(|r| has(r, "alcuin-dom:ui-warnings"));
+            assert!(after.count() > 1);
+        }
+        assert!(presses(&f).is_empty());
+        assert_eq!(f.sends.load(Ordering::SeqCst), 1);
+        let saved = f.store.require(&f.id).unwrap();
+        assert_eq!(saved["dispatch"]["state"], "uncertain", "{saved}");
+        assert_eq!(saved["recoveryRequired"], true);
+        stop(f).await;
+    }
 }
 #[tokio::test]
 async fn generated_image_wait_stops_on_a_chatgpt_ui_warning() {
