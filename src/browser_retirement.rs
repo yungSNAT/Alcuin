@@ -3760,11 +3760,14 @@ pub(crate) mod tests {
                 named.push(allocation);
             }
         }
-        // An unreadable index entry, and one naming a session that is gone, skip only their
-        // own tabs: the tabs listed after them are still named.
+        // An unreadable index entry, and one naming a session whose metadata the store refuses,
+        // skip only their own tabs: the tabs listed after them are still named.
         let index = store.home().join("sessions-target-index").join("targets");
         std::fs::create_dir_all(index.join("PUBLIC-gone-session-target")).unwrap();
         std::fs::write(index.join("PUBLIC-gone-session-target/PUBLIC-gone"), b"").unwrap();
+        let refused = store.directory("PUBLIC-gone").unwrap();
+        std::fs::create_dir_all(&refused).unwrap();
+        std::fs::write(refused.join("meta.json"), r#"{"id":"PUBLIC-other"}"#).unwrap();
         std::fs::write(index.join("PUBLIC-unreadable-target"), b"").unwrap();
         pages.insert(0, "PUBLIC-gone-session-target".to_owned());
         pages.insert(0, "PUBLIC-unreadable-target".to_owned());

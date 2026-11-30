@@ -2784,15 +2784,19 @@ async fn inspect_session(
         // tab, and one it fails on keeps the tab for another try.
         let completion =
             crate::browser_historical::complete_owned(store, id, &snapshot, &cancel).await?;
-        if let Some(completion) = &completion {
-            if let Some(error) = &completion.cleanup_error {
-                eprintln!("Recovered answer saved; browser cleanup is incomplete: {error}");
-            }
-        } else if let Some(target) = harvested_tab_to_close(
-            flag(m, "harvest") && written && options.reference.is_none(),
-            tab,
-            &snapshot.integrity.status,
-        ) {
+        if let Some(error) = completion
+            .as_ref()
+            .and_then(|done| done.cleanup_error.as_ref())
+        {
+            eprintln!("Recovered answer saved; browser cleanup is incomplete: {error}");
+        }
+        if completion.is_none()
+            && let Some(target) = harvested_tab_to_close(
+                flag(m, "harvest") && written && options.reference.is_none(),
+                tab,
+                &snapshot.integrity.status,
+            )
+        {
             crate::browser_retirement::close_harvested(store, id, target).await;
         }
         Ok::<_, anyhow::Error>(0)
