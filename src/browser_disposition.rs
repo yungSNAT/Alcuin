@@ -577,6 +577,25 @@ impl TargetJournal {
         self.reconcile_until(deadline, &mut retire, &mut release)
             .await
     }
+    /// Reconciles `named` until `named_deadline` (`reconcile_named`), then scans as `reconcile`.
+    pub(crate) async fn reconcile_named_first<F, Fut, R>(
+        &self,
+        named: &[String],
+        named_deadline: Instant,
+        mut retire: F,
+        mut release: R,
+    ) -> Result<Vec<Value>>
+    where
+        F: FnMut(Value, Instant) -> Fut,
+        Fut: Future<Output = Result<(String, String)>>,
+        R: FnMut(&Value, &Value, Instant) -> Result<()>,
+    {
+        let mut results = self
+            .reconcile_named(named, named_deadline, &mut retire, &mut release)
+            .await;
+        results.extend(self.reconcile(&mut retire, &mut release).await?);
+        Ok(results)
+    }
     async fn reconcile_until<F, Fut, R>(
         &self,
         deadline: Instant,
@@ -2433,18 +2452,34 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         let (journal, creator) = behind_the_cursor(home.path());
         let id = creator["allocationId"].as_str().unwrap().to_owned();
-        journal
-            .reconcile(
-                |_, _| async { panic!("The scan cannot reach the unretired record") },
-                |_, _, _| Ok(()),
-            )
-            .await
-            .unwrap();
+        let (closes, releases) = (std::cell::Cell::new(0), std::cell::Cell::new(0));
+        let retire = |record: Value, _| {
+            assert_eq!(record["creator"], creator);
+            closes.set(closes.get() + 1);
+            async { Ok(("confirmed-absent".to_owned(), "PUBLIC closed".to_owned())) }
+        };
+        // The scan may release the other, already retired records; only this one counts.
+        let release = |owner: &Value, disposed: &Value, _| {
+            if owner == &creator {
+                assert_eq!(disposed["absence"], "confirmed-absent");
+                releases.set(releases.get() + 1);
+            }
+            Ok(())
+        };
+        journal.reconcile(retire, release).await.unwrap();
         assert_ne!(
             journal.read(&json!(id)).unwrap()["disposition"]["decision"],
             "retired"
         );
-        let (closes, releases) = (std::cell::Cell::new(0), std::cell::Cell::new(0));
+        // A deadline already reached names nothing.
+        let named = [id.clone()];
+        assert!(
+            journal
+                .reconcile_named(&named, Instant::now(), retire, release)
+                .await
+                .is_empty()
+        );
+        assert_eq!((closes.get(), releases.get()), (0, 0));
         // Unknown and malformed names are skipped without failing the rest.
         let named = [
             Uuid::new_v4().to_string(),
@@ -2457,17 +2492,8 @@ mod tests {
             .reconcile_named(
                 &named,
                 Instant::now() + Duration::from_secs(5),
-                |record, _| {
-                    assert_eq!(record["creator"], creator);
-                    closes.set(closes.get() + 1);
-                    async { Ok(("confirmed-absent".to_owned(), "PUBLIC closed".to_owned())) }
-                },
-                |owner, disposed, _| {
-                    assert_eq!(owner, &creator);
-                    assert_eq!(disposed["absence"], "confirmed-absent");
-                    releases.set(releases.get() + 1);
-                    Ok(())
-                },
+                retire,
+                release,
             )
             .await;
         assert_eq!(results.len(), 1);
@@ -2476,39 +2502,44 @@ mod tests {
         assert_eq!(journal.read(&json!(id)).unwrap()["disposition"], results[0]);
     }
     #[tokio::test]
-    async fn named_reconciliation_skips_a_live_creator_that_is_not_this_process() {
+    async fn named_reconciliation_waits_for_a_live_creator_that_is_not_this_process() {
         let home = tempfile::tempdir().unwrap();
         let (journal, creator, commit) = native(home.path());
         journal.commit(&creator, &commit).unwrap();
         journal.finalise(&commit).unwrap();
-        let mut child = if cfg!(windows) {
-            std::process::Command::new("ping")
-                .args(["-n", "30", "127.0.0.1"])
-                .stdout(std::process::Stdio::null())
-                .spawn()
-        } else {
-            std::process::Command::new("sleep").arg("30").spawn()
-        }
-        .unwrap();
-        let foreign = ProcessIdentity::read(child.id()).unwrap().unwrap();
+        let (mut child, foreign) = crate::browser_retirement::tests::live_foreign();
         let mut record = journal.read(&creator["allocationId"]).unwrap();
         record["nativeOwnerIdentity"] = json!(foreign);
         record["creator"]["controllerPid"] = json!(foreign.pid);
         record["creator"]["controllerStartedAtMs"] = json!(foreign.started_at_ms);
         atomic_json(&journal.file(&creator["allocationId"]).unwrap(), &record).unwrap();
         let before = journal.read(&creator["allocationId"]).unwrap();
+        let named = [creator["allocationId"].as_str().unwrap().to_owned()];
+        let (closes, releases) = (std::cell::Cell::new(0), std::cell::Cell::new(0));
+        let retire = |_, _| {
+            closes.set(closes.get() + 1);
+            async { Ok(("confirmed-absent".to_owned(), "PUBLIC closed".to_owned())) }
+        };
+        let release = |_: &Value, _: &Value, _| {
+            releases.set(releases.get() + 1);
+            Ok(())
+        };
+        let deadline = || Instant::now() + Duration::from_secs(5);
         let results = journal
-            .reconcile_named(
-                &[creator["allocationId"].as_str().unwrap().to_owned()],
-                Instant::now() + Duration::from_secs(5),
-                |_, _| async { panic!("A live creator's tab cannot be closed") },
-                |_, _, _| panic!("A live creator's record cannot be released"),
-            )
+            .reconcile_named(&named, deadline(), retire, release)
             .await;
+        assert!(results.is_empty());
+        assert_eq!((closes.get(), releases.get()), (0, 0));
+        assert_eq!(journal.read(&creator["allocationId"]).unwrap(), before);
+        // Once that creator has exited, the same name retires the record.
         let _ = child.kill();
         let _ = child.wait();
-        assert!(results.is_empty());
-        assert_eq!(journal.read(&creator["allocationId"]).unwrap(), before);
+        abandoned(&journal, &record["creator"]);
+        let results = journal
+            .reconcile_named(&named, deadline(), retire, release)
+            .await;
+        assert_eq!(results.len(), 1);
+        assert_eq!((closes.get(), releases.get()), (1, 1));
     }
 }
 #[cfg(test)]

@@ -49,45 +49,8 @@ async fn reconcile_with_disposal(
 ) -> Result<()> {
     let journal = TargetJournal::open(store)?;
     let cancel = CancellationToken::new();
-    let mut retire_one = |record: Value, deadline: Instant| {
-        let own_completed = journal.is_current_completed_owner(&record);
-        Box::pin(retire(
-            store,
-            &journal,
-            browser,
-            endpoint,
-            record,
-            deadline,
-            own_completed,
-            None,
-            &cancel,
-        ))
-    };
-    let mut release_one = |creator: &Value, disposed: &Value, deadline: Instant| -> Result<()> {
-        if !creator["lease"].is_object()
-            || disposed["decision"] != "retired"
-            || disposed["absence"] != "confirmed-absent"
-        {
-            return Ok(());
-        }
-        let path = creator["lease"]["profileDir"]
-            .as_str()
-            .context("Creator profile is missing")?;
-        ProfileRegistry::open_existing(Path::new(path))?.release_disposed(
-            &journal,
-            creator,
-            disposed,
-            deadline,
-            journal.is_current_completed_owner(&journal.read(&creator["allocationId"])?),
-        )?;
-        settle_unused_authentication(store, &journal, creator, disposed, deadline)?;
-        crate::browser_runner::settle_completed_retirement(
-            store, &journal, creator, disposed, deadline,
-        )?;
-        Ok(())
-    };
-    // First the finished runs whose tabs this browser still shows: the scan below would reach
-    // their records only after many runs. A failed listing leaves them to that scan.
+    // First the finished runs whose tabs this browser still shows: the scan would reach their
+    // records only after many runs. A failed listing leaves them to that scan.
     let pending_deadline = Instant::now() + PENDING_SWEEP_BUDGET;
     let pending = match open_completed_allocations(store, browser, endpoint, pending_deadline).await
     {
@@ -97,15 +60,49 @@ async fn reconcile_with_disposal(
             vec![]
         }
     };
-    let mut disposed = journal
-        .reconcile_named(
+    let disposed = journal
+        .reconcile_named_first(
             &pending,
             pending_deadline,
-            &mut retire_one,
-            &mut release_one,
+            |record, deadline| {
+                let own_completed = journal.is_current_completed_owner(&record);
+                Box::pin(retire(
+                    store,
+                    &journal,
+                    browser,
+                    endpoint,
+                    record,
+                    deadline,
+                    own_completed,
+                    None,
+                    &cancel,
+                ))
+            },
+            |creator, disposed, deadline| {
+                if !creator["lease"].is_object()
+                    || disposed["decision"] != "retired"
+                    || disposed["absence"] != "confirmed-absent"
+                {
+                    return Ok(());
+                }
+                let path = creator["lease"]["profileDir"]
+                    .as_str()
+                    .context("Creator profile is missing")?;
+                ProfileRegistry::open_existing(Path::new(path))?.release_disposed(
+                    &journal,
+                    creator,
+                    disposed,
+                    deadline,
+                    journal.is_current_completed_owner(&journal.read(&creator["allocationId"])?),
+                )?;
+                settle_unused_authentication(store, &journal, creator, disposed, deadline)?;
+                crate::browser_runner::settle_completed_retirement(
+                    store, &journal, creator, disposed, deadline,
+                )?;
+                Ok(())
+            },
         )
-        .await;
-    disposed.extend(journal.reconcile(&mut retire_one, &mut release_one).await?);
+        .await?;
     for result in disposed {
         let Ok(record) = journal.read(&result["allocationId"]) else {
             continue;
@@ -151,7 +148,8 @@ async fn reconcile_with_disposal(
 }
 
 const PENDING_SWEEP_BUDGET: Duration = Duration::from_secs(5);
-/// Tabs a pass names at most; a browser holds 3 run tabs at a time.
+/// Allocations a pass names at most, checked before each open tab; a browser holds 3 run
+/// tabs at a time.
 const PENDING_SWEEP_TABS: usize = 8;
 
 /// Journal allocations of finished runs whose tabs this browser still shows: an answered
@@ -2010,7 +2008,7 @@ fn retirement_marker(
 #[path = "browser_retirement_legacy_tests.rs"]
 mod legacy_tests;
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::{browser_disposition::TargetCreation, storage::atomic_json};
     use futures_util::{SinkExt, StreamExt};
@@ -2565,7 +2563,7 @@ mod tests {
             now
         ));
     }
-    fn live_foreign() -> (std::process::Child, ProcessIdentity) {
+    pub(crate) fn live_foreign() -> (std::process::Child, ProcessIdentity) {
         let child = if cfg!(windows) {
             std::process::Command::new("ping")
                 .args(["-n", "30", "127.0.0.1"])
@@ -3762,6 +3760,14 @@ mod tests {
                 named.push(allocation);
             }
         }
+        // An unreadable index entry, and one naming a session that is gone, skip only their
+        // own tabs: the tabs listed after them are still named.
+        let index = store.home().join("sessions-target-index").join("targets");
+        std::fs::create_dir_all(index.join("PUBLIC-gone-session-target")).unwrap();
+        std::fs::write(index.join("PUBLIC-gone-session-target/PUBLIC-gone"), b"").unwrap();
+        std::fs::write(index.join("PUBLIC-unreadable-target"), b"").unwrap();
+        pages.insert(0, "PUBLIC-gone-session-target".to_owned());
+        pages.insert(0, "PUBLIC-unreadable-target".to_owned());
         let (cdp, worker, _) = fake_browser(pages).await;
         let mut found = open_completed_allocations(
             &store,
@@ -3778,6 +3784,53 @@ mod tests {
         found.sort();
         named.sort();
         assert_eq!(found, named);
+    }
+    #[tokio::test]
+    async fn a_pass_names_no_more_finished_runs_than_its_cap() {
+        let home = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(home.path().join(".oracle"));
+        let endpoint = AttachmentEndpoint {
+            host: "127.0.0.1".into(),
+            port: 9222,
+            browser_ws_endpoint: "ws://127.0.0.1:9222/devtools/browser/PUBLIC-browser".into(),
+        };
+        let mut pages = vec![];
+        for n in 0..=PENDING_SWEEP_TABS {
+            let id = session(&store, home.path(), "PUBLIC finished run");
+            let target = format!("PUBLIC-finished-{n}-target");
+            let creator = json!({"sessionId":id,"allocationId":Uuid::new_v4().to_string(),
+                "target":{"host":"127.0.0.1","port":9222,"targetId":target,
+                    "browserWSEndpoint":endpoint.browser_ws_endpoint}});
+            store
+                .update(&id, |_| {
+                    Ok(Some(json!({"status":"completed","browser":{"runtime":{
+                        "chromeTargetId":target,"targetDispositionPending":true,
+                        "ownedRecoveryTarget":{"creator":creator}}}})))
+                })
+                .unwrap();
+            pages.push(target);
+        }
+        let (cdp, worker, _) = fake_browser(pages).await;
+        let found = open_completed_allocations(
+            &store,
+            &cdp,
+            &endpoint,
+            Instant::now() + Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+        cdp.disconnect_and_wait(Duration::from_secs(1))
+            .await
+            .unwrap();
+        worker.await.unwrap();
+        assert_eq!(found.len(), PENDING_SWEEP_TABS);
+    }
+    #[tokio::test]
+    async fn a_harvest_of_a_session_the_store_cannot_read_closes_nothing() {
+        let home = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(home.path().join(".oracle"));
+        close_harvested(&store, "PUBLIC-unknown", "PUBLIC-failed-target").await;
+        assert!(store.stored_for_update("PUBLIC-unknown").is_err());
     }
     /// A failed consultation whose failed attempt (status `status`) sent its prompt a minute
     /// ago, so its tab `PUBLIC-failed-target` is still kept for recovery, on a live local
