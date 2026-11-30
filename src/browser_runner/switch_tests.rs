@@ -262,6 +262,31 @@ async fn a_direct_alternate_runs_once_and_is_never_retried_or_switched() {
     }
 }
 
+#[tokio::test]
+async fn a_captured_remote_run_never_switches_despite_fallback_consent() {
+    for fallback in ["gemini", "grok"] {
+        let run = consult(
+            json!({"browserFallback":fallback}),
+            vec![Box::new(chatgpt_expired), Box::new(never)],
+            Some(Arc::new(|_| Ok(()))),
+        )
+        .await;
+        assert!(
+            run.error
+                .contains("PUBLIC bounded original-target observation expired"),
+            "{}",
+            run.error
+        );
+        assert_eq!(run.left, 1, "a captured run started a second attempt");
+        let state = run.consultation();
+        assert_eq!(state["attempts"].as_array().unwrap().len(), 1, "{state}");
+        assert!(
+            state["switch"].is_null() && state["retry"].is_null(),
+            "{state}"
+        );
+    }
+}
+
 fn captured_alternate(provider: &'static str, answer: &'static str) -> ScriptedAttempt {
     Box::new(move |store: &SessionStore, id: &str| {
         let req = request(store, id)?;

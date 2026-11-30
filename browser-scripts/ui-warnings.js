@@ -28,6 +28,15 @@ return (() => {
         };
         const readsConversation = (element) => !turnNotice(element) &&
           conversation.some((node) => node.contains(element) || element.contains(node));
+        // A notice inside an assistant message, or a turn, before the latest prompt belongs to that
+        // earlier turn, so it never stops or describes a follow-up.
+        const prompts = document.querySelectorAll(user);
+        const latestPrompt = prompts[prompts.length - 1];
+        const earlierTurn = (element) => {
+          const turn = element.closest(`${reply}, article, [data-turn-key]`);
+          return Boolean(turn && latestPrompt) && !turn.contains(latestPrompt) &&
+            Boolean(turn.compareDocumentPosition(latestPrompt) & Node.DOCUMENT_POSITION_FOLLOWING);
+        };
         const selectors = [
           '[role="alert"]',
           '[role="status"]',
@@ -89,7 +98,7 @@ return (() => {
           }
           for (const element of elements) {
             if (out.length >= 5) break;
-            if (overlapsWarningContainer(element) || readsConversation(element)) continue;
+            if (overlapsWarningContainer(element) || readsConversation(element) || earlierTurn(element)) continue;
             if (isVisible(element)) add(element, describe(element, 'selector', selector));
           }
         }
