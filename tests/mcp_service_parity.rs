@@ -280,6 +280,12 @@ async fn validation_and_engine_texts_match_the_reference() {
             json!({"prompt":PROMPT,"models":["gpt-6-pro"]}),
             "Unrecognized key(s) in object: 'models'",
         ),
+        // A direct provider is a CLI choice; MCP cannot reach a host that would drop it.
+        (
+            "consult",
+            json!({"prompt":PROMPT,"engine":"browser","browserProvider":"gemini"}),
+            "Unrecognized key(s) in object: 'browserProvider'",
+        ),
         (
             "consult",
             json!({"prompt":PROMPT,"engine":"browser","browserResearchMode":"deep"}),
@@ -772,7 +778,9 @@ fn a_detached_consult_after_a_traced_one_gets_its_own_trace() {
             .unwrap()
             .flatten()
             .map(|entry| entry.file_name().to_string_lossy().into_owned())
-            .filter(|name| name.starts_with("PUBLIC-trace."))
+            // A checkpoint's staging file (`<name>.<pid>.<uuid>.tmp`) can outlive a worker
+            // that exits mid-write; it is not a trace.
+            .filter(|name| name.starts_with("PUBLIC-trace.") && !name.ends_with(".tmp"))
             .collect::<Vec<_>>();
         names.sort();
         names
