@@ -82,8 +82,15 @@ async (cfg) => { // NOSONAR: the file is one function expression, which Rust cal
     const captured = new Promise(resolve => { capture = resolve; });
     const clipboard = navigator.clipboard;
     const writeText = clipboard?.writeText;
+    const write = clipboard?.write;
     const exec = document.execCommand;
-    if (clipboard) clipboard.writeText = value => { capture(String(value)); return Promise.resolve(); };
+    if (clipboard) {
+      clipboard.writeText = value => { capture(String(value)); return Promise.resolve(); };
+      clipboard.write = async items => {
+        const item = [...items].find(item => item.types.includes('text/plain'));
+        if (item) capture(await (await item.getType('text/plain')).text());
+      };
+    }
     document.execCommand = function (command, ...rest) {
       if (String(command).toLowerCase() !== 'copy') return exec.call(this, command, ...rest);
       const field = document.activeElement;
@@ -101,7 +108,7 @@ async (cfg) => { // NOSONAR: the file is one function expression, which Rust cal
       return text;
     } finally {
       clearTimeout(timer);
-      if (clipboard) clipboard.writeText = writeText;
+      if (clipboard) Object.assign(clipboard, {writeText, write});
       document.execCommand = exec;
     }
   };
