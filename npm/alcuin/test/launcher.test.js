@@ -419,6 +419,19 @@ test('a declared length is read into one buffer of that size, and more than it i
   assert.ok(linuxArchive.length > 128);
   await ensure(options({ fetch: declared(linuxArchive, linuxArchive.length) }));
   await assert.rejects(ensure(options({ fetch: declared(linuxArchive, 10) })), /could not download .*\(more than the 10 bytes declared\); nothing was run/);
+  await assert.rejects(ensure(options({ fetch: declared(linuxArchive.subarray(0, 100), linuxArchive.length) })), new RegExp(`got ${sha256(linuxArchive.subarray(0, 100))}`));
+});
+
+test('an encoded body may be longer than its declared length', async (t) => {
+  t.mock.method(console, 'error', () => {});
+  // fetch decodes the body but keeps the encoded content-length.
+  const encoded = async () => ({
+    ok: true,
+    status: 200,
+    headers: new Headers({ 'content-encoding': 'gzip', 'content-length': '10' }),
+    body: [linuxArchive],
+  });
+  await ensure(options({ fetch: encoded }));
 });
 
 test('targets and cache folders follow the platform', () => {
