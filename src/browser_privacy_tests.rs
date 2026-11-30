@@ -2490,6 +2490,29 @@ async fn blocker_words_cases(page: &Cdp) -> Result<()> {
             "A real blocker was missed ({case}): {raw}"
         );
     }
+    // A notice inside an assistant message before the latest prompt belongs to that earlier turn,
+    // so it never stops or describes the follow-up.
+    let follow_up = "<article><div data-message-author-role='user' data-message-id='PUBLIC-user-2'>Next question</div></article>";
+    for (case, turns) in [
+        (
+            "usage limit beside an earlier answer root",
+            format!("{user}{}{follow_up}", answer(limit, "")),
+        ),
+        (
+            "usage limit in an earlier message with no answer root",
+            format!("{}{follow_up}", rootless(limit)),
+        ),
+        (
+            "usage limit in an earlier turn beside its message",
+            format!("{user}{}{follow_up}", answer("", limit)),
+        ),
+    ] {
+        let raw = run(warnings, &turns).await?;
+        anyhow::ensure!(
+            raw == json!([]),
+            "An earlier turn's notice was read ({case}): {raw}"
+        );
+    }
     for (case, turns, message) in [
         (
             "split notice beside the conversation",
