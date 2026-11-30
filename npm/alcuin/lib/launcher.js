@@ -205,8 +205,9 @@ function extract(buf, target) {
 const MAX_ARCHIVE = 256 * 1024 * 1024;
 const STALL_MS = 60 * 1000;
 
-// The cap counts the bytes read, as a response may declare no length; a download that sends
-// nothing for stallMs is abandoned, before or after its headers.
+// A declared length is read into one buffer of that size, so the archive is held once; without
+// one the cap counts the bytes read. A download that sends nothing for stallMs is abandoned,
+// before or after its headers.
 async function download(url, fetchImpl, stallMs = STALL_MS) {
   console.error(`alcuin npm launcher: downloading ${url}`);
   const controller = new AbortController();
@@ -218,21 +219,31 @@ async function download(url, fetchImpl, stallMs = STALL_MS) {
   try {
     wait();
     const response = await fetchImpl(url, { signal: controller.signal });
+    wait();
     if (!response.ok) throw new Error(`HTTP ${response.status}`);
     const length = Number(response.headers.get('content-length'));
     if (length > MAX_ARCHIVE) throw new Error(`${length} bytes is more than ${MAX_ARCHIVE}`);
+    const archive = length > 0 ? Buffer.allocUnsafe(length) : null;
     const chunks = [];
     let total = 0;
     for await (const chunk of response.body) {
       wait();
+      if (archive) {
+        if (total + chunk.length > length) throw new Error(`more than the ${length} bytes declared`);
+        archive.set(chunk, total);
+      } else {
+        if (total + chunk.length > MAX_ARCHIVE) throw new Error(`more than ${MAX_ARCHIVE} bytes`);
+        chunks.push(chunk);
+      }
       total += chunk.length;
-      if (total > MAX_ARCHIVE) throw new Error(`more than ${MAX_ARCHIVE} bytes`);
-      chunks.push(chunk);
     }
-    return Buffer.concat(chunks);
+    return archive ? archive.subarray(0, total) : Buffer.concat(chunks);
   } catch (error) {
-    // fetch keeps the network failure's reason (ENOTFOUND, ECONNREFUSED) in its cause.
-    const reason = error.cause?.code ?? error.cause?.message ?? error.message;
+    // Node 20.0 to 20.5 abort a body with a plain AbortError, so a stall is named from the signal;
+    // fetch keeps a network failure's reason (ENOTFOUND, ECONNREFUSED) in its cause.
+    const reason = controller.signal.aborted
+      ? controller.signal.reason.message
+      : (error.cause?.code ?? error.cause?.message ?? error.message);
     throw new LauncherError(`could not download ${url} (${reason}); nothing was run.`);
   } finally {
     clearTimeout(timer);
