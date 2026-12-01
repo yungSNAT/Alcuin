@@ -281,6 +281,60 @@ async fn remote_runs_refuse_a_direct_provider_from_every_host_source_before_send
 }
 
 #[tokio::test]
+async fn remote_restart_refuses_a_saved_direct_provider_before_sending() {
+    for provider in ["gemini", "grok"] {
+        let home = tempfile::tempdir().unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let host = host(home.path(), calls.clone()).await;
+        let store = SessionStore::new(home.path().join("receiver"));
+        store
+            .create(
+                json!({"prompt":"PUBLIC saved direct provider","mode":"browser",
+                    "model":"gpt-6-pro","browserProvider":provider,
+                    "browserConfig":{"desiredModel":"Latest","thinkingTime":"pro",
+                        "chatgptUrl":"https://chatgpt.com/","cookieSync":false}}),
+                home.path(),
+                Some("saved"),
+            )
+            .unwrap();
+        let mut env = environment(home.path());
+        env.insert("ORACLE_REMOTE_HOST".into(), host.address.to_string());
+        env.insert(
+            "ORACLE_REMOTE_TOKEN".into(),
+            "PUBLIC ephemeral test token".into(),
+        );
+        let output = tokio::time::timeout(
+            Duration::from_secs(15),
+            tokio::process::Command::new(env!("CARGO_BIN_EXE_alcuin"))
+                .env_clear()
+                .envs(
+                    std::env::var_os("LLVM_PROFILE_FILE").map(|value| ("LLVM_PROFILE_FILE", value)),
+                )
+                .env("ORACLE_DISABLE_NOTIFICATIONS", "1")
+                .envs(&env)
+                .current_dir(home.path())
+                .kill_on_drop(true)
+                .args(["restart", "saved", "--wait"])
+                .output(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "{provider}: {error}");
+        assert!(!output.status.success(), "{provider}");
+        assert!(
+            error.contains(&format!(
+                "--browser-provider {provider} cannot be sent to a remote browser host"
+            )),
+            "{provider}: {error}"
+        );
+        assert_eq!(store.list(false).unwrap().len(), 1, "{provider}");
+        host.shutdown().await.unwrap();
+    }
+}
+
+#[tokio::test]
 async fn mcp_remote_token_and_no_detach_guards_precede_session_creation_and_dry_run_bypasses_them()
 {
     for (engine, wait, disabled, expected) in [
