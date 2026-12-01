@@ -322,10 +322,28 @@ jobs:
           path: ${{ runner.temp }}/npm/*
           if-no-files-found: error
 
+  # The launcher's Windows path and start-failure tests run only on Windows, on the oldest Node.js
+  # the package accepts.
+  npm-windows:
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 20
+          package-manager-cache: false
+      - name: Test the launcher
+        run: |
+          node --version
+          node --test npm/alcuin/test/launcher.test.js
+
   # Attestations go to the public Sigstore log, so pull request runs skip this job.
   attest:
     if: github.event_name != 'pull_request'
-    needs: [build, bundle, sbom, npm]
+    needs: [build, bundle, sbom, npm, npm-windows]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
