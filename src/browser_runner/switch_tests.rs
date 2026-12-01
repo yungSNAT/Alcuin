@@ -287,6 +287,36 @@ async fn a_captured_remote_run_never_switches_despite_fallback_consent() {
     }
 }
 
+fn not_sent(_: &SessionStore, _: &str) -> Result<Value> {
+    Err(crate::cdp::NotSent("PUBLIC unsent".into()).into())
+}
+
+#[tokio::test]
+async fn a_captured_remote_run_never_takes_the_fresh_tab_retry() {
+    // Uncaptured, a certainly-unsent first attempt takes the one fresh-tab retry.
+    let run = consult(
+        json!({}),
+        vec![Box::new(not_sent), Box::new(not_sent)],
+        None,
+    )
+    .await;
+    assert!(run.error.contains("fresh-tab retry"), "{}", run.error);
+    assert_eq!(run.left, 0);
+    assert!(!run.consultation()["retry"].is_null());
+
+    let run = consult(
+        json!({}),
+        vec![Box::new(not_sent), Box::new(never)],
+        Some(Arc::new(|_| Ok(()))),
+    )
+    .await;
+    assert!(run.error.contains("PUBLIC unsent"), "{}", run.error);
+    assert_eq!(run.left, 1, "a captured run started a fresh-tab retry");
+    let state = run.consultation();
+    assert_eq!(state["attempts"].as_array().unwrap().len(), 1, "{state}");
+    assert!(state["retry"].is_null(), "{state}");
+}
+
 fn captured_alternate(provider: &'static str, answer: &'static str) -> ScriptedAttempt {
     Box::new(move |store: &SessionStore, id: &str| {
         let req = request(store, id)?;
