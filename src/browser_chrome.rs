@@ -5776,7 +5776,16 @@ mod tests {
                 "PUBLIC first line | PUBLIC hang reason",
             ),
             (
-                "echo 'PUBLIC exit reason' >&2\nexit 3\n",
+                // The launch record confirms the parent has captured the child's native identity.
+                r#"echo 'PUBLIC exit reason' >&2
+attempt=0
+while [ ! -f PUBLIC-profile/oracle-chrome-native.json ]; do
+    [ "$attempt" -lt 80 ] || exit 4
+    sleep 0.05
+    attempt=$((attempt + 1))
+done
+exit 3
+"#,
                 "Native Chrome exited before its debugging endpoint was acknowledged",
                 "PUBLIC exit reason",
             ),
