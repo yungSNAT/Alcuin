@@ -15,7 +15,7 @@
       "command": "${__dirname}/server/alcuin-mcp",
       "args": [],
       "platform_overrides": {
-        "darwin": { "command": "${__dirname}/server/darwin-arm64/alcuin-mcp" },
+        "darwin": { "command": "${__dirname}/server/alcuin-mcp" },
         "win32": { "command": "${__dirname}/server/win32-x64/alcuin-mcp.exe" }
       }
     }

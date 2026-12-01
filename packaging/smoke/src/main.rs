@@ -233,7 +233,7 @@ mod tool_list {
         for expected in [
             r#""entry_point": "server/alcuin-mcp""#,
             r#""command": "${__dirname}/server/alcuin-mcp""#,
-            r#""darwin": { "command": "${__dirname}/server/darwin-arm64/alcuin-mcp" }"#,
+            r#""darwin": { "command": "${__dirname}/server/alcuin-mcp" }"#,
             r#""win32": { "command": "${__dirname}/server/win32-x64/alcuin-mcp.exe" }"#,
             r#""platforms": ["win32", "linux", "darwin"]"#,
         ] {
@@ -245,6 +245,17 @@ mod tool_list {
         let launcher = include_str!("../../mcpb/server/alcuin-mcp");
         assert!(launcher.starts_with("#!/bin/sh\n"));
         assert!(!launcher.contains('\r'), "bundle launcher must use LF");
+    }
+
+    #[test]
+    fn scratch_home_creates_distinct_directories() {
+        let first = super::scratch_home().unwrap();
+        let second = super::scratch_home().unwrap();
+        assert_ne!(first, second);
+        assert!(first.is_dir());
+        assert!(second.is_dir());
+        let _ = std::fs::remove_dir_all(&first);
+        let _ = std::fs::remove_dir_all(&second);
     }
 }
 

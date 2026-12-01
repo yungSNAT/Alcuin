@@ -229,6 +229,53 @@ test('an HTTP failure or over-length response cancels its body before refusing',
     },
   });
   await assert.rejects(ensure(options({ fetch: brokenCancel })), /could not download .*\(1099511627776 bytes is more than 268435456\)/);
+
+  // Missing body or missing cancel method leaves the optional-chaining guard clean.
+  const noCancel = async () => ({
+    ok: true,
+    status: 200,
+    headers: new Headers({ 'content-length': String(2 ** 40) }),
+    body: {},
+  });
+  await assert.rejects(ensure(options({ fetch: noCancel })), /could not download .*\(1099511627776 bytes is more than 268435456\)/);
+  const noBodyOnHttpError = async () => ({ ok: false, status: 503 });
+  await assert.rejects(ensure(options({ fetch: noBodyOnHttpError })), /could not download .*\(HTTP 503\)/);
+
+  // Delayed or never-settling cancellation rejects in bounded stallMs and preserves the primary reason.
+  let lateTimer;
+  const delayedCancel = async () => ({
+    ok: false,
+    status: 502,
+    body: {
+      cancel() {
+        return new Promise((_, reject) => {
+          lateTimer = setTimeout(() => reject(new Error('late cancel failure')), 500);
+          lateTimer.unref?.();
+        });
+      },
+    },
+  });
+  const delayedStart = Date.now();
+  await assert.rejects(ensure(options({ fetch: delayedCancel, stallMs: 25 })), /could not download .*\(HTTP 502\)/);
+  assert.ok(Date.now() - delayedStart < 350, 'delayed cancel should not stall refusal');
+  clearTimeout(lateTimer);
+
+  const stuckCancel = async () => ({
+    ok: true,
+    status: 200,
+    headers: new Headers({ 'content-length': String(2 ** 40) }),
+    body: {
+      cancel() {
+        return new Promise(() => {});
+      },
+    },
+  });
+  const stuckStart = Date.now();
+  await assert.rejects(
+    ensure(options({ fetch: stuckCancel, stallMs: 25 })),
+    /could not download .*\(1099511627776 bytes is more than 268435456\)/,
+  );
+  assert.ok(Date.now() - stuckStart < 350, 'never-settling cancel should not hang download');
 });
 
 test('Linux without glibc 2.39 is refused before any download', async () => {
