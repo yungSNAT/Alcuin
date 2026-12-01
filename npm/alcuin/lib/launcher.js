@@ -205,6 +205,14 @@ function extract(buf, target) {
 const MAX_ARCHIVE = 256 * 1024 * 1024;
 const STALL_MS = 60 * 1000;
 
+async function cancelBody(response) {
+  try {
+    await response.body?.cancel?.();
+  } catch {
+    // Keep the HTTP status or size refusal when cancelling the stream fails.
+  }
+}
+
 // A declared length is read into one buffer of that size, so the archive is held once; without
 // one the cap counts the bytes read. A download that sends nothing for stallMs is abandoned,
 // before or after its headers.
@@ -220,9 +228,15 @@ async function download(url, fetchImpl, stallMs = STALL_MS) {
     wait();
     const response = await fetchImpl(url, { signal: controller.signal });
     wait();
-    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    if (!response.ok) {
+      await cancelBody(response);
+      throw new Error(`HTTP ${response.status}`);
+    }
     const length = Number(response.headers.get('content-length'));
-    if (length > MAX_ARCHIVE) throw new Error(`${length} bytes is more than ${MAX_ARCHIVE}`);
+    if (length > MAX_ARCHIVE) {
+      await cancelBody(response);
+      throw new Error(`${length} bytes is more than ${MAX_ARCHIVE}`);
+    }
     // fetch decodes an encoded body but keeps its encoded length, so that body takes the counted path.
     const archive = length > 0 && !response.headers.get('content-encoding') ? Buffer.allocUnsafe(length) : null;
     const chunks = [];
