@@ -1450,6 +1450,65 @@ async fn native_completion_requires_its_recorded_admission_directory() {
 }
 
 #[tokio::test]
+async fn native_completion_leaves_the_record_intact_without_its_committed_request() {
+    use crate::cdp::fake::{self, Reply};
+
+    let (home, store, initial, mut snapshot, _) = fixture();
+    let id = initial["id"].as_str().unwrap();
+    without_creator(&store, id, false);
+    let profile = ProfileRegistry::open(&home.path().join("PUBLIC-profile")).unwrap();
+    let output = home.path().join("PUBLIC native answer.md");
+    let identity = ProcessIdentity::current().unwrap();
+    let fake = fake::browser(json!([]), |_| Reply::Result(json!({}))).await;
+    snapshot.endpoint.port = fake.port;
+    snapshot.endpoint.browser_ws_endpoint = fake.browser_ws();
+    snapshot.tab["port"] = json!(fake.port);
+    let saved = store
+        .update(id, |current| {
+            let mut browser = current["browser"].clone();
+            let runtime = &mut browser["runtime"];
+            runtime["profileDir"] = json!(profile.path());
+            runtime["chromePort"] = json!(fake.port);
+            runtime["chromeBrowserWSEndpoint"] = json!(snapshot.endpoint.browser_ws_endpoint);
+            runtime["ownedRecoveryTarget"]["port"] = json!(fake.port);
+            runtime["ownedRecoveryTarget"]["browserWSEndpoint"] =
+                json!(snapshot.endpoint.browser_ws_endpoint);
+            Ok(Some(json!({
+                "browser": browser,
+                "status": "error",
+                "recoveryRequired": true,
+                "lifecycle": sessions::merge_object(&current["lifecycle"], &json!({"processIdentity": identity})),
+                "options": sessions::merge_object(&current["options"], &json!({"writeOutputPath": output})),
+            })))
+        })
+        .unwrap();
+    assert!(eligible(&saved, &snapshot).unwrap().is_some());
+    let committed_request = store.directory(id).unwrap().join("browser-request.json");
+    assert!(!committed_request.exists());
+
+    let cancel = CancellationToken::new();
+    let Err(error) = crate::browser_chrome::TEST_STARTUP_LOCK
+        .scope(
+            home.path().join("PUBLIC-startup.lock"),
+            complete_owned(&store, id, &snapshot, &cancel),
+        )
+        .await
+    else {
+        panic!("native completion accepted an absent committed request");
+    };
+    assert_eq!(
+        error
+            .downcast_ref::<std::io::Error>()
+            .map(std::io::Error::kind),
+        Some(std::io::ErrorKind::NotFound),
+        "{error:#}"
+    );
+    assert!(fake.methods().is_empty());
+    assert_eq!(store.stored_for_update(id).unwrap(), saved);
+    assert!(!output.exists());
+}
+
+#[tokio::test]
 async fn historical_review_cross_store_live_lease_prevents_completion() {
     let (home, store, saved, snapshot, creator) = fixture();
     let id = saved["id"].as_str().unwrap();
