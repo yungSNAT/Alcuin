@@ -142,7 +142,24 @@ jobs:
           TMP: ${{ runner.temp }}
       # The x86_64 Linux leg runs the same tests under cargo-llvm-cov for the Codecov report.
       - if: runner.os == 'Linux' && runner.arch == 'X64'
-        run: cargo llvm-cov --no-report --locked -- --test-threads=2
+        run: |
+          # The following runs retain their profiles for the report. Start with this job's data.
+          cargo llvm-cov clean --workspace
+          cargo llvm-cov --no-report --locked -- --test-threads=2
+        env:
+          TEMP: ${{ runner.temp }}
+          TMP: ${{ runner.temp }}
+      # Peak RSS belongs to the process. Run each fixture in its own test process.
+      - name: Exercise isolated memory regressions
+        if: runner.os == 'Linux' && runner.arch == 'X64'
+        run: |
+          for test in \
+            browser_images::tests::saved_image_recovery_has_bounded_peak_rss \
+            browser_output::tests::streamed_file_exports_have_bounded_peak_rss \
+            remote_host::artifact::tests::remote_artifact_stream_has_bounded_peak_rss
+          do
+            cargo llvm-cov --no-report --locked --lib -- --ignored --exact --test-threads=1 "$test"
+          done
         env:
           TEMP: ${{ runner.temp }}
           TMP: ${{ runner.temp }}
