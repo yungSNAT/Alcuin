@@ -5238,7 +5238,8 @@ mod tests {
         );
     }
     /// A real Chrome on another profile, from startup to steady state, never makes a free
-    /// profile look occupied or unknown. CI's native-chrome-macos job runs it.
+    /// profile look occupied, nor unknown once a launch would stop rescanning. CI's
+    /// native-chrome-macos job runs it.
     #[cfg(target_os = "macos")]
     #[test]
     #[ignore = "Requires installed Chrome; reads a running browser's open files"]
@@ -5280,6 +5281,11 @@ mod tests {
             while started.elapsed() < Duration::from_secs(12) {
                 match profile_processes(&profile) {
                     Ok(owners) if owners.is_empty() => {}
+                    // A launch rescans an unplaced browser for up to STARTING_BROWSER_WAIT
+                    // (`settled_owners`), so only one still unplaced after that fails.
+                    Err(error)
+                        if error.is::<ProfileUnplaced>()
+                            && started.elapsed() < STARTING_BROWSER_WAIT => {}
                     outcome => {
                         failures.push(format!("{} ms: {outcome:?}", started.elapsed().as_millis()))
                     }

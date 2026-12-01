@@ -52,6 +52,7 @@ const SAVED_OPTIONS: &[&str] = &[
     "geminiAllowModelFallback",
     "outputPath",
     "browserFollowUps",
+    "browserProvider",
     "background",
     "renderPlain",
     "writeOutputPath",
