@@ -1,16 +1,19 @@
 //! Runs a packaged `alcuin` and `alcuin-mcp` in a scratch home: the version, an offline dry run
 //! and the MCP handshake with its tool list.
 //!
-//! Usage: `alcuin-smoke <folder holding both> <version>`
+//! Usage: `alcuin-smoke <folder holding both> <version> [mcp]`
 
 use std::{
     fs,
     io::Write,
     path::{Path, PathBuf},
     process::{Command, ExitCode, Output, Stdio},
+    sync::atomic::{AtomicU64, Ordering},
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
+
+static NEXT_SCRATCH_ID: AtomicU64 = AtomicU64::new(0);
 
 const TOOLS: [&str; 5] = ["consult", "ground", "project_sources", "sessions", "wait"];
 const MCP_TIMEOUT: Duration = Duration::from_secs(60);
@@ -25,11 +28,19 @@ const MCP_INPUT: &str = concat!(
 
 fn main() -> ExitCode {
     let args = std::env::args().skip(1).collect::<Vec<_>>();
-    let [dir, version] = args.as_slice() else {
-        eprintln!("Usage: alcuin-smoke <folder holding alcuin and alcuin-mcp> <version>");
-        return ExitCode::from(2);
+    let (dir, version, mcp) = match args.as_slice() {
+        [dir, version] => (dir.as_str(), version.as_str(), None),
+        [dir, version, mcp] => (
+            dir.as_str(),
+            version.as_str(),
+            Some(Path::new(mcp.as_str())),
+        ),
+        _ => {
+            eprintln!("Usage: alcuin-smoke <folder holding alcuin and alcuin-mcp> <version> [mcp]");
+            return ExitCode::from(2);
+        }
     };
-    match smoke(Path::new(dir), version) {
+    match smoke(Path::new(dir), version, mcp) {
         Ok(()) => {
             println!("smoke test passed: {dir}");
             ExitCode::SUCCESS
@@ -41,7 +52,7 @@ fn main() -> ExitCode {
     }
 }
 
-fn smoke(dir: &Path, version: &str) -> Result<(), String> {
+fn smoke(dir: &Path, version: &str, mcp: Option<&Path>) -> Result<(), String> {
     let dir = fs::canonicalize(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let exe = if dir.join("alcuin.exe").is_file() {
         ".exe"
@@ -49,7 +60,10 @@ fn smoke(dir: &Path, version: &str) -> Result<(), String> {
         ""
     };
     let cli = dir.join(format!("alcuin{exe}"));
-    let mcp = dir.join(format!("alcuin-mcp{exe}"));
+    let mcp = match mcp {
+        Some(path) => fs::canonicalize(path).map_err(|e| format!("{}: {e}", path.display()))?,
+        None => dir.join(format!("alcuin-mcp{exe}")),
+    };
     let home = scratch_home()?;
     let command = |program: &Path| {
         let mut command = Command::new(program);
@@ -107,7 +121,9 @@ fn scratch_home() -> Result<PathBuf, String> {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |elapsed| elapsed.as_nanos());
-    let home = std::env::temp_dir().join(format!("alcuin-smoke-{}-{nanos}", std::process::id()));
+    let seq = NEXT_SCRATCH_ID.fetch_add(1, Ordering::Relaxed);
+    let home =
+        std::env::temp_dir().join(format!("alcuin-smoke-{}-{nanos}-{seq}", std::process::id()));
     fs::create_dir(&home).map_err(|e| format!("{}: {e}", home.display()))?;
     Ok(home)
 }
@@ -210,12 +226,49 @@ mod tool_list {
         assert_eq!(checked, listed, "fixtures/mcp-tools.json");
         assert_eq!(checked, declared, "packaging/mcpb/manifest.json");
     }
+
+    #[test]
+    fn bundle_manifest_and_launcher_declare_all_platforms() {
+        let manifest = include_str!("../../mcpb/manifest.json");
+        for expected in [
+            r#""entry_point": "server/alcuin-mcp""#,
+            r#""command": "${__dirname}/server/alcuin-mcp""#,
+            r#""darwin": { "command": "${__dirname}/server/alcuin-mcp" }"#,
+            r#""win32": { "command": "${__dirname}/server/win32-x64/alcuin-mcp.exe" }"#,
+            r#""platforms": ["win32", "linux", "darwin"]"#,
+        ] {
+            assert!(
+                manifest.contains(expected),
+                "packaging/mcpb/manifest.json missing {expected}"
+            );
+        }
+        let launcher = include_str!("../../mcpb/server/alcuin-mcp");
+        assert!(launcher.starts_with("#!/bin/sh\n"));
+        assert!(!launcher.contains('\r'), "bundle launcher must use LF");
+    }
+
+    #[test]
+    fn scratch_home_creates_distinct_directories() {
+        let first = super::scratch_home().unwrap();
+        let second = super::scratch_home().unwrap();
+        assert_ne!(first, second);
+        assert!(first.is_dir());
+        assert!(second.is_dir());
+        let _ = std::fs::remove_dir_all(&first);
+        let _ = std::fs::remove_dir_all(&second);
+    }
 }
 
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
+
+    fn write_script(path: &Path, body: &str) {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, body).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
 
     /// A server that answers and exits, leaving a process that holds its stdout, still passes
     /// at once, as the Bash version did with `timeout 60 alcuin-mcp > mcp.jsonl`. A handshake
@@ -224,29 +277,101 @@ mod tests {
     fn a_process_the_server_leaves_running_does_not_hold_the_handshake() {
         let home = scratch_home().unwrap();
         let server = home.join("PUBLIC-mcp");
-        fs::write(
+        write_script(
             &server,
-            "#!/bin/sh
-cat > /dev/null
-echo PUBLIC-replies
-sleep 3 2> /dev/null &
-exit 0
-",
-        )
-        .unwrap();
-        fs::set_permissions(&server, fs::Permissions::from_mode(0o700)).unwrap();
+            "#!/bin/sh\ncat > /dev/null\necho PUBLIC-replies\nsleep 3 2> /dev/null &\nexit 0\n",
+        );
         let started = Instant::now();
         let replies = handshake(Command::new(&server), &home.join("mcp.jsonl")).unwrap();
-        assert_eq!(
-            replies,
-            "PUBLIC-replies
-"
-        );
+        assert_eq!(replies, "PUBLIC-replies\n");
         assert!(
             started.elapsed() < Duration::from_millis(1_500),
             "{:?}",
             started.elapsed()
         );
         fs::remove_dir_all(&home).unwrap();
+    }
+
+    #[test]
+    fn bundle_launcher_selects_binary_by_os_and_arch_and_fails_closed() {
+        let root = scratch_home().unwrap();
+        let bin = root.join("bin");
+        write_script(
+            &bin.join("uname"),
+            "#!/bin/sh\ncase \"$1\" in\n-s) printf '%s\\n' \"$TEST_UNAME_S\" ;;\n-m) printf '%s\\n' \"$TEST_UNAME_M\" ;;\n*) exit 2 ;;\nesac\n",
+        );
+        let server_dir = root.join("with spaces").join("server");
+        let launcher = server_dir.join("alcuin-mcp");
+        write_script(&launcher, include_str!("../../mcpb/server/alcuin-mcp"));
+        for target in ["linux-x64", "linux-arm64", "darwin-arm64"] {
+            write_script(
+                &server_dir.join(target).join("alcuin-mcp"),
+                &format!("#!/bin/sh\nprintf '{target}|%s|%s\\n' \"${{1:-}}\" \"${{2:-}}\"\n"),
+            );
+        }
+
+        let run_case = |os: &str, arch: &str, args: &[&str]| {
+            Command::new(&launcher)
+                .env_clear()
+                .env("PATH", &bin)
+                .env("TEST_UNAME_S", os)
+                .env("TEST_UNAME_M", arch)
+                .args(args)
+                .output()
+                .unwrap()
+        };
+
+        for (os, arch, target) in [
+            ("Linux", "x86_64", "linux-x64"),
+            ("Linux", "amd64", "linux-x64"),
+            ("Linux", "aarch64", "linux-arm64"),
+            ("Linux", "arm64", "linux-arm64"),
+            ("Darwin", "arm64", "darwin-arm64"),
+            ("Darwin", "aarch64", "darwin-arm64"),
+        ] {
+            let output = run_case(os, arch, &["--flag", "two words"]);
+            assert!(output.status.success(), "{os} {arch}: {:?}", output.stderr);
+            assert_eq!(stdout(&output), format!("{target}|--flag|two words\n"));
+        }
+
+        let zero_args = run_case("Darwin", "arm64", &[]);
+        assert!(zero_args.status.success());
+        assert_eq!(stdout(&zero_args), "darwin-arm64||\n");
+
+        for (os, arch, expected) in [
+            ("Darwin", "x86_64", "Apple silicon only"),
+            ("Darwin", "amd64", "Apple silicon only"),
+            ("Linux", "armv7l", "unsupported processor: armv7l"),
+            ("FreeBSD", "x86_64", "unsupported operating system: FreeBSD"),
+        ] {
+            let output = run_case(os, arch, &[]);
+            assert_eq!(output.status.code(), Some(1), "{os} {arch}");
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(stderr.contains(expected), "{os} {arch}: {stderr}");
+        }
+
+        fs::remove_file(server_dir.join("linux-arm64").join("alcuin-mcp")).unwrap();
+        let missing = run_case("Linux", "aarch64", &[]);
+        assert_eq!(missing.status.code(), Some(1));
+        assert!(String::from_utf8_lossy(&missing.stderr).contains("missing server binary"));
+
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn smoke_runs_an_explicit_mcp_launcher_outside_the_cli_folder() {
+        let root = scratch_home().unwrap();
+        let cli_dir = root.join("linux-arm64");
+        write_script(
+            &cli_dir.join("alcuin"),
+            "#!/bin/sh\ncase \"$1\" in\n--version) echo 9.8.7 ;;\n*) echo 'Alcuin (9.8.7) smoke.rs' ;;\nesac\n",
+        );
+        let launcher = root.join("server").join("alcuin-mcp");
+        write_script(
+            &launcher,
+            "#!/bin/sh\ncat > /dev/null\nprintf '%s\\n' '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"serverInfo\":{\"name\":\"alcuin-mcp\",\"version\":\"9.8.7\"}}}' '{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"tools\":[{\"name\":\"consult\"},{\"name\":\"ground\"},{\"name\":\"project_sources\"},{\"name\":\"sessions\"},{\"name\":\"wait\"}]}}'\n",
+        );
+        smoke(&cli_dir, "9.8.7", Some(&launcher)).unwrap();
+        fs::remove_dir_all(&root).unwrap();
     }
 }

@@ -205,6 +205,24 @@ function extract(buf, target) {
 const MAX_ARCHIVE = 256 * 1024 * 1024;
 const STALL_MS = 60 * 1000;
 
+// Best-effort cancellation bounded by the download stall timer so a slow or stuck stream cannot
+// hang the refusal or overwrite its HTTP/size error.
+async function cancelBody(response, signal) {
+  const pending = Promise.resolve().then(() => response.body?.cancel?.());
+  let onAbort;
+  try {
+    await Promise.race([
+      pending.catch(() => {}),
+      new Promise((resolve) => {
+        onAbort = resolve;
+        signal.addEventListener('abort', onAbort, { once: true });
+      }),
+    ]);
+  } finally {
+    signal.removeEventListener('abort', onAbort);
+  }
+}
+
 // A declared length is read into one buffer of that size, so the archive is held once; without
 // one the cap counts the bytes read. A download that sends nothing for stallMs is abandoned,
 // before or after its headers.
@@ -212,6 +230,7 @@ async function download(url, fetchImpl, stallMs = STALL_MS) {
   console.error(`alcuin npm launcher: downloading ${url}`);
   const controller = new AbortController();
   let timer;
+  let refused;
   const wait = () => {
     clearTimeout(timer);
     timer = setTimeout(() => controller.abort(new Error(`no data for ${stallMs / 1000} s`)), stallMs);
@@ -220,9 +239,17 @@ async function download(url, fetchImpl, stallMs = STALL_MS) {
     wait();
     const response = await fetchImpl(url, { signal: controller.signal });
     wait();
-    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    if (!response.ok) {
+      refused = `HTTP ${response.status}`;
+      await cancelBody(response, controller.signal);
+      throw new Error(refused);
+    }
     const length = Number(response.headers.get('content-length'));
-    if (length > MAX_ARCHIVE) throw new Error(`${length} bytes is more than ${MAX_ARCHIVE}`);
+    if (length > MAX_ARCHIVE) {
+      refused = `${length} bytes is more than ${MAX_ARCHIVE}`;
+      await cancelBody(response, controller.signal);
+      throw new Error(refused);
+    }
     // fetch decodes an encoded body but keeps its encoded length, so that body takes the counted path.
     const archive = length > 0 && !response.headers.get('content-encoding') ? Buffer.allocUnsafe(length) : null;
     const chunks = [];
@@ -242,9 +269,10 @@ async function download(url, fetchImpl, stallMs = STALL_MS) {
   } catch (error) {
     // Node 20.0 to 20.5 abort a body with a plain AbortError, so a stall is named from the signal;
     // fetch keeps a network failure's reason (ENOTFOUND, ECONNREFUSED) in its cause.
-    const reason = controller.signal.aborted
-      ? controller.signal.reason.message
-      : (error.cause?.code ?? error.cause?.message ?? error.message);
+    const reason = refused
+      ?? (controller.signal.aborted
+        ? controller.signal.reason.message
+        : (error.cause?.code ?? error.cause?.message ?? error.message));
     throw new LauncherError(`could not download ${url} (${reason}); nothing was run.`);
   } finally {
     clearTimeout(timer);
