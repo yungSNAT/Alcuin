@@ -71,6 +71,8 @@ async fn compiled_cli_remote_runs_wait_and_dispatch_once_without_persisting_toke
                 "browser",
                 "--prompt",
                 "PUBLIC compiled remote receiver fixture",
+                "--browser-fallback",
+                "gemini",
                 "--remote-host",
                 &host.address.to_string(),
                 "--remote-token",
@@ -122,6 +124,15 @@ async fn compiled_cli_remote_runs_wait_and_dispatch_once_without_persisting_toke
                     .contains("PUBLIC ephemeral test token")
             );
         }
+        let notice = "[browser] The gemini fallback never fires on a remote run";
+        assert_eq!(
+            String::from_utf8_lossy(&output.stderr)
+                .matches(notice)
+                .count(),
+            1,
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
         assert_eq!(metadata["lifecycle"]["detached"], false);
         assert_eq!(metadata["options"]["waitPreference"], true);
         if preference == Some("--no-wait") {

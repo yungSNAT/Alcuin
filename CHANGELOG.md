@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- A remote run (`--remote-host`, `ORACLE_REMOTE_HOST` or `remoteHost` under `browser` in the user config) with a Grok or Gemini browser fallback now says once on stderr that the fallback never fires there; before, it said nothing, and a failure gave no hint that the fallback had been set aside.
 - `--browser-provider grok` or `gemini` is no longer dropped on 2 paths that sent the prompt to ChatGPT instead. A remote run (`--remote-host`, `ORACLE_REMOTE_HOST` or `remoteHost` under `browser` in the user config) now refuses a direct provider before anything is sent, because the `alcuin serve` host opens ChatGPT only; before, the host asked ChatGPT. `alcuin restart` now keeps the session's provider; before, it opened ChatGPT. A browser fallback still never fires on a remote run, and the docs now say so.
 - The npm launcher now stops a first-run download that passes 256 MiB even when the server declares no length, and abandons one that sends nothing for 60 seconds; before, such a download was read whole and had no time limit. A failure before the binary starts, such as a missing `package.json`, now reads 'could not run' in one line instead of 'could not start' followed by Node's require stack. The launcher's tests also run on Windows with Node.js 20.
 - Failed browser cleanup gives a slow lock write the rest of the browser's time budget, so a responsive browser can still close.
