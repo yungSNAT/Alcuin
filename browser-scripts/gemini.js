@@ -1,5 +1,5 @@
-(cfg) => { // NOSONAR: the file is one function expression, which Rust calls through CDP
-  if (window !== window.top || location.origin !== 'https://gemini.google.com' || !/^\/app(?:\/|$)/.test(location.pathname))
+async (cfg) => { // NOSONAR: the file is one function expression, which Rust calls through CDP
+  if (window !== window.top || location.origin !== 'https://gemini.google.com' || !/^(?:\/u\/\d+)?\/app(?:\/|$)/.test(location.pathname))
     throw Error('Gemini app origin and top-level document are required');
 
   const visible = el => el.getClientRects().length > 0 && getComputedStyle(el).visibility === 'visible';
@@ -15,7 +15,8 @@
       buttons(/^(?:Temporary chat is on|You.re in a temporary chat)$/i, el).length === 1) ||
     all('temporary-chat-header,.temporary-chat-header,[data-test-id=temporary-chat-header]')
       .some(el => !el.closest('model-response,user-query,nav,[role=navigation]'));
-  const originApp = location.pathname === '/app' || location.pathname === '/app/';
+  // A signed-in account other than the first opens at /u/<n>/app.
+  const originApp = /^(?:\/u\/\d+)?\/app\/?$/.test(location.pathname);
   if (cfg.action === 'entry') {
     if (privateActive()) return 'active';
     if (!originApp) throw Error('Gemini did not open a new chat');
@@ -69,6 +70,50 @@
   const modeRows = 'gem-menu-item[data-mode-id]';
   const downgrade = () => all('[role=alert],mat-snack-bar-container,.usage-limit-banner')
     .some(el => /(?:usage limit|switch(?:ed|ing) to|try again later|upgrade to)/i.test(label(el)));
+
+  // Gemini's Copy writes the answer as Markdown, which innerText loses (list numbers, link
+  // URLs, code fences). Keep the clipboard routes intercepted until Copy writes or times out.
+  // Cache the capture, or its absence, for this dispatch and rendering, so Copy is clicked once.
+  const copied = async (content, button) => {
+    const html = content.innerHTML;
+    const saved = window.__alcuinGeminiCopy;
+    if (saved?.id === cfg.id && saved.html === html) return saved.text;
+    let capture;
+    const captured = new Promise(resolve => { capture = resolve; });
+    const clipboard = navigator.clipboard;
+    const writeText = clipboard?.writeText;
+    const write = clipboard?.write;
+    const exec = document.execCommand;
+    if (clipboard) {
+      clipboard.writeText = value => { capture(String(value)); return Promise.resolve(); };
+      clipboard.write = async items => {
+        const item = [...items].find(item => item.types.includes('text/plain'));
+        if (item) capture(await (await item.getType('text/plain')).text());
+      };
+    }
+    // Only a focused textarea is Copy's own; a page selection may be the person's.
+    document.execCommand = function (command, ...rest) {
+      if (String(command).toLowerCase() !== 'copy') return exec.call(this, command, ...rest);
+      const field = document.activeElement;
+      if (field instanceof HTMLTextAreaElement) capture(field.value);
+      return true;
+    };
+    let timer;
+    try {
+      button.click();
+      const text = await Promise.race([captured, new Promise(resolve => {
+        timer = setTimeout(() => resolve(null), 250);
+      })]);
+      if (content.innerHTML !== html) return null;
+      const result = text?.trim() ? text : null;
+      window.__alcuinGeminiCopy = {id: cfg.id, html, text: result};
+      return result;
+    } finally {
+      clearTimeout(timer);
+      if (clipboard) Object.assign(clipboard, {writeText, write});
+      document.execCommand = exec;
+    }
+  };
 
   switch (cfg.action) {
     case 'open-picker': {
@@ -162,7 +207,12 @@
       const actual = lines.length ? lines.map(readText).join('\n') : readText(source);
       if (actual.trim() !== expected)
         throw Error('Gemini rendered a different submitted prompt');
-      const text = content.innerText.trim();
+      const markdown = await copied(content, copy);
+      if (bound !== window.__alcuinGemini || downgrade())
+        throw Error('Gemini turn ownership or requested model became unverified');
+      if (!privateActive()) throw Error('Gemini Temporary Chat is unverified');
+      if (!content.isConnected) return null;
+      const text = (markdown ?? content.innerText).trim();
       if (!text) return null;
       if (!neonHigh()) throw Error('Gemini 4 Neon with High thinking is no longer selected');
       return {kind:'gemini-temporary-answer', id:cfg.id, temporaryChat:true, model:bound.model, thinking:bound.thinking, text};
