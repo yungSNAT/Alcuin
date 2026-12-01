@@ -778,7 +778,9 @@ fn a_detached_consult_after_a_traced_one_gets_its_own_trace() {
             .unwrap()
             .flatten()
             .map(|entry| entry.file_name().to_string_lossy().into_owned())
-            .filter(|name| name.starts_with("PUBLIC-trace."))
+            // A checkpoint's staging file (`<name>.<pid>.<uuid>.tmp`) can outlive a worker
+            // that exits mid-write; it is not a trace.
+            .filter(|name| name.starts_with("PUBLIC-trace.") && !name.ends_with(".tmp"))
             .collect::<Vec<_>>();
         names.sort();
         names
