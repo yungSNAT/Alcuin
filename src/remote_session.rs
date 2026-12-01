@@ -95,6 +95,14 @@ fn prepare_with_base(
             .unwrap_or_default()
     );
     connection.client(store)?;
+    if let Some(provider) =
+        crate::browser_attempt::Provider::alternate(&request.browser["fallbackProvider"])
+    {
+        eprintln!(
+            "[browser] The {} fallback never fires on a remote run: the remote host opens ChatGPT only, and a ChatGPT failure stays a failure.",
+            provider.id()
+        );
+    }
     let mut request = request.clone();
     if let Some(options) = request.options.as_object_mut() {
         for key in ["remoteToken", "inlineCookies", "inlineCookiesSource"] {
