@@ -98,7 +98,8 @@ fn browser_parent_rejects_missing_or_non_object_config_even_with_a_saved_url() {
 #[test]
 fn browser_parent_refuses_a_grok_or_gemini_session_before_any_follow_up_is_sent() {
     // Only a ChatGPT commit writes `conversationId`; a direct-provider parent
-    // adopts its child's `tabUrl`, so it has no ChatGPT URL to continue.
+    // adopts its child's `tabUrl`, and a saved one its archive's `conversationUrl`,
+    // so it has no ChatGPT URL to continue.
     for (provider, tab_url) in [
         (
             "grok",
@@ -114,7 +115,8 @@ fn browser_parent_refuses_a_grok_or_gemini_session_before_any_follow_up_is_sent(
             "browser": {
                 "provider": provider,
                 "config": {"url": "https://chatgpt.com/", "desiredModel": "PUBLIC-model"},
-                "runtime": {"provider": provider, "tabUrl": tab_url}
+                "runtime": {"provider": provider, "tabUrl": tab_url},
+                "archive": {"conversationUrl": tab_url}
             }
         });
         assert_eq!(browser_resume(&parent), None, "{provider}");
