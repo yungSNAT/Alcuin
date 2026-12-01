@@ -8,9 +8,12 @@ use std::{
     io::Write,
     path::{Path, PathBuf},
     process::{Command, ExitCode, Output, Stdio},
+    sync::atomic::{AtomicU64, Ordering},
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
+
+static NEXT_SCRATCH_ID: AtomicU64 = AtomicU64::new(0);
 
 const TOOLS: [&str; 5] = ["consult", "ground", "project_sources", "sessions", "wait"];
 const MCP_TIMEOUT: Duration = Duration::from_secs(60);
@@ -118,7 +121,9 @@ fn scratch_home() -> Result<PathBuf, String> {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |elapsed| elapsed.as_nanos());
-    let home = std::env::temp_dir().join(format!("alcuin-smoke-{}-{nanos}", std::process::id()));
+    let seq = NEXT_SCRATCH_ID.fetch_add(1, Ordering::Relaxed);
+    let home =
+        std::env::temp_dir().join(format!("alcuin-smoke-{}-{nanos}-{seq}", std::process::id()));
     fs::create_dir(&home).map_err(|e| format!("{}: {e}", home.display()))?;
     Ok(home)
 }
