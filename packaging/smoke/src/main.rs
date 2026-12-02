@@ -7,7 +7,7 @@ use std::{
     fs,
     io::Write,
     path::{Path, PathBuf},
-    process::{Command, ExitCode, Output, Stdio},
+    process::{Child, Command, ExitCode, ExitStatus, Output, Stdio},
     sync::atomic::{AtomicU64, Ordering},
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -170,9 +170,18 @@ fn handshake(mut command: Command, out: &Path) -> Result<String, String> {
         .take()
         .ok_or("alcuin-mcp has no stdin")?
         .write_all(MCP_INPUT.as_bytes());
-    let status = loop {
+    let status = wait_for_server(&mut child, deadline)?;
+    written.map_err(|e| format!("writing to alcuin-mcp: {e}"))?;
+    if !status.success() {
+        return Err(format!("alcuin-mcp exited with {status}"));
+    }
+    fs::read_to_string(out).map_err(|e| format!("{}: {e}", out.display()))
+}
+
+fn wait_for_server(child: &mut Child, deadline: Instant) -> Result<ExitStatus, String> {
+    loop {
         if let Some(status) = child.try_wait().map_err(|e| e.to_string())? {
-            break status;
+            return Ok(status);
         }
         if Instant::now() >= deadline {
             let _ = child.kill();
@@ -183,12 +192,7 @@ fn handshake(mut command: Command, out: &Path) -> Result<String, String> {
             ));
         }
         thread::sleep(Duration::from_millis(50));
-    };
-    written.map_err(|e| format!("writing to alcuin-mcp: {e}"))?;
-    if !status.success() {
-        return Err(format!("alcuin-mcp exited with {status}"));
     }
-    fs::read_to_string(out).map_err(|e| format!("{}: {e}", out.display()))
 }
 
 #[cfg(test)]
@@ -264,6 +268,13 @@ mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
 
+    // A concurrent spawn can inherit a writable fixture descriptor and make its exec fail with ETXTBSY.
+    fn process_fixture() -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        LOCK.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     fn write_script(path: &Path, body: &str) {
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(path, body).unwrap();
@@ -275,6 +286,7 @@ mod tests {
     /// that waited for the stdout to close would take the 3 s the leftover process sleeps.
     #[test]
     fn a_process_the_server_leaves_running_does_not_hold_the_handshake() {
+        let _fixture = process_fixture();
         let home = scratch_home().unwrap();
         let server = home.join("PUBLIC-mcp");
         write_script(
@@ -293,7 +305,31 @@ mod tests {
     }
 
     #[test]
+    fn a_server_still_running_at_the_deadline_is_killed_and_reaped() {
+        use std::os::unix::process::ExitStatusExt;
+
+        let _fixture = process_fixture();
+        let mut child = Command::new("cat")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        let outcome = wait_for_server(&mut child, Instant::now());
+        let still_exists = Command::new("kill")
+            .args(["-0", &child.id().to_string()])
+            .stderr(Stdio::null())
+            .status()
+            .unwrap()
+            .success();
+        let status = child.wait().unwrap();
+        assert_eq!(outcome.unwrap_err(), "alcuin-mcp still running after 60 s");
+        assert!(!still_exists, "server still present after the timeout");
+        assert_eq!(status.signal(), Some(9));
+    }
+
+    #[test]
     fn bundle_launcher_selects_binary_by_os_and_arch_and_fails_closed() {
+        let _fixture = process_fixture();
         let root = scratch_home().unwrap();
         let bin = root.join("bin");
         write_script(
@@ -360,6 +396,7 @@ mod tests {
 
     #[test]
     fn smoke_runs_an_explicit_mcp_launcher_outside_the_cli_folder() {
+        let _fixture = process_fixture();
         let root = scratch_home().unwrap();
         let cli_dir = root.join("linux-arm64");
         write_script(
