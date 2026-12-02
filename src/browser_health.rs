@@ -21,6 +21,10 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 const LOGIN: &str = include_str!("../browser-scripts/health-login.js");
 pub(crate) const GUARD: &str = include_str!("../browser-scripts/health-guard.js");
+#[cfg(test)]
+tokio::task_local! {
+    static TEST_CHROME: std::cell::RefCell<Option<ChromeConnection>>;
+}
 fn capture(result: &mut Value, status: &str, reason: Option<&str>) {
     result["status"] = json!(status);
     result["capturedAt"] = json!(timestamp());
@@ -329,6 +333,7 @@ pub async fn inspect(
     let home = environment
         .get(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
         .context("Browser health has no user home")?;
+    let oracle_home = crate::config::oracle_home(environment)?;
     let profile_path = crate::config::manual_login_profile_dir(
         [input["manualLoginProfileDir"].as_str()],
         environment,
@@ -342,7 +347,7 @@ pub async fn inspect(
     let mut bringup = None;
     let mut connection = None;
     let mut target = None;
-    let acquisition = TargetAcquisition::default();
+    let mut acquisition = TargetAcquisition::default();
     let external_cancel = cancel;
     let operation_cancel = cancel.child_token();
     let cancel = &operation_cancel;
@@ -373,37 +378,51 @@ pub async fn inspect(
                 capture(&mut result, "browser_missing", None);
                 return Ok(());
             };
-            let mut chrome = ChromeConnection::launch_health(
-                profile.clone(),
-                ChromeLaunch {
-                    executable: executable.clone(),
-                    cwd: cwd.into(),
-                    environment: environment.clone(),
-                    debug_port: None,
-                    timeout: timeout.saturating_sub(started.elapsed()),
-                    keep_browser: true,
-                    headless: false,
-                    hide_window: false,
-                    keep_window_behind: cfg!(windows),
-                    borrow_profile_owner: false,
-                },
-                input["chromePath"]
-                    .as_str()
-                    .is_some_and(|s| !policy::trim(s).is_empty()),
-                cancel,
-            )
-            .await?;
-            chrome.detach_kept_process()?;
-            if !chrome
-                .verify_health_identity(
-                    input["chromePath"]
-                        .as_str()
-                        .filter(|s| !policy::trim(s).is_empty())
-                        .map(|_| executable.as_path()),
-                    timeout.saturating_sub(started.elapsed()),
-                    cancel,
-                )
-                .await?
+            #[cfg(test)]
+            let injected = TEST_CHROME
+                .try_with(|chrome| chrome.borrow_mut().take())
+                .ok()
+                .flatten();
+            #[cfg(not(test))]
+            let injected: Option<ChromeConnection> = None;
+            let (chrome, verified) = match injected {
+                Some(chrome) => (chrome, true),
+                None => {
+                    let mut chrome = ChromeConnection::launch_health(
+                        profile.clone(),
+                        ChromeLaunch {
+                            executable: executable.clone(),
+                            cwd: cwd.into(),
+                            environment: environment.clone(),
+                            debug_port: None,
+                            timeout: timeout.saturating_sub(started.elapsed()),
+                            keep_browser: true,
+                            headless: false,
+                            hide_window: false,
+                            keep_window_behind: cfg!(windows),
+                            borrow_profile_owner: false,
+                        },
+                        input["chromePath"]
+                            .as_str()
+                            .is_some_and(|s| !policy::trim(s).is_empty()),
+                        cancel,
+                    )
+                    .await?;
+                    chrome.detach_kept_process()?;
+                    (chrome, false)
+                }
+            };
+            if !verified
+                && !chrome
+                    .verify_health_identity(
+                        input["chromePath"]
+                            .as_str()
+                            .filter(|s| !policy::trim(s).is_empty())
+                            .map(|_| executable.as_path()),
+                        timeout.saturating_sub(started.elapsed()),
+                        cancel,
+                    )
+                    .await?
             {
                 connection = Some(chrome);
                 capture(
@@ -415,10 +434,13 @@ pub async fn inspect(
             }
             let browser = chrome.browser.clone();
             let endpoint = chrome.endpoint.clone();
+            acquisition =
+                TargetAcquisition::for_browser(&oracle_home, &endpoint.host, endpoint.port);
             connection = Some(chrome);
             result["observations"]["browserConnected"] = json!(true);
+            let bringup_lock = profile.path().join("oracle-browser-bringup.lock");
             bringup = Some(DirectoryLock::acquire_until(
-                &profile.path().join("oracle-browser-bringup.lock"),
+                &bringup_lock,
                 started + timeout,
             )?);
             let owned = acquisition

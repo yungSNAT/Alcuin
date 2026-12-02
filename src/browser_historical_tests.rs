@@ -986,6 +986,7 @@ fn fixture() -> (
             endpoint,
             tab,
             integrity,
+            cleanup_error: None,
         },
         creator,
     )

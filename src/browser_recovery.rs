@@ -132,8 +132,17 @@ async fn reopen_inner(
                     return Err(error);
                 }
             };
-            return open_on_connection(connection, profile, id, &url, config, deadline, cancel)
-                .await;
+            return open_on_connection(
+                connection,
+                profile,
+                store.home(),
+                id,
+                &url,
+                config,
+                deadline,
+                cancel,
+            )
+            .await;
         }
         ensure!(!cancel.is_cancelled(), "Conversation reopening cancelled");
     }
@@ -169,12 +178,23 @@ async fn reopen_inner(
     )
     .await?;
     connection.detach_kept_process()?;
-    open_on_connection(connection, profile, id, &url, config, deadline, cancel).await
+    open_on_connection(
+        connection,
+        profile,
+        store.home(),
+        id,
+        &url,
+        config,
+        deadline,
+        cancel,
+    )
+    .await
 }
 #[allow(clippy::too_many_arguments)] // One observation keeps its connection, admission and saved URL together.
 async fn open_on_connection(
     connection: ChromeConnection,
     profile: Arc<ProfileRegistry>,
+    home: &Path,
     id: &str,
     url: &str,
     config: &Value,
@@ -200,8 +220,8 @@ async fn open_on_connection(
         }
     };
     let heartbeat = lease.heartbeat();
-    let acquisition = TargetAcquisition::default();
     let endpoint = connection.endpoint.clone();
+    let acquisition = TargetAcquisition::for_browser(home, &endpoint.host, endpoint.port);
     let result = async {
         lease.update_until(&json!({"chromeHost":endpoint.host,"chromePort":endpoint.port,"browserWSEndpoint":endpoint.browser_ws_endpoint}),deadline)?;
         acquisition.acquire_observation(connection.browser.clone(), lease.clone(), url, cancel, remaining(deadline)?).await

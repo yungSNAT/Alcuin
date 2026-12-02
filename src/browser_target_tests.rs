@@ -69,6 +69,7 @@ async fn a_lost_close_ack_still_confirms_absence_without_closing_other_tabs() {
             lease: lease.clone(),
             retired: false,
             creation: Some(TargetCreation::allocated("OWNED-PUBLIC")),
+            last_page: None,
         };
         let result = if observed {
             target.close_observed(Duration::from_secs(2)).await
@@ -220,6 +221,7 @@ async fn unused_blank_retirement_rechecks_authority_at_the_close_boundary() {
             lease: lease.clone(),
             retired: false,
             creation: Some(TargetCreation::allocated("UNUSED-PUBLIC")),
+            last_page: None,
         };
         match case {
             "recovered" => target.creation = None,
@@ -394,7 +396,7 @@ async fn open_observation_handover_requires_positive_purpose_and_preserves_other
                 assert_eq!(created, 1);
                 assert_eq!(closed, close && matches!(case, "visible" | "blank"));
             });
-            let acquisition = TargetAcquisition::default();
+            let acquisition = TargetAcquisition::for_browser(home.path(), "127.0.0.1", 9222);
             let mut target = if case == "generic" {
                 acquisition
                     .acquire(client.clone(), lease.clone(), &cancel, FIXTURE_BUDGET)
@@ -607,6 +609,7 @@ async fn closing_the_last_owned_health_page_requires_a_distinct_survivor_before_
             lease: lease.clone(),
             retired: false,
             creation: Some(TargetCreation::allocated("HEALTH-PUBLIC")),
+            last_page: None,
         };
         let started = std::time::Instant::now();
         let cleanup = target

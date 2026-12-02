@@ -2393,7 +2393,7 @@ async fn execute_with_boundary(
         }
         return result;
     }
-    let acquisition = TargetAcquisition::default();
+    let acquisition = TargetAcquisition::for_browser(store.home(), &endpoint.host, endpoint.port);
     let mut target = match acquisition
         .acquire(browser, lease.clone(), cancel, limits.command)
         .await

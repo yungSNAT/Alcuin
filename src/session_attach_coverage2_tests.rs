@@ -398,3 +398,44 @@ async fn native_recovery_disconnects_after_rejecting_an_unowned_capture() {
         "{methods:?}"
     );
 }
+#[tokio::test]
+async fn legacy_recovery_preserves_a_completed_reopened_answer_and_reports_cleanup_failure() {
+    const URL: &str = "https://chatgpt.com/c/public-conversation";
+    let browser =
+        crate::cdp::fake::reopen_fail_close_browser(true, true, "PUBLIC-coverage prompt").await;
+    let (_home, store, id) = fixture();
+    let dead = dead_worker();
+    let hash = crate::browser::prompt_fingerprint("PUBLIC-coverage prompt", "PUBLIC-user");
+    store.update(&id, |_| Ok(Some(json!({
+        "mode":"browser","status":"running",
+        "lifecycle":{"detached":true,"workerPid":dead.pid,"workerProcessStartedAtMs":dead.started_at_ms},
+        "browser":{"config":{"inputTimeoutMs":5000},"runtime":{
+            "chromeHost":"127.0.0.1","chromePort":browser.port,"chromeBrowserWSEndpoint":browser.browser_ws(),
+            "conversationId":"public-conversation","tabUrl":URL,
+            "submittedPromptHash":hash,"submittedPromptHashFormat":"original-source-v1"}}
+    })))).unwrap();
+    let saved = store.stored_for_update(&id).unwrap();
+    let mut output = Vec::new();
+    tokio::time::timeout(
+        Duration::from_secs(15),
+        recover_legacy(
+            &store,
+            &id,
+            &saved,
+            &Environment::new(),
+            &CancellationToken::new(),
+            &mut output,
+        ),
+    )
+    .await
+    .expect("legacy recovery did not return")
+    .unwrap();
+    let text = String::from_utf8(output).unwrap();
+    assert!(
+        text.contains(
+            "Recovered answer is saved; browser tab cleanup failed: Recovered observation disposition is unconfirmed"
+        ),
+        "{text}"
+    );
+    assert_eq!(store.require(&id).unwrap()["status"], "completed");
+}
