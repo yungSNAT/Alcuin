@@ -29,6 +29,60 @@ fn help() -> String {
 }
 
 #[test]
+fn serve_checks_run_and_queue_limits_before_binding() {
+    let home = tempfile::tempdir().unwrap();
+    let cases: &[(&[&str], &str)] = &[
+        (
+            &["--max-concurrent-runs", "many"],
+            "--max-concurrent-runs must be an integer",
+        ),
+        (
+            &["--max-concurrent-runs", "1.5"],
+            "--max-concurrent-runs must be a nonnegative safe integer",
+        ),
+        (
+            &["--max-concurrent-runs", "0"],
+            "--max-concurrent-runs must be a positive integer",
+        ),
+        (
+            &["--max-queued-runs", "1"],
+            "--max-queued-runs requires --max-concurrent-runs",
+        ),
+        (
+            &["--max-concurrent-runs", "2", "--max-queued-runs", "many"],
+            "--max-queued-runs must be an integer",
+        ),
+        (
+            &["--max-concurrent-runs", "2", "--max-queued-runs", "1.5"],
+            "--max-queued-runs must be a nonnegative safe integer",
+        ),
+        (
+            &["--max-concurrent-runs", "2", "--max-queued-runs", "0"],
+            "Service port must be between 0 and 65535",
+        ),
+    ];
+    for (limits, expected) in cases {
+        // An invalid port keeps the last case offline after both limits are accepted.
+        let output = command(home.path())
+            .args(["serve", "--port", "not-a-port"])
+            .args(*limits)
+            .output()
+            .unwrap();
+        assert_eq!(
+            output.status.code(),
+            Some(1),
+            "{limits:?}: {}",
+            stderr(&output)
+        );
+        assert!(
+            stderr(&output).contains(expected),
+            "{limits:?}: {}",
+            stderr(&output)
+        );
+    }
+}
+
+#[test]
 fn version_prints_the_bare_package_version() {
     let home = tempfile::tempdir().unwrap();
     for flag in ["--version", "-V"] {
