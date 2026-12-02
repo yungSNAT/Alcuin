@@ -439,6 +439,58 @@ fn render_prints_only_the_bundle_and_warns_when_it_is_oversized() {
 }
 
 #[test]
+#[cfg(unix)]
+fn copy_markdown_tries_the_next_clipboard_and_delivers_the_rendered_bundle() {
+    use alcuin::prompts;
+    use std::{fs, os::unix::fs::PermissionsExt};
+
+    let home = tempfile::tempdir().unwrap();
+    for (name, script) in [
+        (
+            "wl-copy",
+            "printf 'wl-copy %s\\n' \"$#\" >> calls\n/bin/cat > /dev/null\nexit 7",
+        ),
+        (
+            "xclip",
+            "[ \"$#\" -eq 2 ] || exit 8\nprintf 'xclip %s %s\\n' \"$1\" \"$2\" >> calls\n/bin/cat > clipboard.md",
+        ),
+    ] {
+        let path = home.path().join(name);
+        fs::write(&path, format!("#!/bin/sh\n{script}\n")).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let prompt = "PUBLIC clipboard fixture";
+    let output = command(home.path())
+        .env("PATH", home.path())
+        .args(["--engine", "api", "--copy-markdown", "-p", prompt])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert!(output.stderr.is_empty());
+    let request = alcuin::providers::build_request(
+        alcuin::policy::DEFAULT_API_MODEL,
+        &json!({"background": false}),
+        prompt,
+        prompts::DEFAULT_SYSTEM,
+    )
+    .unwrap();
+    let tokens = alcuin::tokenizer::estimate_request(&request).unwrap();
+    assert_eq!(
+        stdout(&output),
+        format!("Copied markdown to clipboard (~{tokens} tokens).\n")
+    );
+    assert_eq!(
+        fs::read_to_string(home.path().join("calls")).unwrap(),
+        "wl-copy 0\nxclip -selection clipboard\n"
+    );
+    assert_eq!(
+        fs::read_to_string(home.path().join("clipboard.md")).unwrap(),
+        prompts::render(prompts::DEFAULT_SYSTEM, prompt, &[])
+    );
+    assert!(!home.path().join("sessions").exists());
+}
+
+#[test]
 fn root_validations_use_the_reference_messages() {
     let home = tempfile::tempdir().unwrap();
     for (args, message) in [
