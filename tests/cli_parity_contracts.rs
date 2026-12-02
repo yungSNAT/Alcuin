@@ -341,6 +341,48 @@ fn profile_lock_and_environment_attachment_timeouts_reach_the_saved_browser_conf
 }
 
 #[test]
+fn write_output_checks_the_resolved_destination_before_a_dry_run() {
+    let scratch = tempfile::tempdir().unwrap();
+    let store = SessionStore::new(scratch.path());
+    std::fs::create_dir(store.root()).unwrap();
+    let dry_run = |destination| {
+        cli(
+            scratch.path(),
+            &[
+                "-p",
+                "PUBLIC output path",
+                "--dry-run",
+                "summary",
+                "--write-output",
+                destination,
+            ],
+        )
+    };
+    let refused = |destination| {
+        let output = dry_run(destination);
+        assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+        assert!(
+            stderr(&output).contains("Refusing to write output inside session storage"),
+            "{}",
+            stderr(&output)
+        );
+    };
+    refused("sessions/PUBLIC-answer.md");
+    refused("~/sessions/PUBLIC-answer.md");
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(store.root(), scratch.path().join("output-alias")).unwrap();
+        refused("output-alias/PUBLIC-answer.md");
+    }
+    for destination in ["~/PUBLIC-answer.md", "-", "/dev/stdout"] {
+        let output = dry_run(destination);
+        assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    }
+    assert!(!store.root().join("PUBLIC-answer.md").exists());
+    assert!(!scratch.path().join("PUBLIC-answer.md").exists());
+}
+
+#[test]
 fn render_prints_only_the_bundle_and_warns_when_it_is_oversized() {
     let home = tempfile::tempdir().unwrap();
     std::fs::write(home.path().join("a.rs"), "pub fn a() {}\n").unwrap();
