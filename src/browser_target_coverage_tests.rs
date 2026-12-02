@@ -285,6 +285,8 @@ async fn close_observation_requires_scope_locks_last_page_and_revalidates() {
         let target_closed_for_close = target_closed.clone();
         let survivor_for_close = survivor_created.clone();
         let lock_for_peer = lock_path.clone();
+        let evals = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let eval_seen = evals.clone();
         let (cdp, peer) = peer(Duration::from_secs(2), move |request| {
             match request.method.as_str() {
                 "Target.createTarget" if !survivor_for_close.load(Ordering::SeqCst)
@@ -304,7 +306,10 @@ async fn close_observation_requires_scope_locks_last_page_and_revalidates() {
                         "url":if case == "navigated-inside-lock" {"https://chatgpt.com/c/22222222-3333-4444-8555-666666666666"} else {url}
                     }
                 })),
-                "Runtime.evaluate" => Reply::value(json!({"url":url,"unclaimed":true})),
+                "Runtime.evaluate" => {
+                    eval_seen.fetch_add(1, Ordering::SeqCst);
+                    Reply::value(json!({"url":url,"unclaimed":true}))
+                }
                 "Target.getTargets" => {
                     assert!(lock_for_peer.exists(), "Target.getTargets ran without last-page lock");
                     let mut rows = vec![];
@@ -373,10 +378,84 @@ async fn close_observation_requires_scope_locks_last_page_and_revalidates() {
             if case != "release-warning" {
                 assert!(!lock_path.exists());
             }
+            if case == "last-page-survivor" {
+                assert_eq!(evals.load(Ordering::SeqCst), 1);
+            }
         }
         cdp.disconnect_and_wait(Duration::from_secs(1))
             .await
             .unwrap();
         peer.await.unwrap();
     }
+}
+
+#[tokio::test]
+async fn close_observation_releases_last_page_lock_under_contention_after_spent_deadline() {
+    let url = "https://chatgpt.com/c/11111111-2222-4333-8444-555555555555";
+    let home = tempfile::tempdir().unwrap();
+    let registry = ProfileRegistry::open(&home.path().join("profile")).unwrap();
+    let oracle_home = home.path().join(".oracle");
+    let lease = Arc::new(
+        registry
+            .acquire(
+                "PUBLIC-obs-spent",
+                Duration::from_secs(5),
+                &CancellationToken::new(),
+            )
+            .await
+            .unwrap(),
+    );
+    lease
+        .update(&json!({"chromeHost":"127.0.0.1","chromePort":9222}))
+        .unwrap();
+    let key = crate::artifacts::sha256(b"loopback\n9222");
+    let lock_path = oracle_home
+        .join("target-dispositions")
+        .join(format!("last-page-{key}.lock"));
+    let lock_for_peer = lock_path.clone();
+    let (holder_tx, holder_rx) = std::sync::mpsc::channel();
+    let (cdp, peer) = peer(Duration::from_secs(2), move |request| {
+        match request.method.as_str() {
+            "Target.createTarget" => Reply::Result(json!({"targetId":"PUBLIC-obs"})),
+            "Target.attachToTarget" => Reply::Result(json!({"sessionId":"PUBLIC-obs-session"})),
+            "Target.getTargets" => {
+                assert!(lock_for_peer.exists());
+                // Exhaust the 250 ms close deadline, then contend on release's recovery mutex.
+                std::thread::sleep(Duration::from_millis(300));
+                holder_tx
+                    .send(crate::storage::hold_recovery_mutex(
+                        &lock_for_peer,
+                        Duration::from_millis(300),
+                    ))
+                    .unwrap();
+                Reply::Result(json!({"targetInfos":[
+                    {"targetId":"PUBLIC-obs","type":"page"},
+                    {"targetId":"PUBLIC-survivor","type":"page"}
+                ]}))
+            }
+            _ => Reply::ok(),
+        }
+    })
+    .await;
+    let acquisition = TargetAcquisition::for_browser(&oracle_home, "127.0.0.1", 9222);
+    let mut target = acquisition
+        .acquire_observation(
+            cdp.clone(),
+            lease.clone(),
+            url,
+            &CancellationToken::new(),
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap();
+    let outcome = target
+        .close_observation(url, Duration::from_millis(250))
+        .await;
+    assert!(outcome.is_err(), "{outcome:?}");
+    holder_rx.recv().unwrap().join().unwrap();
+    assert!(!lock_path.exists(), "contended last-page lock was stranded");
+    cdp.disconnect_and_wait(Duration::from_secs(1))
+        .await
+        .unwrap();
+    peer.await.unwrap();
 }

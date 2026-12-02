@@ -154,6 +154,9 @@ pub(crate) fn creator_is_current(record: &Value) -> bool {
             })
     })
 }
+/// Same per-target cap and minimum slice as failed-run retirement (`browser_retirement.rs`).
+const PENDING_TARGET_BUDGET: Duration = Duration::from_secs(2);
+const PENDING_TARGET_MINIMUM: Duration = Duration::from_millis(250);
 /// Browsers whose failed-run sweep progress is kept; each row is under 150 bytes.
 const FAILED_SWEEP_CURSORS: usize = 16;
 /// A saved `{"after":name}` cursor, or empty when it is missing or invalid.
@@ -574,10 +577,10 @@ impl TargetJournal {
         R: FnMut(&Value, &Value, Instant) -> Result<()>,
     {
         let deadline = Instant::now() + Duration::from_secs(5);
-        self.reconcile_until(deadline, &mut retire, &mut release)
+        self.reconcile_until_skipping(deadline, &[], &mut retire, &mut release)
             .await
     }
-    /// Reconciles `named` until `named_deadline` (`reconcile_named`), then scans as `reconcile`.
+    /// Reconciles `named` until `named_deadline` (`reconcile_named`), then scans remaining rows.
     pub(crate) async fn reconcile_named_first<F, Fut, R>(
         &self,
         named: &[String],
@@ -593,12 +596,36 @@ impl TargetJournal {
         let mut results = self
             .reconcile_named(named, named_deadline, &mut retire, &mut release)
             .await;
-        results.extend(self.reconcile(&mut retire, &mut release).await?);
+        results.extend(
+            self.reconcile_until_skipping(
+                Instant::now() + Duration::from_secs(5),
+                named,
+                &mut retire,
+                &mut release,
+            )
+            .await?,
+        );
         Ok(results)
     }
+    #[cfg(test)]
     async fn reconcile_until<F, Fut, R>(
         &self,
         deadline: Instant,
+        retire: &mut F,
+        release: &mut R,
+    ) -> Result<Vec<Value>>
+    where
+        F: FnMut(Value, Instant) -> Fut,
+        Fut: Future<Output = Result<(String, String)>>,
+        R: FnMut(&Value, &Value, Instant) -> Result<()>,
+    {
+        self.reconcile_until_skipping(deadline, &[], retire, release)
+            .await
+    }
+    async fn reconcile_until_skipping<F, Fut, R>(
+        &self,
+        deadline: Instant,
+        skip: &[String],
         retire: &mut F,
         release: &mut R,
     ) -> Result<Vec<Value>>
@@ -632,14 +659,18 @@ impl TargetJournal {
                 }
                 continue;
             }
+            if skip.iter().any(|id| id == &name[..36]) {
+                continue;
+            }
             last = name.clone();
             self.directory.require_matches(&self.path)?;
             if atomic_json_until(&cursor_path, &json!({"after":last}), deadline).is_err() {
                 break;
             }
             checked += 1;
+            let budget = deadline.min(Instant::now() + PENDING_TARGET_BUDGET);
             results.extend(
-                self.reconcile_record(&name[..36], deadline, retire, release)
+                self.reconcile_record(&name[..36], budget, None, retire, release)
                     .await,
             );
         }
@@ -649,7 +680,8 @@ impl TargetJournal {
         }
         Ok(results)
     }
-    /// Reconciles the named allocations, in order, until `deadline`. The cursor scan checks 4
+    /// Reconciles the named allocations, bounded per tab and rotating past the last tried
+    /// allocation so one stalled tab cannot starve later ones. The cursor scan checks 4
     /// records a call, so it reaches a given record once in a quarter of the journal's size in
     /// calls: 1,350 runs for the 5,401 records one machine held on 22 November 2026. A caller
     /// that knows which records still matter, such as those of tabs a browser still shows,
@@ -666,14 +698,31 @@ impl TargetJournal {
         Fut: Future<Output = Result<(String, String)>>,
         R: FnMut(&Value, &Value, Instant) -> Result<()>,
     {
+        let cursor_path = self.path.join("reconcile-named-cursor.json");
+        let cursor = read_cursor(&cursor_path);
+        let mut candidates = allocations.to_vec();
+        candidates.sort();
+        candidates.dedup();
+        let start = candidates
+            .iter()
+            .position(|id| id.as_str() > cursor.as_str())
+            .unwrap_or(0);
+        candidates.rotate_left(start);
         let mut results = vec![];
-        for allocation in allocations {
-            if Instant::now() >= deadline {
+        for allocation in candidates {
+            if deadline.saturating_duration_since(Instant::now()) < PENDING_TARGET_MINIMUM {
                 break;
             }
+            let budget = deadline.min(Instant::now() + PENDING_TARGET_BUDGET);
             results.extend(
-                self.reconcile_record(allocation, deadline, &mut retire, &mut release)
-                    .await,
+                self.reconcile_record(
+                    &allocation,
+                    budget,
+                    Some(&cursor_path),
+                    &mut retire,
+                    &mut release,
+                )
+                .await,
             );
         }
         results
@@ -685,6 +734,7 @@ impl TargetJournal {
         &self,
         allocation: &str,
         deadline: Instant,
+        cursor_path: Option<&Path>,
         retire: &mut F,
         release: &mut R,
     ) -> Option<Value>
@@ -708,6 +758,11 @@ impl TargetJournal {
             || !creator_dead(&record) && !self.is_current_completed_owner(&record)
         {
             return None;
+        }
+        if let Some(cursor_path) = cursor_path
+            && self.directory.require_matches(&self.path).is_ok()
+        {
+            let _ = atomic_json_until(cursor_path, &json!({"after":allocation}), deadline);
         }
         let disposed = self
             .retire_record_until(&creator, deadline, |record| retire(record, deadline))
@@ -2460,10 +2515,8 @@ mod tests {
         };
         // The scan may release the other, already retired records; only this one counts.
         let release = |owner: &Value, disposed: &Value, _| {
-            if owner == &creator {
-                assert_eq!(disposed["absence"], "confirmed-absent");
-                releases.set(releases.get() + 1);
-            }
+            assert!(owner != &creator || disposed["absence"] == "confirmed-absent");
+            releases.set(releases.get() + usize::from(owner == &creator));
             Ok(())
         };
         journal.reconcile(retire, release).await.unwrap();
@@ -2540,6 +2593,119 @@ mod tests {
             .await;
         assert_eq!(results.len(), 1);
         assert_eq!((closes.get(), releases.get()), (1, 1));
+    }
+    #[tokio::test]
+    async fn named_reconciliation_slices_per_tab_budget_and_rotates_past_stalled_records() {
+        let home = tempfile::tempdir().unwrap();
+        let (journal, template_creator, template_commit) = native(home.path());
+        journal.commit(&template_creator, &template_commit).unwrap();
+        journal.finalise(&template_commit).unwrap();
+        let base = journal.read(&template_creator["allocationId"]).unwrap();
+        let make_record = |id: &str| {
+            let mut row = base.clone();
+            row["creator"]["allocationId"] = json!(id);
+            row["commit"]["allocationId"] = json!(id);
+            row["disposition"]["allocationId"] = json!(id);
+            atomic_json(&journal.file(&json!(id)).unwrap(), &row).unwrap();
+            abandoned(&journal, &row["creator"]);
+            id.to_owned()
+        };
+        let a1 = make_record("00000000-0000-4000-8000-000000000001");
+        let a2 = make_record("00000000-0000-4000-8000-000000000002");
+        let a3 = make_record("00000000-0000-4000-8000-000000000003");
+        let a4 = make_record("00000000-0000-4000-8000-000000000004");
+        let stall = |id: String, wait: Duration| async move {
+            if id == "00000000-0000-4000-8000-000000000001" {
+                tokio::time::sleep(wait).await;
+            }
+            Ok(("confirmed-absent".to_owned(), "PUBLIC closed".to_owned()))
+        };
+        // Within a 5 s sweep, stalling on a1 is capped at PENDING_TARGET_BUDGET (2 s), so a2 still retires.
+        let started = Instant::now();
+        let results = journal
+            .reconcile_named(
+                &[a2.clone(), a1.clone()],
+                Instant::now() + Duration::from_secs(5),
+                |record, _| {
+                    let id = record["creator"]["allocationId"]
+                        .as_str()
+                        .unwrap()
+                        .to_owned();
+                    stall(id, Duration::from_secs(4))
+                },
+                |_, _, _| Ok(()),
+            )
+            .await;
+        assert!(started.elapsed() < Duration::from_secs(4));
+        assert_eq!(results.len(), 2);
+        assert_eq!(
+            journal.read(&json!(a1)).unwrap()["disposition"]["decision"],
+            "retained"
+        );
+        assert_eq!(
+            journal.read(&json!(a2)).unwrap()["disposition"]["decision"],
+            "retired"
+        );
+
+        // Reset a1/a2 to unretired and verify short-budget passes rotate past stalled records.
+        for id in [&a1, &a2] {
+            let mut row = journal.read(&json!(id)).unwrap();
+            row["disposition"]["decision"] = json!("retained");
+            row["disposition"]["absence"] = json!("unknown");
+            row["disposition"]["reason"] = json!("commit-missing");
+            atomic_json(&journal.file(&json!(id)).unwrap(), &row).unwrap();
+        }
+        std::fs::remove_file(journal.path.join("reconcile-named-cursor.json")).unwrap();
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(vec![]));
+        for _pass in 0..3 {
+            let seen_pass = seen.clone();
+            journal
+                .reconcile_named(
+                    &[a1.clone(), a2.clone(), a3.clone()],
+                    Instant::now() + Duration::from_millis(600),
+                    move |record, _| {
+                        let id = record["creator"]["allocationId"]
+                            .as_str()
+                            .unwrap()
+                            .to_owned();
+                        seen_pass.lock().unwrap().push(id.clone());
+                        async move {
+                            if id != "00000000-0000-4000-8000-000000000003" {
+                                tokio::time::sleep(Duration::from_secs(2)).await;
+                            }
+                            Ok(("confirmed-absent".to_owned(), "PUBLIC closed".to_owned()))
+                        }
+                    },
+                    |_, _, _| Ok(()),
+                )
+                .await;
+            if journal.read(&json!(a3)).unwrap()["disposition"]["decision"] == "retired" {
+                break;
+            }
+        }
+        assert_eq!(
+            journal.read(&json!(a3)).unwrap()["disposition"]["decision"],
+            "retired"
+        );
+        // Even if the cursor record (a3) is absent in a later pass, a4 (> a3) runs before stalled a1.
+        let order = std::sync::Arc::new(std::sync::Mutex::new(vec![]));
+        let order_ref = order.clone();
+        journal
+            .reconcile_named(
+                &[a1.clone(), a4.clone()],
+                Instant::now() + Duration::from_secs(2),
+                move |record, _| {
+                    let id = record["creator"]["allocationId"]
+                        .as_str()
+                        .unwrap()
+                        .to_owned();
+                    order_ref.lock().unwrap().push(id);
+                    async { Ok(("confirmed-absent".to_owned(), "PUBLIC closed".to_owned())) }
+                },
+                |_, _, _| Ok(()),
+            )
+            .await;
+        assert_eq!(*order.lock().unwrap(), vec![a4, a1]);
     }
 }
 #[cfg(test)]

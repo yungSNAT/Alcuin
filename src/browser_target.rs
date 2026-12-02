@@ -516,11 +516,12 @@ impl OwnedTarget {
                 self.require_observation(url, true, deadline, &CancellationToken::new())
                     .await?;
             }
-            self.close_until(deadline).await
+            self.close_verified_until(deadline).await
         }
         .await;
         if let Some(lock) = last_page
-            && let Err(error) = lock.release_until(deadline)
+            && let Err(error) =
+                lock.release_until(std::time::Instant::now() + Duration::from_secs(5))
         {
             eprintln!("Last-page lock release after tab close failed: {error:#}");
         }
@@ -628,6 +629,10 @@ impl OwnedTarget {
             self.require_observation(&url, true, deadline, &CancellationToken::new())
                 .await?;
         }
+        self.close_verified_until(deadline).await
+    }
+    async fn close_verified_until(&mut self, deadline: std::time::Instant) -> Result<()> {
+        self.require_close_lease(deadline)?;
         let remaining = deadline.saturating_duration_since(std::time::Instant::now());
         anyhow::ensure!(!remaining.is_zero(), "Owned target close deadline reached");
         let _ = self

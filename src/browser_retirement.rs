@@ -714,7 +714,8 @@ async fn close_failed(
     let parent = session["browser"]["attempt"]["parentId"]
         .as_str()
         .map(str::to_owned);
-    let expected_conversation = expected_conversation_id(&session, creator);
+    let provider = failed_provider(&session, creator)?;
+    let expected_conversation = expected_conversation_id(&session, creator, provider);
     // Recovery holds these locks (parent first) while it reads a tab; never close under it.
     let wait = deadline.min(Instant::now() + Duration::from_millis(250));
     let parent_lock = parent
@@ -749,7 +750,16 @@ async fn close_failed(
         );
         let disposed = journal
             .retire_uncommitted(creator, deadline, |record| async move {
-                close_exact(store, browser, &record, expected, deadline, current).await
+                close_exact(
+                    store,
+                    browser,
+                    &record,
+                    provider,
+                    expected,
+                    deadline,
+                    current,
+                )
+                .await
             })
             .await?;
         let Some(disposed) = disposed else {
@@ -788,7 +798,64 @@ async fn close_failed(
 // Same visible stop controls as browser-scripts/result-prelude.js.
 const VISIBLE_STOP_SELECTOR: &str = r#"[data-testid="stop-button"], [data-testid="composer-stop-button"], form button[aria-label*="stop" i]:not([aria-label*="dictat" i]):not([aria-label*="voice" i]):not([aria-label*="read" i])"#;
 
-fn expected_conversation_id(session: &Value, creator: &Value) -> Option<String> {
+fn parse_provider(value: &Value) -> Result<Option<crate::browser_attempt::Provider>> {
+    if value.is_null() {
+        return Ok(None);
+    }
+    match value.as_str() {
+        Some("chatgpt") => Ok(Some(crate::browser_attempt::Provider::Chatgpt)),
+        Some("grok") => Ok(Some(crate::browser_attempt::Provider::Grok)),
+        Some("gemini") => Ok(Some(crate::browser_attempt::Provider::Gemini)),
+        _ => anyhow::bail!("Failed run has an unknown browser provider"),
+    }
+}
+
+fn failed_provider(session: &Value, creator: &Value) -> Result<crate::browser_attempt::Provider> {
+    let mut found = None;
+    for candidate in [
+        &creator["provider"],
+        &creator["target"]["provider"],
+        &session["browser"]["runtime"]["provider"],
+        &session["browser"]["provider"],
+        &session["browser"]["attempt"]["provider"],
+    ] {
+        let Some(provider) = parse_provider(candidate)? else {
+            continue;
+        };
+        if let Some(previous) = found {
+            ensure!(
+                previous == provider,
+                "Failed run browser provider differs across saved evidence"
+            );
+        } else {
+            found = Some(provider);
+        }
+    }
+    Ok(found.unwrap_or(crate::browser_attempt::Provider::Chatgpt))
+}
+
+fn gemini_app_path(path: &str) -> bool {
+    let path = path.strip_suffix('/').unwrap_or(path);
+    if path == "/app" {
+        return true;
+    }
+    path.strip_prefix("/u/")
+        .and_then(|rest| rest.split_once('/'))
+        .is_some_and(|(account, suffix)| {
+            !account.is_empty()
+                && account.bytes().all(|byte| byte.is_ascii_digit())
+                && suffix == "app"
+        })
+}
+
+fn expected_conversation_id(
+    session: &Value,
+    creator: &Value,
+    provider: crate::browser_attempt::Provider,
+) -> Option<String> {
+    if provider != crate::browser_attempt::Provider::Chatgpt {
+        return None;
+    }
     let runtime = &session["browser"]["runtime"];
     [
         &session["browser"]["archive"]["conversationUrl"],
@@ -810,21 +877,52 @@ fn expected_conversation_id(session: &Value, creator: &Value) -> Option<String> 
     })
 }
 
-fn matching_failed_url(url: &Value, expected: Option<&str>) -> bool {
+fn matching_failed_url(
+    url: &Value,
+    expected: Option<&str>,
+    provider: crate::browser_attempt::Provider,
+) -> bool {
     let Some(url) = url.as_str() else {
         return false;
     };
-    let actual = browser::conversation_id(url);
-    match expected {
-        Some(expected) => actual.as_deref() == Some(expected),
-        None => actual.is_none() && (url == "about:blank" || browser::provider_url(url).is_some()),
+    match provider {
+        crate::browser_attempt::Provider::Chatgpt => {
+            let actual = browser::conversation_id(url);
+            match expected {
+                Some(expected) => actual.as_deref() == Some(expected),
+                None => {
+                    actual.is_none()
+                        && (url == "about:blank" || browser::provider_url(url).is_some())
+                }
+            }
+        }
+        crate::browser_attempt::Provider::Grok => {
+            expected.is_none()
+                && (url == "about:blank"
+                    || browser::https_provider_url(url, &["grok.com"]).is_some())
+        }
+        crate::browser_attempt::Provider::Gemini => {
+            expected.is_none()
+                && (url == "about:blank"
+                    || browser::https_provider_url(url, &["gemini.google.com"])
+                        .is_some_and(|parsed| gemini_app_path(parsed.path())))
+        }
     }
 }
 
 /// The tab's claim facts, never page content; `null` in a frame or on any error.
-fn failed_claim_expression() -> String {
+fn failed_claim_expression(provider: crate::browser_attempt::Provider) -> String {
+    let extra_stop = match provider {
+        crate::browser_attempt::Provider::Chatgpt => "false",
+        crate::browser_attempt::Provider::Grok => {
+            "Array.from(document.querySelectorAll('button[aria-label*=\"Stop\" i], [role=\"progressbar\"]')).some(node=>node.getAttribute('aria-hidden')!=='true'&&visible(node))"
+        }
+        crate::browser_attempt::Provider::Gemini => {
+            "Array.from(document.querySelectorAll('button,[role=\"button\"]')).some(node=>node.getAttribute('aria-hidden')!=='true'&&visible(node)&&/^Stop(?: response| generation| generating)?$/i.test((node.getAttribute('aria-label')||node.getAttribute('title')||(node.innerText??node.textContent)||'').trim()))"
+        }
+    };
     format!(
-        "(cfg)=>{{ /* alcuin-dom:failed-run-claim */ {} try {{if(window!==window.top)return null;const claim=readOracleTargetClaim();if(!claim)return {{claimed:false}};const s=claim.submission,i=claim.inspection;const stopExists=Array.from(document.querySelectorAll({})).some(node=>{{const r=node.getBoundingClientRect();const style=window.getComputedStyle(node);return r&&r.width>0&&r.height>0&&style.display!=='none'&&style.visibility!=='hidden'&&(style.opacity===''||Number(style.opacity)!==0);}});return {{claimed:true,own:claim.id===cfg.claimId,url:location.href,stopExists,submission:s?{{state:s.state??null,dispatch:s.dispatch??null}}:null,inspection:i?{{state:i.state??null}}:null}};}}catch{{return null;}}}}",
+        "(cfg)=>{{ /* alcuin-dom:failed-run-claim */ {} try {{if(window!==window.top)return null;const claim=readOracleTargetClaim();if(!claim)return {{claimed:false}};const s=claim.submission,i=claim.inspection;const visible=node=>{{const r=node.getBoundingClientRect();const style=window.getComputedStyle(node);return r&&r.width>0&&r.height>0&&style.display!=='none'&&style.visibility!=='hidden'&&(style.opacity===''||Number(style.opacity)!==0);}};const stopExists=Array.from(document.querySelectorAll({})).some(visible)||{extra_stop};return {{claimed:true,own:claim.id===cfg.claimId,url:location.href,stopExists,submission:s?{{state:s.state??null,dispatch:s.dispatch??null}}:null,inspection:i?{{state:i.state??null}}:null}};}}catch{{return null;}}}}",
         include_str!("../browser-scripts/ownership-prelude.js"),
         json!(VISIBLE_STOP_SELECTOR)
     )
@@ -832,7 +930,11 @@ fn failed_claim_expression() -> String {
 /// "owned" only when the tab carries the run's exact claim and nothing may still be using
 /// it: no inspection that has not settled, no Send in flight, no active generation and
 /// no navigation away from the run's expected conversation state.
-fn failed_claim(observed: &Value, expected_conversation: Option<&str>) -> &'static str {
+fn failed_claim(
+    observed: &Value,
+    provider: crate::browser_attempt::Provider,
+    expected_conversation: Option<&str>,
+) -> &'static str {
     let inspecting = !observed["inspection"].is_null()
         && !matches!(
             observed["inspection"]["state"].as_str(),
@@ -848,7 +950,7 @@ fn failed_claim(observed: &Value, expected_conversation: Option<&str>) -> &'stat
         "in use"
     } else if observed["stopExists"] != false {
         "generating"
-    } else if !matching_failed_url(&observed["url"], expected_conversation) {
+    } else if !matching_failed_url(&observed["url"], expected_conversation, provider) {
         "navigated"
     } else {
         "owned"
@@ -857,18 +959,19 @@ fn failed_claim(observed: &Value, expected_conversation: Option<&str>) -> &'stat
 async fn require_failed_claim(
     page: &Cdp,
     claim_id: &Value,
+    provider: crate::browser_attempt::Provider,
     expected_conversation: Option<&str>,
     deadline: Instant,
 ) -> Result<()> {
     let observed = page
         .evaluate_with_arguments(
-            &failed_claim_expression(),
+            &failed_claim_expression(provider),
             &json!([{"claimId":claim_id}]),
             remaining(deadline)?,
             &CancellationToken::new(),
         )
         .await?;
-    let claim = failed_claim(&observed, expected_conversation);
+    let claim = failed_claim(&observed, provider, expected_conversation);
     ensure!(
         claim == "owned",
         "Failed run's tab does not carry its original idle claim ({claim}); retaining it"
@@ -880,6 +983,7 @@ async fn close_exact(
     store: &SessionStore,
     browser: &Cdp,
     record: &Value,
+    provider: crate::browser_attempt::Provider,
     expected_conversation: Option<&str>,
     deadline: Instant,
     allow_current_owner: bool,
@@ -897,7 +1001,7 @@ async fn close_exact(
         return Ok("failed-run-already-absent".into());
     };
     // Live ownership witness: the exact page still carries the run's own claim. A tab
-    // that never received one (the run failed before ChatGPT loaded) is kept, because
+    // that never received one (the run failed before the provider loaded) is kept, because
     // nothing then shows that the user or another tool has not taken it over.
     ensure!(
         row["type"] == "page",
@@ -913,11 +1017,12 @@ async fn close_exact(
     require_failed_claim(
         &page,
         &creator["target"]["claimId"],
+        provider,
         expected_conversation,
         operation_deadline,
     )
     .await?;
-    let _last_page = last_page_lock(
+    let last_page = last_page_lock(
         store,
         creator["target"]["host"]
             .as_str()
@@ -929,55 +1034,63 @@ async fn close_exact(
         )?,
         operation_deadline,
     )?;
-    let rows = targets(browser, operation_deadline).await?;
-    if rows.iter().all(|row| row["targetId"] != id) {
-        return Ok("failed-run-already-absent".into());
-    }
-    if !rows
-        .iter()
-        .any(|row| row["type"] == "page" && row["targetId"] != id)
-    {
-        let replacement = browser
-            .call(
-                "Target.createTarget",
-                json!({"url":"about:blank"}),
+    let result = async {
+        let rows = targets(browser, operation_deadline).await?;
+        if rows.iter().all(|row| row["targetId"] != id) {
+            return Ok("failed-run-already-absent".into());
+        }
+        if !rows
+            .iter()
+            .any(|row| row["type"] == "page" && row["targetId"] != id)
+        {
+            let replacement = browser
+                .call(
+                    "Target.createTarget",
+                    json!({"url":"about:blank"}),
+                    remaining(operation_deadline)?,
+                    &CancellationToken::new(),
+                )
+                .await?;
+            ensure!(
+                replacement["targetId"]
+                    .as_str()
+                    .is_some_and(crate::browser_target::valid_id)
+                    && replacement["targetId"] != id,
+                "Unable to preserve the browser's final page"
+            );
+        }
+        require_controllers(store, creator, operation_deadline, allow_current_owner)?;
+        require_failed_claim(
+            &page,
+            &creator["target"]["claimId"],
+            provider,
+            expected_conversation,
+            operation_deadline,
+        )
+        .await?;
+        let _ = browser
+            .close_owned_target(
+                id,
                 remaining(operation_deadline)?,
                 &CancellationToken::new(),
             )
-            .await?;
-        ensure!(
-            replacement["targetId"]
-                .as_str()
-                .is_some_and(crate::browser_target::valid_id)
-                && replacement["targetId"] != id,
-            "Unable to preserve the browser's final page"
-        );
-    }
-    require_controllers(store, creator, operation_deadline, allow_current_owner)?;
-    require_failed_claim(
-        &page,
-        &creator["target"]["claimId"],
-        expected_conversation,
-        operation_deadline,
-    )
-    .await?;
-    let _ = browser
-        .close_owned_target(
-            id,
-            remaining(operation_deadline)?,
-            &CancellationToken::new(),
-        )
-        .await;
-    loop {
-        if targets(browser, operation_deadline)
-            .await?
-            .iter()
-            .all(|row| row["targetId"] != id)
-        {
-            return Ok("failed-run-closed".into());
+            .await;
+        loop {
+            if targets(browser, operation_deadline)
+                .await?
+                .iter()
+                .all(|row| row["targetId"] != id)
+            {
+                return Ok("failed-run-closed".into());
+            }
+            tokio::time::sleep(Duration::from_millis(25).min(remaining(operation_deadline)?)).await;
         }
-        tokio::time::sleep(Duration::from_millis(25).min(remaining(operation_deadline)?)).await;
     }
+    .await;
+    if let Err(error) = last_page.release_until(Instant::now() + Duration::from_secs(5)) {
+        eprintln!("Failed-run last-page lock release remains pending: {error:#}");
+    }
+    result
 }
 fn settle_unused_authentication(
     store: &SessionStore,
@@ -3211,11 +3324,161 @@ pub(crate) mod tests {
             ),
         ] {
             assert_eq!(
-                failed_claim(&observed, expected_conversation),
+                failed_claim(
+                    &observed,
+                    crate::browser_attempt::Provider::Chatgpt,
+                    expected_conversation
+                ),
                 expected,
                 "{observed} ({expected_conversation:?})"
             );
         }
+
+        use crate::browser_attempt::Provider;
+        for (provider, observed, expected) in [
+            (
+                Provider::Grok,
+                json!({"claimed":true,"own":true,"url":"https://grok.com/","stopExists":false}),
+                "owned",
+            ),
+            (
+                Provider::Grok,
+                json!({"claimed":true,"own":true,"url":"https://grok.com/c/private-1","stopExists":false}),
+                "owned",
+            ),
+            (
+                Provider::Grok,
+                json!({"claimed":true,"own":true,"url":"about:blank","stopExists":false}),
+                "owned",
+            ),
+            (
+                Provider::Grok,
+                json!({"claimed":true,"own":true,"url":"https://grok.com/","stopExists":true}),
+                "generating",
+            ),
+            (
+                Provider::Grok,
+                json!({"claimed":true,"own":true,"url":"https://chatgpt.com/","stopExists":false}),
+                "navigated",
+            ),
+            (
+                Provider::Grok,
+                json!({"claimed":true,"own":true,"url":"http://grok.com/","stopExists":false}),
+                "navigated",
+            ),
+            (
+                Provider::Gemini,
+                json!({"claimed":true,"own":true,"url":"https://gemini.google.com/app","stopExists":false}),
+                "owned",
+            ),
+            (
+                Provider::Gemini,
+                json!({"claimed":true,"own":true,"url":"https://gemini.google.com/app/","stopExists":false}),
+                "owned",
+            ),
+            (
+                Provider::Gemini,
+                json!({"claimed":true,"own":true,"url":"https://gemini.google.com/u/1/app","stopExists":false}),
+                "owned",
+            ),
+            (
+                Provider::Gemini,
+                json!({"claimed":true,"own":true,"url":"https://gemini.google.com/u/12/app/?hl=en","stopExists":false}),
+                "owned",
+            ),
+            (
+                Provider::Gemini,
+                json!({"claimed":true,"own":true,"url":"about:blank","stopExists":false}),
+                "owned",
+            ),
+            (
+                Provider::Gemini,
+                json!({"claimed":true,"own":true,"url":"https://gemini.google.com/app","stopExists":true}),
+                "generating",
+            ),
+            (
+                Provider::Gemini,
+                json!({"claimed":true,"own":true,"url":"https://gemini.google.com/app/saved-chat","stopExists":false}),
+                "navigated",
+            ),
+            (
+                Provider::Gemini,
+                json!({"claimed":true,"own":true,"url":"https://gemini.google.com/u/1/app/saved-chat","stopExists":false}),
+                "navigated",
+            ),
+            (
+                Provider::Gemini,
+                json!({"claimed":true,"own":true,"url":"https://gemini.google.com/gems/123","stopExists":false}),
+                "navigated",
+            ),
+            (
+                Provider::Gemini,
+                json!({"claimed":true,"own":true,"url":"https://gemini.google.com/u//app","stopExists":false}),
+                "navigated",
+            ),
+            (
+                Provider::Gemini,
+                json!({"claimed":true,"own":true,"url":"https://gemini.google.com/u/abc/app","stopExists":false}),
+                "navigated",
+            ),
+            (
+                Provider::Gemini,
+                json!({"claimed":true,"own":true,"url":"https://chatgpt.com/","stopExists":false}),
+                "navigated",
+            ),
+        ] {
+            assert_eq!(
+                failed_claim(&observed, provider, None),
+                expected,
+                "{provider:?}: {observed}"
+            );
+        }
+
+        let grok_expr = failed_claim_expression(Provider::Grok);
+        assert!(grok_expr.contains("button[aria-label*=\"Stop\" i]"));
+        assert!(grok_expr.contains("[role=\"progressbar\"]"));
+        let gemini_expr = failed_claim_expression(Provider::Gemini);
+        assert!(gemini_expr.contains("button,[role=\"button\"]"));
+        assert!(gemini_expr.contains("^Stop(?: response| generation| generating)?$"));
+
+        assert_eq!(
+            failed_provider(&json!({}), &json!({})).unwrap(),
+            Provider::Chatgpt
+        );
+        assert_eq!(
+            failed_provider(&json!({}), &json!({"provider":"grok"})).unwrap(),
+            Provider::Grok
+        );
+        assert_eq!(
+            failed_provider(
+                &json!({"browser":{"attempt":{"provider":"gemini"}}}),
+                &json!({"target":{"provider":"gemini"}})
+            )
+            .unwrap(),
+            Provider::Gemini
+        );
+        assert!(
+            failed_provider(
+                &json!({"browser":{"runtime":{"provider":"claude"}}}),
+                &json!({})
+            )
+            .is_err()
+        );
+        assert!(
+            failed_provider(
+                &json!({"browser":{"runtime":{"provider":"grok"},"attempt":{"provider":"gemini"}}}),
+                &json!({})
+            )
+            .is_err()
+        );
+        assert_eq!(
+            expected_conversation_id(
+                &json!({"browser":{"archive":{"conversationUrl":"https://chatgpt.com/c/conv-a"}}}),
+                &json!({}),
+                Provider::Grok
+            ),
+            None
+        );
     }
     #[test]
     fn recovery_refuses_a_tab_whose_journal_record_cannot_be_verified() {
@@ -4338,6 +4601,492 @@ pub(crate) mod tests {
         assert!(expired.is_empty());
         assert_eq!(seen.lock().unwrap().len(), before_expired);
 
+        cdp.disconnect_and_wait(Duration::from_secs(1))
+            .await
+            .unwrap();
+        worker.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn failed_grok_and_gemini_tabs_close_only_when_idle_on_provider_and_on_harvest() {
+        use crate::browser_attempt::Provider;
+        for provider in [Provider::Grok, Provider::Gemini] {
+            let base_url = match provider {
+                Provider::Grok => "https://grok.com/",
+                Provider::Gemini => "https://gemini.google.com/u/1/app",
+                Provider::Chatgpt => unreachable!(),
+            };
+            for case in [
+                "idle",
+                "idle-pre-deliver",
+                "generating",
+                "navigated",
+                "harvest",
+                "invalid-provider",
+            ] {
+                let home = tempfile::tempdir().unwrap();
+                let store = SessionStore::new(home.path().join(".oracle"));
+                let journal = TargetJournal::open(&store).unwrap();
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let port = listener.local_addr().unwrap().port();
+                let ws = format!("ws://127.0.0.1:{port}/devtools/browser/PUBLIC-live");
+                let endpoint = AttachmentEndpoint {
+                    host: "127.0.0.1".into(),
+                    port,
+                    browser_ws_endpoint: ws.clone(),
+                };
+                let parent = session(&store, home.path(), "PUBLIC alternate failed consultation");
+                let allocation = Uuid::new_v4().to_string();
+                let (child, _) = failed_attempt(&store, home.path(), &parent, &ws, &allocation);
+                let mut record = journal.read(&json!(allocation)).unwrap();
+                record["creator"]["target"]["port"] = json!(port);
+                record["disposition"]["target"]["port"] = json!(port);
+                if case != "harvest" {
+                    record["creator"]["controllerPid"] = json!(u32::MAX);
+                    record["nativeOwnerIdentity"]["pid"] = json!(u32::MAX);
+                }
+                atomic_json(
+                    &store
+                        .home()
+                        .join("target-dispositions")
+                        .join(format!("{allocation}.json")),
+                    &record,
+                )
+                .unwrap();
+                let saved_creator = record["creator"].clone();
+                let at = jiff::Timestamp::now() - jiff::SignedDuration::from_mins(1);
+                store
+                    .update(&child, |current| {
+                        let mut runtime = crate::sessions::merge_object(
+                            &current["browser"]["runtime"],
+                            &json!({"ownedRecoveryTarget":{"creator":saved_creator}}),
+                        );
+                        if case != "idle-pre-deliver" {
+                            runtime["provider"] = json!(if case == "invalid-provider" {
+                                "claude"
+                            } else {
+                                provider.id()
+                            });
+                            runtime["tabUrl"] = json!(if provider == Provider::Grok {
+                                "https://grok.com/"
+                            } else {
+                                crate::browser_gemini::URL
+                            });
+                        }
+                        let mut patch = json!({
+                            "browser": {
+                                "attempt": {"parentId": parent, "provider": provider.id()},
+                                "runtime": runtime
+                            }
+                        });
+                        if provider == Provider::Grok && case != "idle-pre-deliver" {
+                            patch["browser"]["provider"] = json!("grok");
+                        }
+                        if case == "harvest" {
+                            patch["dispatch"] = json!({"state":"uncertain"});
+                            patch["completedAt"] = json!(at.to_string());
+                        }
+                        Ok(Some(patch))
+                    })
+                    .unwrap();
+                store
+                    .update(&parent, |_| {
+                        Ok(Some(json!({
+                            "status": "error",
+                            "errorMessage": "PUBLIC parent error",
+                            "browser": {"consultation": {"attempts": [{"childId": child}]}}
+                        })))
+                    })
+                    .unwrap();
+
+                let observed_url = match (provider, case) {
+                    (Provider::Grok, "navigated") => "https://example.invalid/",
+                    (Provider::Grok, "idle-pre-deliver") => "about:blank",
+                    (Provider::Gemini, "navigated") => "https://gemini.google.com/app/user-chat",
+                    _ => base_url,
+                };
+                let claim = json!({
+                    "claimed": true,
+                    "own": true,
+                    "url": observed_url,
+                    "stopExists": case == "generating",
+                    "submission": null,
+                    "inspection": null
+                });
+                let requests = Arc::new(Mutex::new(vec![]));
+                let seen = requests.clone();
+                if case == "harvest" {
+                    let server = tokio::spawn(async move {
+                        let (socket, _) = listener.accept().await.unwrap();
+                        let peer = tokio_tungstenite::accept_async(socket).await.unwrap();
+                        serve_failed(peer, false, "page", claim, seen).await;
+                    });
+                    close_harvested(&store, &parent, "PUBLIC-failed-target").await;
+                    tokio::time::timeout(Duration::from_secs(2), server)
+                        .await
+                        .unwrap()
+                        .unwrap();
+                } else {
+                    drop(listener);
+                    let (client, server) = tokio::io::duplex(262144);
+                    let cdp = Cdp::from_socket(
+                        WebSocketStream::from_raw_socket(client, Role::Client, None).await,
+                        Duration::from_secs(1),
+                    );
+                    let peer = WebSocketStream::from_raw_socket(server, Role::Server, None).await;
+                    let worker = tokio::spawn(serve_failed(peer, false, "page", claim, seen));
+                    let mut errors = vec![];
+                    close_failed_targets(
+                        &store,
+                        &cdp,
+                        &endpoint,
+                        Some(&parent),
+                        Instant::now() + Duration::from_secs(5),
+                        &mut errors,
+                    )
+                    .await
+                    .unwrap();
+                    cdp.disconnect_and_wait(Duration::from_secs(1))
+                        .await
+                        .unwrap();
+                    worker.await.unwrap();
+                    assert_eq!(
+                        errors.is_empty(),
+                        !matches!(case, "generating" | "navigated" | "invalid-provider"),
+                        "{provider:?}/{case}: {errors:?}"
+                    );
+                }
+
+                let requests = requests.lock().unwrap();
+                if case != "invalid-provider" {
+                    let eval_expr = requests
+                        .iter()
+                        .find(|req| req["method"] == "Runtime.evaluate")
+                        .and_then(|req| req["params"]["expression"].as_str())
+                        .unwrap();
+                    match provider {
+                        Provider::Grok => {
+                            assert!(eval_expr.contains("button[aria-label*=\"Stop\" i]"));
+                        }
+                        Provider::Gemini => {
+                            assert!(eval_expr.contains("button,[role=\"button\"]"));
+                        }
+                        Provider::Chatgpt => unreachable!(),
+                    }
+                }
+                let should_close = matches!(case, "idle" | "idle-pre-deliver" | "harvest");
+                let record = journal.read(&json!(allocation)).unwrap();
+                assert_eq!(
+                    record["disposition"]["reason"] == "failed-run-closed",
+                    should_close,
+                    "{provider:?}/{case}"
+                );
+                assert_eq!(
+                    closes(&requests).len(),
+                    usize::from(should_close),
+                    "{provider:?}/{case}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn close_exact_releases_last_page_lock_under_contention_after_spent_deadline() {
+        for case in [
+            "contended-spent",
+            "release-warning",
+            "already-absent",
+            "delayed-close",
+        ] {
+            let home = tempfile::tempdir().unwrap();
+            let store = SessionStore::new(home.path().join(".oracle"));
+            let journal = TargetJournal::open(&store).unwrap();
+            let endpoint = AttachmentEndpoint {
+                host: "127.0.0.1".into(),
+                port: 9222,
+                browser_ws_endpoint: "ws://127.0.0.1:9222/devtools/browser/PUBLIC-browser".into(),
+            };
+            let parent = session(&store, home.path(), "PUBLIC failed consultation");
+            let allocation = Uuid::new_v4().to_string();
+            let (_child, _creator) = failed_attempt(
+                &store,
+                home.path(),
+                &parent,
+                &endpoint.browser_ws_endpoint,
+                &allocation,
+            );
+            let record = journal.read(&json!(allocation)).unwrap();
+            let key = sha256(b"loopback\n9222");
+            let lock_path = store
+                .home()
+                .join("target-dispositions")
+                .join(format!("last-page-{key}.lock"));
+            let lock_for_peer = lock_path.clone();
+            let (holder_tx, holder_rx) = std::sync::mpsc::channel();
+            let (client, server) = tokio::io::duplex(262144);
+            let cdp = Cdp::from_socket(
+                WebSocketStream::from_raw_socket(client, Role::Client, None).await,
+                Duration::from_secs(2),
+            );
+            let mut peer = WebSocketStream::from_raw_socket(server, Role::Server, None).await;
+            let worker = tokio::spawn(async move {
+                let mut targets_calls = 0usize;
+                let mut closed = false;
+                while let Some(Ok(frame)) = peer.next().await {
+                    if !frame.is_text() {
+                        break;
+                    }
+                    let request: Value = serde_json::from_str(frame.to_text().unwrap()).unwrap();
+                    let result = match request["method"].as_str().unwrap() {
+                        "Target.getTargets" => {
+                            targets_calls += 1;
+                            if case == "contended-spent" && targets_calls == 2 {
+                                assert!(lock_for_peer.exists());
+                                std::thread::sleep(Duration::from_millis(260));
+                                holder_tx
+                                    .send(crate::storage::hold_recovery_mutex(
+                                        &lock_for_peer,
+                                        Duration::from_millis(300),
+                                    ))
+                                    .unwrap();
+                            }
+                            let absent_now = closed
+                                || (case == "already-absent" && targets_calls >= 2)
+                                || (case == "delayed-close" && targets_calls >= 4);
+                            let mut rows =
+                                vec![json!({"targetId":"PUBLIC-user-page","type":"page"})];
+                            if !absent_now {
+                                rows.insert(
+                                    0,
+                                    json!({"targetId":"PUBLIC-failed-target","type":"page"}),
+                                );
+                            }
+                            json!({"targetInfos":rows})
+                        }
+                        "Target.attachToTarget" => json!({"sessionId":"PUBLIC-attachment"}),
+                        "Runtime.evaluate" => json!({"result":{"value":{
+                            "claimed":true,"own":true,"url":"https://chatgpt.com/",
+                            "stopExists":false,"submission":null,"inspection":null
+                        }}}),
+                        "Target.closeTarget" => {
+                            if case == "release-warning" {
+                                let _ = std::fs::remove_file(lock_for_peer.join("owner.json"));
+                            }
+                            closed = case != "delayed-close";
+                            json!({"success":true})
+                        }
+                        other => panic!("Unexpected command {other}"),
+                    };
+                    peer.send(Message::Text(
+                        json!({"id":request["id"],"result":result})
+                            .to_string()
+                            .into(),
+                    ))
+                    .await
+                    .unwrap();
+                }
+            });
+            let deadline = Instant::now()
+                + if case == "contended-spent" {
+                    Duration::from_millis(300)
+                } else {
+                    Duration::from_secs(5)
+                };
+            let result = close_exact(
+                &store,
+                &cdp,
+                &record,
+                crate::browser_attempt::Provider::Chatgpt,
+                None,
+                deadline,
+                true,
+            )
+            .await;
+            match case {
+                "contended-spent" => {
+                    assert!(result.is_err(), "{result:?}");
+                    holder_rx.recv().unwrap().join().unwrap();
+                    assert!(!lock_path.exists(), "contended last-page lock was stranded");
+                }
+                "release-warning" => {
+                    assert_eq!(result.unwrap(), "failed-run-closed");
+                    assert!(lock_path.exists());
+                }
+                "already-absent" => {
+                    assert_eq!(result.unwrap(), "failed-run-already-absent");
+                    assert!(!lock_path.exists());
+                }
+                _ => {
+                    assert_eq!(result.unwrap(), "failed-run-closed");
+                    assert!(!lock_path.exists());
+                }
+            }
+            cdp.disconnect_and_wait(Duration::from_secs(1))
+                .await
+                .unwrap();
+            worker.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn named_reconciliation_does_not_starve_later_pending_tabs_behind_a_stalled_tab() {
+        let home = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(home.path().join(".oracle"));
+        let journal = TargetJournal::open(&store).unwrap();
+        let endpoint = AttachmentEndpoint {
+            host: "127.0.0.1".into(),
+            port: 9222,
+            browser_ws_endpoint: "ws://127.0.0.1:9222/devtools/browser/PUBLIC-browser".into(),
+        };
+        let mut allocs = vec![];
+        for (target, alloc) in [
+            (
+                "PUBLIC-pending-stall",
+                "00000000-0000-4000-8000-000000000001",
+            ),
+            (
+                "PUBLIC-pending-healthy",
+                "00000000-0000-4000-8000-000000000002",
+            ),
+        ] {
+            let id = session(&store, home.path(), "PUBLIC pending run");
+            let creator = journal
+                .record_creation(
+                    &TargetCreation::allocated(target),
+                    &json!({"host":"127.0.0.1","port":9222,"browserWSEndpoint":endpoint.browser_ws_endpoint,"targetId":target,"claimId":Uuid::new_v4().to_string()}),
+                    &ProcessIdentity::current().unwrap(),
+                    Some(&id),
+                    None,
+                )
+                .unwrap();
+            let output = home.path().join(format!("{target}.md"));
+            std::fs::write(&output, b"**PUBLIC native answer**").unwrap();
+            let commit = json!({
+                "version": 1,
+                "kind": "native",
+                "allocationId": creator["allocationId"],
+                "claimId": creator["target"]["claimId"],
+                "conversationId": "PUBLIC-conversation",
+                "output": {"file": output, "bytes": b"**PUBLIC native answer**".len(), "sha256": sha256(b"**PUBLIC native answer**")},
+                "userMessageId": "PUBLIC-user",
+                "userText": "PUBLIC source",
+                "assistantMessageId": "PUBLIC-assistant",
+                "committedAt": "PUBLIC commitment"
+            });
+            journal.commit(&creator, &commit).unwrap();
+            journal.finalise(&commit).unwrap();
+            let mut record = journal.read(&creator["allocationId"]).unwrap();
+            let dispositions = store.home().join("target-dispositions");
+            let from = dispositions.join(format!(
+                "{}.json",
+                creator["allocationId"].as_str().unwrap()
+            ));
+            std::fs::remove_file(from).unwrap();
+            record["creator"]["allocationId"] = json!(alloc);
+            record["creator"]["controllerPid"] = json!(u32::MAX);
+            record["nativeOwnerIdentity"]["pid"] = json!(u32::MAX);
+            record["commit"]["allocationId"] = json!(alloc);
+            record["disposition"]["allocationId"] = json!(alloc);
+            atomic_json(&dispositions.join(format!("{alloc}.json")), &record).unwrap();
+            let saved_creator = record["creator"].clone();
+            store
+                .update(&id, |_| {
+                    Ok(Some(json!({"status":"completed","browser":{"runtime":{
+                        "chromeTargetId": target,
+                        "targetDispositionPending": true,
+                        "ownedRecoveryTarget": {"creator": saved_creator}
+                    }}})))
+                })
+                .unwrap();
+            allocs.push(alloc);
+        }
+
+        let (client, server) = tokio::io::duplex(262144);
+        let cdp = Cdp::from_socket(
+            WebSocketStream::from_raw_socket(client, Role::Client, None).await,
+            Duration::from_secs(1),
+        );
+        let mut peer = WebSocketStream::from_raw_socket(server, Role::Server, None).await;
+        let requests = Arc::new(Mutex::new(vec![]));
+        let seen = requests.clone();
+        let worker = tokio::spawn(async move {
+            let mut pages = vec![
+                "PUBLIC-pending-stall".to_owned(),
+                "PUBLIC-pending-healthy".to_owned(),
+                "PUBLIC-user-page".to_owned(),
+            ];
+            let mut marked = false;
+            while let Some(Ok(Message::Text(text))) = peer.next().await {
+                let request: Value = serde_json::from_str(&text).unwrap();
+                seen.lock().unwrap().push(request.clone());
+                let method = request["method"].as_str().unwrap();
+                assert!(matches!(
+                    method,
+                    "Target.getTargets"
+                        | "Target.attachToTarget"
+                        | "Runtime.evaluate"
+                        | "Target.closeTarget"
+                ));
+                let result = match method {
+                    "Target.getTargets" => json!({
+                        "targetInfos": pages.iter().map(|id| json!({"targetId":id,"type":"page"})).collect::<Vec<_>>()
+                    }),
+                    "Target.attachToTarget" => {
+                        if request["params"]["targetId"] == "PUBLIC-pending-stall" {
+                            continue;
+                        }
+                        json!({"sessionId":"PUBLIC-attachment"})
+                    }
+                    "Runtime.evaluate" => {
+                        let source = request["params"]["expression"].as_str().unwrap();
+                        let value = if source.contains("alcuin-dom:pending-retirement") {
+                            json!(if marked { "marked" } else { "unmarked" })
+                        } else if source.contains("alcuin-dom:disposition-retire") {
+                            marked = true;
+                            json!(true)
+                        } else if source.contains("alcuin-dom:disposition-copy") {
+                            json!({"success":true,"markdown":"**PUBLIC native answer**"})
+                        } else {
+                            json!({
+                                "conversationId":"PUBLIC-conversation","origin":"https://chatgpt.com",
+                                "lastUserMessageId":"PUBLIC-user","lastUserText":"PUBLIC source",
+                                "lastAssistantMessageId":"PUBLIC-assistant","lastAssistantTurnId":"PUBLIC-turn",
+                                "assistantFollowsLatestUser":true,"stopExists":false,"strongThinkingActive":false,
+                                "completionVisible":true,"text":"PUBLIC native answer"
+                            })
+                        };
+                        json!({"result":{"value":value}})
+                    }
+                    _ => {
+                        pages.retain(|id| *id != request["params"]["targetId"]);
+                        json!({"success":true})
+                    }
+                };
+                peer.send(Message::Text(
+                    json!({"id":request["id"],"result":result})
+                        .to_string()
+                        .into(),
+                ))
+                .await
+                .unwrap();
+            }
+        });
+
+        let started = Instant::now();
+        reconcile(&store, &cdp, &endpoint).await.unwrap();
+        assert!(started.elapsed() < PENDING_SWEEP_BUDGET);
+        assert_eq!(
+            journal.read(&json!(allocs[0])).unwrap()["disposition"]["decision"],
+            "retained"
+        );
+        assert_eq!(
+            journal.read(&json!(allocs[1])).unwrap()["disposition"]["decision"],
+            "retired"
+        );
+        assert_eq!(
+            closes(&requests.lock().unwrap()),
+            [&json!("PUBLIC-pending-healthy")]
+        );
         cdp.disconnect_and_wait(Duration::from_secs(1))
             .await
             .unwrap();
