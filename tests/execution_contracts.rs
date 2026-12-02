@@ -458,6 +458,36 @@ async fn positive_response_is_captured_and_published_once_with_exact_bytes() {
     assert_eq!(provider.sends.load(Ordering::SeqCst), 1);
     assert!(!home.path().join("output.md").exists());
 }
+
+#[tokio::test]
+async fn missing_or_incomplete_saved_request_stops_before_provider_send() {
+    let (_home, store, id, identity, provider) = fixture(completed(), json!({}));
+    let request_path = store.directory(&id).unwrap().join("dispatch-request.json");
+    let cancel = CancellationToken::new();
+
+    fs::remove_file(&request_path).unwrap();
+    let missing = execution::execute(&store, &id, &provider, &identity, &cancel)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        missing.downcast_ref::<std::io::Error>().unwrap().kind(),
+        std::io::ErrorKind::NotFound
+    );
+
+    fs::write(request_path, b"{").unwrap();
+    let incomplete = execution::execute(&store, &id, &provider, &identity, &cancel)
+        .await
+        .unwrap_err();
+    assert!(
+        incomplete
+            .downcast_ref::<serde_json::Error>()
+            .unwrap()
+            .is_eof()
+    );
+    assert_eq!(provider.sends.load(Ordering::SeqCst), 0);
+    assert!(store.require(&id).unwrap().get("dispatch").is_none());
+}
+
 #[tokio::test]
 async fn lost_provider_acknowledgement_retains_reservation_and_forbids_duplicate_send() {
     let (_home, store, id, identity, provider) = fixture(Value::Null, json!({}));
