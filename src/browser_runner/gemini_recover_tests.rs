@@ -50,6 +50,7 @@ pub(crate) async fn native_cases(browser: &Cdp, endpoint: &AttachmentEndpoint) -
         ("captured", ""),
         ("started", "acknowledged"),
         ("started", "temporary"),
+        ("started", "copy-leave"),
         ("started", "claim"),
         ("started", "selection-evidence"),
         ("started", "deadline"),
@@ -159,6 +160,13 @@ async fn recovery_case(
                 )
                 .await?;
             }
+            "copy-leave" => {
+                // The first Copy re-renders the answer after that poll returns; the second
+                // leaves Temporary Chat during the Copy wait and the observation is unchanged.
+                // Recovery's acknowledgement reads no page, so only the recheck after the
+                // wait refuses it.
+                page.evaluate("(()=>{const release=PUBLIC_release;window.PUBLIC_release=()=>{release();const answer=document.querySelector('model-response'),markdown=answer.querySelector('.markdown');let copies=0;answer.querySelector('button').onclick=()=>{if(++copies===1)setTimeout(()=>markdown.append(document.createElement('span')));else document.querySelector('header button').setAttribute('aria-pressed','false');return navigator.clipboard.writeText(markdown.textContent);};return true;};return true;})()",limits.command,&cancel).await?;
+            }
             "claim" => {
                 page.evaluate("(()=>{const claim=JSON.parse(sessionStorage.getItem('oracle:target-claim'));claim.submission.id='PUBLIC-other';sessionStorage.setItem('oracle:target-claim',JSON.stringify(claim));return true;})()",limits.command,&cancel).await?;
             }
@@ -218,7 +226,7 @@ async fn recovery_case(
         let targets = target_id_set(browser, limits.command, &cancel).await?;
         if !matches!(damage, "" | "acknowledged") {
             let causes: &[&str] = match damage {
-                "temporary" => &["Gemini Temporary Chat is unverified"],
+                "temporary" | "copy-leave" => &["Gemini Temporary Chat is unverified"],
                 "claim" => &["Gemini recovery requires the original renderer reservation"],
                 "selection-evidence" => {
                     &["Gemini answer lacks evidence of its original Temporary Chat, selection or dispatch"]
