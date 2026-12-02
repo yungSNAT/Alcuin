@@ -788,6 +788,33 @@ fn the_end_marker_refuses_runs_that_could_not_prove_it() {
     );
     assert!(store.list(true).unwrap().is_empty());
 }
+
+#[test]
+fn browser_preparation_rejects_inconsistent_saved_navigation_and_short_prompts() {
+    let root = tempfile::tempdir().unwrap();
+    let env = Environment::new();
+    let store = alcuin::sessions::SessionStore::new(root.path().join("home"));
+    let input = json!({"prompt":"PUBLIC browser admission","engine":"browser"});
+    for (option, value, reason) in [
+        (
+            "browserResumeConversationUrl",
+            json!("https://chatgpt.com/c/public-fixture"),
+            "Browser follow-up navigation disagrees with its saved configuration",
+        ),
+        (
+            "prompt",
+            json!("   short   "),
+            "Prompt is too short (<10 chars). This was likely accidental; please provide more detail.",
+        ),
+    ] {
+        let mut request = execution::resolve(&input, &json!({}), &env, root.path()).unwrap();
+        request.options[option] = value;
+        let error = alcuin::browser_runner::prepare(&store, &request, root.path()).unwrap_err();
+        assert_eq!(error.to_string(), reason, "{option}");
+        assert!(store.list(true).unwrap().is_empty(), "{option}");
+    }
+}
+
 #[test]
 fn partial_mode_is_saved_with_the_run_options() {
     let root = tempfile::tempdir().unwrap();
