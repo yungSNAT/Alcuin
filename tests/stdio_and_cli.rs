@@ -3003,7 +3003,9 @@ async fn spawn_reopen_close_fail_server() -> (
         while let Ok((socket, _)) = listener.accept().await {
             let (c, n, cc) = (c.clone(), n.clone(), cc.clone());
             tokio::spawn(async move {
-                let mut peer = tokio_tungstenite::accept_async(socket).await.unwrap();
+                let Ok(mut peer) = tokio_tungstenite::accept_async(socket).await else {
+                    return;
+                };
                 while let Some(Ok(Message::Text(frame))) = peer.next().await {
                     let req: Value = serde_json::from_str(&frame).unwrap();
                     let reply = reopen_close_fail_reply(&req, &c, &n, &cc);
