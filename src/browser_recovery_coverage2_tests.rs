@@ -80,6 +80,7 @@ async fn navigation_failure_with_refused_close_reports_unconfirmed_cleanup() {
             let outcome = open_on_connection(
                 connection,
                 profile,
+                profiles.path(),
                 "PUBLIC-session",
                 URL,
                 &json!({}),

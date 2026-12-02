@@ -164,20 +164,38 @@ async fn open_completed_allocations(
     deadline: Instant,
 ) -> Result<Vec<String>> {
     let mut allocations = vec![];
-    for row in targets(browser, deadline).await? {
+    if Instant::now() >= deadline {
+        return Ok(allocations);
+    }
+    'targets: for row in targets(browser, deadline).await? {
+        if allocations.len() >= PENDING_SWEEP_TABS || Instant::now() >= deadline {
+            break 'targets;
+        }
         let Some(target) = row["targetId"].as_str().filter(|_| row["type"] == "page") else {
             continue;
         };
-        if allocations.len() >= PENDING_SWEEP_TABS {
-            break;
-        }
         // One unreadable index entry leaves that tab to the scan, not every tab.
-        let Ok(sessions) = store.indexed_for_target(target) else {
-            continue;
+        let sessions = match store.indexed_for_target(target) {
+            Ok(sessions) => sessions,
+            Err(error) => {
+                eprintln!(
+                    "Skipping unreadable target index entry for {target}; pending tab stays queued: {error:#}"
+                );
+                continue;
+            }
         };
         for id in sessions {
-            let Ok(session) = store.stored_for_update(&id) else {
-                continue;
+            if allocations.len() >= PENDING_SWEEP_TABS || Instant::now() >= deadline {
+                break 'targets;
+            }
+            let session = match store.stored_for_update(&id) {
+                Ok(session) => session,
+                Err(error) => {
+                    eprintln!(
+                        "Skipping unreadable indexed session {id} for {target}; pending tab stays queued: {error:#}"
+                    );
+                    continue;
+                }
             };
             let runtime = &session["browser"]["runtime"];
             let creator = &runtime["ownedRecoveryTarget"]["creator"];
@@ -277,21 +295,29 @@ fn restarted(target: &Value, endpoint: &AttachmentEndpoint, browser: &Cdp) -> bo
 /// Serialises one browser's surviving-page check and close across processes: two closes
 /// that each counted the other's tab as the survivor would leave the browser no page.
 /// A port serves one browser at a time, so the host and port name the browser.
-fn last_page_lock(
-    store: &SessionStore,
+pub(crate) fn last_page_lock_for_home(
+    home: &Path,
     host: &str,
     port: u16,
     deadline: Instant,
 ) -> Result<DirectoryLock> {
     let key = sha256(format!("{}\n{port}", browser::normalise_host(host)).as_bytes());
     DirectoryLock::acquire_until(
-        &store
-            .home()
+        &home
             .join("target-dispositions")
             .join(format!("last-page-{key}.lock")),
         deadline,
     )
     .context("Another tab close on this browser is still checking its last page")
+}
+
+fn last_page_lock(
+    store: &SessionStore,
+    host: &str,
+    port: u16,
+    deadline: Instant,
+) -> Result<DirectoryLock> {
+    last_page_lock_for_home(store.home(), host, port, deadline)
 }
 
 fn on_endpoint(target: &Value, endpoint: &AttachmentEndpoint) -> bool {
@@ -684,9 +710,11 @@ async fn close_failed(
     let id = creator["sessionId"]
         .as_str()
         .context("Failed run's tab has no session")?;
-    let parent = store.stored_for_update(id)?["browser"]["attempt"]["parentId"]
+    let session = store.stored_for_update(id)?;
+    let parent = session["browser"]["attempt"]["parentId"]
         .as_str()
         .map(str::to_owned);
+    let expected_conversation = expected_conversation_id(&session, creator);
     // Recovery holds these locks (parent first) while it reads a tab; never close under it.
     let wait = deadline.min(Instant::now() + Duration::from_millis(250));
     let parent_lock = parent
@@ -708,6 +736,7 @@ async fn close_failed(
         deadline,
     )
     .context("Failed run is being recovered")?;
+    let expected = expected_conversation.as_deref();
     let closed = async {
         ensure!(
             failed_owner(store, record, None)?,
@@ -720,7 +749,7 @@ async fn close_failed(
         );
         let disposed = journal
             .retire_uncommitted(creator, deadline, |record| async move {
-                close_exact(store, browser, &record, deadline, current).await
+                close_exact(store, browser, &record, expected, deadline, current).await
             })
             .await?;
         let Some(disposed) = disposed else {
@@ -756,16 +785,54 @@ async fn close_failed(
     closed
 }
 
+// Same visible stop controls as browser-scripts/result-prelude.js.
+const VISIBLE_STOP_SELECTOR: &str = r#"[data-testid="stop-button"], [data-testid="composer-stop-button"], form button[aria-label*="stop" i]:not([aria-label*="dictat" i]):not([aria-label*="voice" i]):not([aria-label*="read" i])"#;
+
+fn expected_conversation_id(session: &Value, creator: &Value) -> Option<String> {
+    let runtime = &session["browser"]["runtime"];
+    [
+        &session["browser"]["archive"]["conversationUrl"],
+        &runtime["tabUrl"],
+    ]
+    .into_iter()
+    .filter_map(Value::as_str)
+    .find_map(browser::conversation_id)
+    .or_else(|| {
+        [
+            &runtime["conversationId"],
+            &creator["target"]["conversationId"],
+        ]
+        .into_iter()
+        .filter_map(Value::as_str)
+        .map(crate::policy::trim)
+        .find(|id| browser::stable_conversation_id(id))
+        .map(str::to_owned)
+    })
+}
+
+fn matching_failed_url(url: &Value, expected: Option<&str>) -> bool {
+    let Some(url) = url.as_str() else {
+        return false;
+    };
+    let actual = browser::conversation_id(url);
+    match expected {
+        Some(expected) => actual.as_deref() == Some(expected),
+        None => actual.is_none() && (url == "about:blank" || browser::provider_url(url).is_some()),
+    }
+}
+
 /// The tab's claim facts, never page content; `null` in a frame or on any error.
 fn failed_claim_expression() -> String {
     format!(
-        "(cfg)=>{{ /* alcuin-dom:failed-run-claim */ {} try {{if(window!==window.top)return null;const claim=readOracleTargetClaim();if(!claim)return {{claimed:false}};const s=claim.submission,i=claim.inspection;return {{claimed:true,own:claim.id===cfg.claimId,submission:s?{{state:s.state??null,dispatch:s.dispatch??null}}:null,inspection:i?{{state:i.state??null}}:null}};}}catch{{return null;}}}}",
-        include_str!("../browser-scripts/ownership-prelude.js")
+        "(cfg)=>{{ /* alcuin-dom:failed-run-claim */ {} try {{if(window!==window.top)return null;const claim=readOracleTargetClaim();if(!claim)return {{claimed:false}};const s=claim.submission,i=claim.inspection;const stopExists=Array.from(document.querySelectorAll({})).some(node=>{{const r=node.getBoundingClientRect();const style=window.getComputedStyle(node);return r&&r.width>0&&r.height>0&&style.display!=='none'&&style.visibility!=='hidden'&&(style.opacity===''||Number(style.opacity)!==0);}});return {{claimed:true,own:claim.id===cfg.claimId,url:location.href,stopExists,submission:s?{{state:s.state??null,dispatch:s.dispatch??null}}:null,inspection:i?{{state:i.state??null}}:null}};}}catch{{return null;}}}}",
+        include_str!("../browser-scripts/ownership-prelude.js"),
+        json!(VISIBLE_STOP_SELECTOR)
     )
 }
 /// "owned" only when the tab carries the run's exact claim and nothing may still be using
-/// it: no inspection that has not settled and no Send in flight.
-fn failed_claim(observed: &Value) -> &'static str {
+/// it: no inspection that has not settled, no Send in flight, no active generation and
+/// no navigation away from the run's expected conversation state.
+fn failed_claim(observed: &Value, expected_conversation: Option<&str>) -> &'static str {
     let inspecting = !observed["inspection"].is_null()
         && !matches!(
             observed["inspection"]["state"].as_str(),
@@ -779,15 +846,41 @@ fn failed_claim(observed: &Value) -> &'static str {
         "foreign"
     } else if inspecting || sending {
         "in use"
+    } else if observed["stopExists"] != false {
+        "generating"
+    } else if !matching_failed_url(&observed["url"], expected_conversation) {
+        "navigated"
     } else {
         "owned"
     }
+}
+async fn require_failed_claim(
+    page: &Cdp,
+    claim_id: &Value,
+    expected_conversation: Option<&str>,
+    deadline: Instant,
+) -> Result<()> {
+    let observed = page
+        .evaluate_with_arguments(
+            &failed_claim_expression(),
+            &json!([{"claimId":claim_id}]),
+            remaining(deadline)?,
+            &CancellationToken::new(),
+        )
+        .await?;
+    let claim = failed_claim(&observed, expected_conversation);
+    ensure!(
+        claim == "owned",
+        "Failed run's tab does not carry its original idle claim ({claim}); retaining it"
+    );
+    Ok(())
 }
 /// Closes exactly the record's target, preserving the browser's final page.
 async fn close_exact(
     store: &SessionStore,
     browser: &Cdp,
     record: &Value,
+    expected_conversation: Option<&str>,
     deadline: Instant,
     allow_current_owner: bool,
 ) -> Result<String> {
@@ -817,20 +910,13 @@ async fn close_exact(
             &CancellationToken::new(),
         )
         .await?;
-    let claim = failed_claim(
-        &page
-            .evaluate_with_arguments(
-                &failed_claim_expression(),
-                &json!([{"claimId":creator["target"]["claimId"]}]),
-                remaining(operation_deadline)?,
-                &CancellationToken::new(),
-            )
-            .await?,
-    );
-    ensure!(
-        claim == "owned",
-        "Failed run's tab does not carry its original idle claim ({claim}); retaining it"
-    );
+    require_failed_claim(
+        &page,
+        &creator["target"]["claimId"],
+        expected_conversation,
+        operation_deadline,
+    )
+    .await?;
     let _last_page = last_page_lock(
         store,
         creator["target"]["host"]
@@ -868,6 +954,13 @@ async fn close_exact(
         );
     }
     require_controllers(store, creator, operation_deadline, allow_current_owner)?;
+    require_failed_claim(
+        &page,
+        &creator["target"]["claimId"],
+        expected_conversation,
+        operation_deadline,
+    )
+    .await?;
     let _ = browser
         .close_owned_target(
             id,
@@ -1037,8 +1130,7 @@ pub(crate) async fn retire_committed_guarded(
 }
 
 pub(crate) fn claimed_expression(action: &str) -> String {
-    // Same visible stop controls as browser-scripts/result-prelude.js.
-    let stop = r#"[data-testid="stop-button"], [data-testid="composer-stop-button"], form button[aria-label*="stop" i]:not([aria-label*="dictat" i]):not([aria-label*="voice" i]):not([aria-label*="read" i])"#;
+    let stop = VISIBLE_STOP_SELECTOR;
     format!(
         r#"(cfg)=>{{ /* alcuin-dom:claimed-{action} */ {ownership}
         try {{
@@ -2829,19 +2921,21 @@ pub(crate) mod tests {
         let requests = Arc::new(Mutex::new(vec![]));
         let claim = match case {
             Failed::ForeignClaim => {
-                json!({"claimed":true,"own":false,"submission":null,"inspection":null})
+                json!({"claimed":true,"own":false,"url":"https://chatgpt.com/","stopExists":false,"submission":null,"inspection":null})
             }
             Failed::Unclaimed => json!({"claimed":false}),
             Failed::Inspecting => {
-                json!({"claimed":true,"own":true,"submission":{"state":"active","dispatch":"not-started"},"inspection":{"state":"active"}})
+                json!({"claimed":true,"own":true,"url":"https://chatgpt.com/","stopExists":false,"submission":{"state":"active","dispatch":"not-started"},"inspection":{"state":"active"}})
             }
             Failed::Sending => {
-                json!({"claimed":true,"own":true,"submission":{"state":"active","dispatch":"started"},"inspection":null})
+                json!({"claimed":true,"own":true,"url":"https://chatgpt.com/","stopExists":false,"submission":{"state":"active","dispatch":"started"},"inspection":null})
             }
             Failed::Settled => {
-                json!({"claimed":true,"own":true,"submission":{"state":"quarantined","dispatch":"ambiguous"},"inspection":{"state":"quarantined"}})
+                json!({"claimed":true,"own":true,"url":"https://chatgpt.com/","stopExists":false,"submission":{"state":"quarantined","dispatch":"ambiguous"},"inspection":{"state":"quarantined"}})
             }
-            _ => json!({"claimed":true,"own":true,"submission":null,"inspection":null}),
+            _ => {
+                json!({"claimed":true,"own":true,"url":"https://chatgpt.com/","stopExists":false,"submission":null,"inspection":null})
+            }
         };
         let target_type = if case == Failed::NotPage {
             "service_worker"
@@ -3026,33 +3120,101 @@ pub(crate) mod tests {
     }
     #[test]
     fn failed_tab_claim_is_owned_only_when_exact_and_idle() {
-        for (observed, expected) in [
-            (json!({"claimed":true,"own":true}), "owned"),
+        let base_url = "https://chatgpt.com/";
+        for (observed, expected_conversation, expected) in [
             (
-                json!({"claimed":true,"own":true,"submission":{"state":"active","dispatch":"not-started"},"inspection":{"state":"clean"}}),
+                json!({"claimed":true,"own":true,"url":base_url,"stopExists":false}),
+                None,
                 "owned",
             ),
             (
-                json!({"claimed":true,"own":true,"submission":{"state":"quarantined","dispatch":"ambiguous"}}),
+                json!({"claimed":true,"own":true,"url":"https://chatgpt.com/?temporary-chat=true","stopExists":false}),
+                None,
                 "owned",
             ),
-            (json!({"claimed":false}), "unclaimed"),
-            (json!(null), "foreign"),
-            (json!({"claimed":true,"own":false}), "foreign"),
             (
-                json!({"claimed":true,"own":true,"inspection":{"state":"active"}}),
+                json!({"claimed":true,"own":true,"url":"about:blank","stopExists":false}),
+                None,
+                "owned",
+            ),
+            (
+                json!({"claimed":true,"own":true,"url":"https://chatgpt.com/c/conv-a","stopExists":false}),
+                Some("conv-a"),
+                "owned",
+            ),
+            (
+                json!({"claimed":true,"own":true,"url":"https://chatgpt.com/g/g-1/project/c/conv-a","stopExists":false}),
+                Some("conv-a"),
+                "owned",
+            ),
+            (
+                json!({"claimed":true,"own":true,"url":base_url,"stopExists":false,"submission":{"state":"active","dispatch":"not-started"},"inspection":{"state":"clean"}}),
+                None,
+                "owned",
+            ),
+            (
+                json!({"claimed":true,"own":true,"url":base_url,"stopExists":false,"submission":{"state":"quarantined","dispatch":"ambiguous"}}),
+                None,
+                "owned",
+            ),
+            (json!({"claimed":false}), None, "unclaimed"),
+            (json!(null), None, "foreign"),
+            (
+                json!({"claimed":true,"own":false,"url":base_url,"stopExists":false}),
+                None,
+                "foreign",
+            ),
+            (
+                json!({"claimed":true,"own":true,"url":base_url,"stopExists":false,"inspection":{"state":"active"}}),
+                None,
                 "in use",
             ),
             (
-                json!({"claimed":true,"own":true,"inspection":{"state":null}}),
+                json!({"claimed":true,"own":true,"url":base_url,"stopExists":false,"inspection":{"state":null}}),
+                None,
                 "in use",
             ),
             (
-                json!({"claimed":true,"own":true,"submission":{"state":"active","dispatch":"started"}}),
+                json!({"claimed":true,"own":true,"url":base_url,"stopExists":false,"submission":{"state":"active","dispatch":"started"}}),
+                None,
                 "in use",
+            ),
+            (
+                json!({"claimed":true,"own":true,"url":base_url,"stopExists":true}),
+                None,
+                "generating",
+            ),
+            (
+                json!({"claimed":true,"own":true,"url":base_url}),
+                None,
+                "generating",
+            ),
+            (
+                json!({"claimed":true,"own":true,"url":"https://chatgpt.com/c/user-chat","stopExists":false}),
+                None,
+                "navigated",
+            ),
+            (
+                json!({"claimed":true,"own":true,"url":"https://chatgpt.com/c/user-chat","stopExists":false}),
+                Some("conv-a"),
+                "navigated",
+            ),
+            (
+                json!({"claimed":true,"own":true,"url":"https://example.invalid/","stopExists":false}),
+                None,
+                "navigated",
+            ),
+            (
+                json!({"claimed":true,"own":true,"stopExists":false}),
+                None,
+                "navigated",
             ),
         ] {
-            assert_eq!(failed_claim(&observed), expected, "{observed}");
+            assert_eq!(
+                failed_claim(&observed, expected_conversation),
+                expected,
+                "{observed} ({expected_conversation:?})"
+            );
         }
     }
     #[test]
@@ -3173,7 +3335,7 @@ pub(crate) mod tests {
                 peer,
                 false,
                 "page",
-                json!({"claimed":true,"own":true,"submission":null,"inspection":null}),
+                json!({"claimed":true,"own":true,"url":"https://chatgpt.com/","stopExists":false,"submission":null,"inspection":null}),
                 seen,
             )
             .await;
@@ -3262,7 +3424,7 @@ pub(crate) mod tests {
                 peer,
                 false,
                 "page",
-                json!({"claimed":true,"own":true,"submission":null,"inspection":null}),
+                json!({"claimed":true,"own":true,"url":"https://chatgpt.com/","stopExists":false,"submission":null,"inspection":null}),
                 seen,
             )
             .await;
@@ -3472,7 +3634,7 @@ pub(crate) mod tests {
                     json!({"sessionId":"PUBLIC-attachment"})
                 }
                 "Runtime.evaluate" => {
-                    json!({"result":{"value":json!({"claimed":true,"own":true,"submission":null,"inspection":null})}})
+                    json!({"result":{"value":json!({"claimed":true,"own":true,"url":"https://chatgpt.com/","stopExists":false,"submission":null,"inspection":null})}})
                 }
                 "Target.closeTarget" => {
                     pages.retain(|id| *id != request["params"]["targetId"]);
@@ -3947,5 +4109,238 @@ pub(crate) mod tests {
             let expected: Vec<&Value> = if closed { vec![&failed_target] } else { vec![] };
             assert_eq!(closes(&requests.lock().unwrap()), expected, "{case}");
         }
+    }
+    #[tokio::test]
+    async fn failed_run_target_stays_open_when_navigated_generating_or_changed_before_close() {
+        for case in [
+            "navigated-saved-url",
+            "navigated-unsaved-temp",
+            "generating",
+            "toctou-generating",
+            "toctou-navigated",
+            "matching-saved-url",
+        ] {
+            let home = tempfile::tempdir().unwrap();
+            let store = SessionStore::new(home.path().join(".oracle"));
+            let journal = TargetJournal::open(&store).unwrap();
+            let endpoint = AttachmentEndpoint {
+                host: "127.0.0.1".into(),
+                port: 9222,
+                browser_ws_endpoint: "ws://127.0.0.1:9222/devtools/browser/PUBLIC-browser".into(),
+            };
+            let parent = session(&store, home.path(), "PUBLIC failed consultation");
+            let allocation = Uuid::new_v4().to_string();
+            let (child, _creator) = failed_attempt(
+                &store,
+                home.path(),
+                &parent,
+                &endpoint.browser_ws_endpoint,
+                &allocation,
+            );
+            let mut record = journal.read(&json!(allocation)).unwrap();
+            record["creator"]["controllerPid"] = json!(u32::MAX);
+            record["nativeOwnerIdentity"]["pid"] = json!(u32::MAX);
+            atomic_json(
+                &store
+                    .home()
+                    .join("target-dispositions")
+                    .join(format!("{allocation}.json")),
+                &record,
+            )
+            .unwrap();
+            let saved_creator = record["creator"].clone();
+            store
+                .update(&parent, |_| {
+                    Ok(Some(
+                        json!({"status":"error","errorMessage":"PUBLIC parent error",
+                            "browser":{"consultation":{"attempts":[{"childId":child}]}}}),
+                    ))
+                })
+                .unwrap();
+            let saved_url = match case {
+                "navigated-saved-url" | "matching-saved-url" => {
+                    Some("https://chatgpt.com/c/public-saved")
+                }
+                _ => None,
+            };
+            store
+                .update(&child, |current| {
+                    let mut runtime = crate::sessions::merge_object(
+                        &current["browser"]["runtime"],
+                        &json!({"ownedRecoveryTarget":{"creator":saved_creator}}),
+                    );
+                    let mut browser = crate::sessions::merge_object(
+                        &current["browser"],
+                        &json!({"runtime":runtime}),
+                    );
+                    if let Some(url) = saved_url {
+                        browser["archive"] = json!({"conversationUrl":url});
+                        runtime["tabUrl"] = json!(url);
+                        browser["runtime"] = runtime;
+                    }
+                    Ok(Some(json!({"browser":browser})))
+                })
+                .unwrap();
+            let (client, server) = tokio::io::duplex(262144);
+            let cdp = Cdp::from_socket(
+                WebSocketStream::from_raw_socket(client, Role::Client, None).await,
+                Duration::from_secs(1),
+            );
+            let mut peer = WebSocketStream::from_raw_socket(server, Role::Server, None).await;
+            let requests = Arc::new(Mutex::new(vec![]));
+            let seen = requests.clone();
+            let worker = tokio::spawn(async move {
+                let mut pages = vec![
+                    "PUBLIC-failed-target".to_owned(),
+                    "PUBLIC-user-page".to_owned(),
+                ];
+                let mut evals = 0usize;
+                while let Some(Ok(frame)) = peer.next().await {
+                    if !frame.is_text() {
+                        break;
+                    }
+                    let request: Value = serde_json::from_str(frame.to_text().unwrap()).unwrap();
+                    seen.lock().unwrap().push(request.clone());
+                    let result = match request["method"].as_str().unwrap() {
+                        "Target.getTargets" => json!({
+                            "targetInfos": pages.iter().map(|id| json!({"targetId":id,"type":"page"})).collect::<Vec<_>>()
+                        }),
+                        "Target.attachToTarget" => json!({"sessionId":"PUBLIC-attachment"}),
+                        "Runtime.evaluate" => {
+                            evals += 1;
+                            let value = match case {
+                                "navigated-saved-url" | "navigated-unsaved-temp" => {
+                                    json!({"claimed":true,"own":true,"url":"https://chatgpt.com/c/public-user","stopExists":false})
+                                }
+                                "generating" => {
+                                    json!({"claimed":true,"own":true,"url":"https://chatgpt.com/","stopExists":true})
+                                }
+                                "toctou-generating" if evals > 1 => {
+                                    json!({"claimed":true,"own":true,"url":"https://chatgpt.com/","stopExists":true})
+                                }
+                                "toctou-navigated" if evals > 1 => {
+                                    json!({"claimed":true,"own":true,"url":"https://chatgpt.com/c/public-user","stopExists":false})
+                                }
+                                "matching-saved-url" => {
+                                    json!({"claimed":true,"own":true,"url":"https://chatgpt.com/c/public-saved","stopExists":false})
+                                }
+                                _ => {
+                                    json!({"claimed":true,"own":true,"url":"https://chatgpt.com/","stopExists":false})
+                                }
+                            };
+                            json!({"result":{"value":value}})
+                        }
+                        "Target.closeTarget" => {
+                            pages.retain(|id| *id != request["params"]["targetId"]);
+                            json!({"success":true})
+                        }
+                        other => panic!("Unexpected failed-run command {other}"),
+                    };
+                    peer.send(Message::Text(
+                        json!({"id":request["id"],"result":result})
+                            .to_string()
+                            .into(),
+                    ))
+                    .await
+                    .unwrap();
+                }
+                evals
+            });
+            let mut errors = vec![];
+            let closed = close_failed_targets(
+                &store,
+                &cdp,
+                &endpoint,
+                Some(&parent),
+                Instant::now() + Duration::from_secs(5),
+                &mut errors,
+            )
+            .await
+            .unwrap();
+            cdp.disconnect_and_wait(Duration::from_secs(1))
+                .await
+                .unwrap();
+            let evals = worker.await.unwrap();
+            let record = journal.read(&json!(allocation)).unwrap();
+            if case == "matching-saved-url" {
+                assert_eq!(evals, 2);
+                assert_eq!(closed.len(), 1);
+                assert_eq!(record["disposition"]["reason"], "failed-run-closed");
+                assert_eq!(
+                    closes(&requests.lock().unwrap()),
+                    [&json!("PUBLIC-failed-target")]
+                );
+            } else {
+                assert!(closed.is_empty(), "{case}");
+                assert!(closes(&requests.lock().unwrap()).is_empty(), "{case}");
+                assert_eq!(record["disposition"]["decision"], "retained", "{case}");
+                assert_eq!(errors.len(), 1, "{case}: {errors:?}");
+                if matches!(case, "toctou-generating" | "toctou-navigated") {
+                    assert_eq!(evals, 2, "{case}");
+                    // The last-page lock released cleanly once revalidation inside the lock failed.
+                    let key = sha256(b"loopback\n9222");
+                    assert!(
+                        !store
+                            .home()
+                            .join("target-dispositions")
+                            .join(format!("last-page-{key}.lock"))
+                            .exists()
+                    );
+                } else {
+                    assert_eq!(evals, 1, "{case}");
+                }
+            }
+        }
+    }
+    #[tokio::test]
+    async fn open_completed_allocations_caps_session_fanout_and_stops_on_expired_deadline() {
+        let home = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(home.path().join(".oracle"));
+        let endpoint = AttachmentEndpoint {
+            host: "127.0.0.1".into(),
+            port: 9222,
+            browser_ws_endpoint: "ws://127.0.0.1:9222/devtools/browser/PUBLIC-browser".into(),
+        };
+        let target = "PUBLIC-fanout-target";
+        for _ in 0..(PENDING_SWEEP_TABS + 3) {
+            let id = session(&store, home.path(), "PUBLIC fanout run");
+            let creator = json!({"sessionId":id,"allocationId":Uuid::new_v4().to_string(),
+                "target":{"host":"127.0.0.1","port":9222,"targetId":target,
+                    "browserWSEndpoint":endpoint.browser_ws_endpoint}});
+            store
+                .update(&id, |_| {
+                    Ok(Some(json!({"status":"completed","browser":{"runtime":{
+                        "chromeTargetId":target,"targetDispositionPending":true,
+                        "ownedRecoveryTarget":{"creator":creator}}}})))
+                })
+                .unwrap();
+        }
+        let (cdp, worker, seen) = fake_browser(vec![target.into()]).await;
+        let found = open_completed_allocations(
+            &store,
+            &cdp,
+            &endpoint,
+            Instant::now() + Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+        assert_eq!(found.len(), PENDING_SWEEP_TABS);
+
+        let before_expired = seen.lock().unwrap().len();
+        let expired = open_completed_allocations(
+            &store,
+            &cdp,
+            &endpoint,
+            Instant::now() - Duration::from_secs(1),
+        )
+        .await
+        .unwrap();
+        assert!(expired.is_empty());
+        assert_eq!(seen.lock().unwrap().len(), before_expired);
+
+        cdp.disconnect_and_wait(Duration::from_secs(1))
+            .await
+            .unwrap();
+        worker.await.unwrap();
     }
 }

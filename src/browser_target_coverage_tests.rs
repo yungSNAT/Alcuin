@@ -207,3 +207,176 @@ async fn closing_an_observed_target_with_an_unverifiable_renderer_sends_no_close
         "an unverified observation must not be closed"
     );
 }
+
+#[tokio::test]
+async fn close_observation_requires_scope_locks_last_page_and_revalidates() {
+    let url = "https://chatgpt.com/c/11111111-2222-4333-8444-555555555555";
+    let home = tempfile::tempdir().unwrap();
+    let registry = ProfileRegistry::open(home.path()).unwrap();
+    let lease = Arc::new(
+        registry
+            .acquire(
+                "PUBLIC-unscoped-obs",
+                Duration::from_secs(5),
+                &CancellationToken::new(),
+            )
+            .await
+            .unwrap(),
+    );
+    let (cdp, unscoped_peer) = peer(Duration::from_secs(2), |request| {
+        match request.method.as_str() {
+            "Target.createTarget" => Reply::Result(json!({"targetId":"PUBLIC-unscoped"})),
+            "Target.attachToTarget" => Reply::Result(json!({"sessionId":"PUBLIC-session"})),
+            other => panic!("unexpected CDP call {other}"),
+        }
+    })
+    .await;
+    let mut unscoped = TargetAcquisition::default()
+        .acquire_observation(
+            cdp.clone(),
+            lease.clone(),
+            url,
+            &CancellationToken::new(),
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap();
+    let refused = unscoped
+        .close_observation(url, Duration::from_secs(1))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(refused.contains("last-page lock scope"), "{refused}");
+    cdp.disconnect_and_wait(Duration::from_secs(1))
+        .await
+        .unwrap();
+    let trace = unscoped_peer.await.unwrap();
+    assert!(!trace.iter().any(|m| m["method"] == "Target.closeTarget"));
+
+    for case in [
+        "last-page-survivor",
+        "navigated-inside-lock",
+        "release-warning",
+    ] {
+        let home = tempfile::tempdir().unwrap();
+        let registry = ProfileRegistry::open(&home.path().join("profile")).unwrap();
+        let oracle_home = home.path().join(".oracle");
+        let lease = Arc::new(
+            registry
+                .acquire(
+                    &format!("PUBLIC-obs-{case}"),
+                    Duration::from_secs(5),
+                    &CancellationToken::new(),
+                )
+                .await
+                .unwrap(),
+        );
+        lease
+            .update(&json!({"chromeHost":"127.0.0.1","chromePort":9222}))
+            .unwrap();
+        let key = crate::artifacts::sha256(b"loopback\n9222");
+        let lock_path = oracle_home
+            .join("target-dispositions")
+            .join(format!("last-page-{key}.lock"));
+        let survivor_created = Arc::new(AtomicBool::new(false));
+        let survivor_seen = survivor_created.clone();
+        let target_closed = Arc::new(AtomicBool::new(false));
+        let close_seen = target_closed.clone();
+        let target_closed_for_close = target_closed.clone();
+        let survivor_for_close = survivor_created.clone();
+        let lock_for_peer = lock_path.clone();
+        let (cdp, peer) = peer(Duration::from_secs(2), move |request| {
+            match request.method.as_str() {
+                "Target.createTarget" if !survivor_for_close.load(Ordering::SeqCst)
+                    && request.params["url"] == "about:blank"
+                    && !close_seen.load(Ordering::SeqCst)
+                    && lock_for_peer.exists() =>
+                {
+                    survivor_seen.store(true, Ordering::SeqCst);
+                    Reply::Result(json!({"targetId":"PUBLIC-survivor"}))
+                }
+                "Target.createTarget" => Reply::Result(json!({"targetId":"PUBLIC-obs"})),
+                "Target.attachToTarget" => Reply::Result(json!({"sessionId":"PUBLIC-obs-session"})),
+                "Target.getTargetInfo" => Reply::Result(json!({
+                    "targetInfo":{
+                        "targetId":"PUBLIC-obs",
+                        "type":"page",
+                        "url":if case == "navigated-inside-lock" {"https://chatgpt.com/c/22222222-3333-4444-8555-666666666666"} else {url}
+                    }
+                })),
+                "Runtime.evaluate" => Reply::value(json!({"url":url,"unclaimed":true})),
+                "Target.getTargets" => {
+                    assert!(lock_for_peer.exists(), "Target.getTargets ran without last-page lock");
+                    let mut rows = vec![];
+                    if !target_closed_for_close.load(Ordering::SeqCst) {
+                        rows.push(json!({"targetId":"PUBLIC-obs","type":"page"}));
+                    }
+                    if case != "last-page-survivor" || survivor_for_close.load(Ordering::SeqCst) {
+                        rows.push(json!({"targetId":"PUBLIC-survivor","type":"page"}));
+                    }
+                    Reply::Result(json!({"targetInfos":rows}))
+                }
+                "Target.closeTarget" => {
+                    assert!(lock_for_peer.exists(), "Target.closeTarget ran without last-page lock");
+                    if case == "release-warning" {
+                        let _ = std::fs::remove_file(lock_for_peer.join("owner.json"));
+                    }
+                    target_closed_for_close.store(true, Ordering::SeqCst);
+                    Reply::Result(json!({"success":true}))
+                }
+                _ => Reply::ok(),
+            }
+        })
+        .await;
+        let acquisition = TargetAcquisition::for_browser(&oracle_home, "127.0.0.1", 9222);
+        let mut target = acquisition
+            .acquire_observation(
+                cdp.clone(),
+                lease.clone(),
+                url,
+                &CancellationToken::new(),
+                Duration::from_secs(2),
+            )
+            .await
+            .unwrap();
+        // Contend briefly on the shared last-page lock so close waits behind it.
+        let held = crate::browser_retirement::last_page_lock_for_home(
+            &oracle_home,
+            "localhost",
+            9222,
+            std::time::Instant::now() + Duration::from_secs(2),
+        )
+        .unwrap();
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(60));
+            held.release().unwrap();
+        });
+        let outcome = target.close_observation(url, Duration::from_secs(2)).await;
+        releaser.join().unwrap();
+        if case == "navigated-inside-lock" {
+            assert!(outcome.is_err());
+            assert!(!target_closed.load(Ordering::SeqCst));
+            assert!(!lock_path.exists());
+        } else {
+            outcome.unwrap();
+            assert!(target_closed.load(Ordering::SeqCst));
+            assert_eq!(
+                survivor_created.load(Ordering::SeqCst),
+                case == "last-page-survivor"
+            );
+            assert!(
+                registry.records().unwrap()["leases"]
+                    .as_array()
+                    .unwrap()
+                    .is_empty()
+            );
+            if case != "release-warning" {
+                assert!(!lock_path.exists());
+            }
+        }
+        cdp.disconnect_and_wait(Duration::from_secs(1))
+            .await
+            .unwrap();
+        peer.await.unwrap();
+    }
+}
