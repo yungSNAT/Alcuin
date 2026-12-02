@@ -110,7 +110,7 @@ jobs:
       - if: matrix.shard != 2 && env.SKIP != 'true'
         run: cargo clippy --all-targets --locked -- -D warnings && cargo clippy --all-targets --locked --manifest-path packaging/smoke/Cargo.toml -- -D warnings
       # The release smoke test's own test needs a Unix shell.
-      - if: runner.os != 'Windows'
+      - if: runner.os == 'macOS' || (runner.os == 'Linux' && runner.arch == 'ARM64')
         run: cargo test --locked --manifest-path packaging/smoke/Cargo.toml
       # Coverage needs llvm-tools and a prebuilt cargo-llvm-cov, with no fallback to compiling it.
       - if: runner.os == 'Linux' && runner.arch == 'X64'
@@ -120,6 +120,8 @@ jobs:
         with:
           tool: cargo-llvm-cov@0.9.1
           fallback: none
+      - if: runner.os == 'Linux' && runner.arch == 'X64'
+        run: cargo llvm-cov --locked --manifest-path packaging/smoke/Cargo.toml --lcov --output-path coverage-smoke.lcov
       - if: runner.os == 'Windows' && env.SKIP != 'true'
         uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
         with:
@@ -188,7 +190,9 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: coverage-rust
-          path: coverage-rust.lcov
+          path: |
+            coverage-rust.lcov
+            coverage-smoke.lcov
           retention-days: 1
 
   # This fixture test is #[ignore]d only because it needs an installed Chrome. It drives
@@ -248,6 +252,6 @@ jobs:
       - uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
         with:
           use_oidc: true
-          files: coverage-rust.lcov
+          files: coverage-rust.lcov,coverage-smoke.lcov
           disable_search: true
           fail_ci_if_error: true
