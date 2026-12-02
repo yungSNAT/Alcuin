@@ -198,6 +198,86 @@ test('a download is announced, and one declaring more than 256 MiB is refused', 
   assert.match(log.mock.calls[0].arguments[0], /^alcuin npm launcher: downloading https:\/\/github\.com\/.*\.tar\.gz$/);
 });
 
+test('an HTTP failure or over-length response cancels its body before refusing', async (t) => {
+  t.mock.method(console, 'error', () => {});
+  let cancelled = 0;
+  const cancellable = () => new ReadableStream({
+    cancel() {
+      cancelled++;
+    },
+  });
+  const huge = async () => new Response(cancellable(), {
+    status: 200,
+    headers: { 'content-length': String(2 ** 40) },
+  });
+  await assert.rejects(ensure(options({ fetch: huge })), /could not download .*\(1099511627776 bytes is more than 268435456\)/);
+  assert.equal(cancelled, 1);
+
+  const denied = async () => new Response(cancellable(), { status: 502 });
+  await assert.rejects(ensure(options({ fetch: denied })), /could not download .*\(HTTP 502\)/);
+  assert.equal(cancelled, 2);
+
+  // Even a failing cancel keeps the primary HTTP or size reason.
+  const brokenCancel = async () => ({
+    ok: true,
+    status: 200,
+    headers: new Headers({ 'content-length': String(2 ** 40) }),
+    body: {
+      async cancel() {
+        throw new Error('cancel failed');
+      },
+    },
+  });
+  await assert.rejects(ensure(options({ fetch: brokenCancel })), /could not download .*\(1099511627776 bytes is more than 268435456\)/);
+
+  // Missing body or missing cancel method leaves the optional-chaining guard clean.
+  const noCancel = async () => ({
+    ok: true,
+    status: 200,
+    headers: new Headers({ 'content-length': String(2 ** 40) }),
+    body: {},
+  });
+  await assert.rejects(ensure(options({ fetch: noCancel })), /could not download .*\(1099511627776 bytes is more than 268435456\)/);
+  const noBodyOnHttpError = async () => ({ ok: false, status: 503 });
+  await assert.rejects(ensure(options({ fetch: noBodyOnHttpError })), /could not download .*\(HTTP 503\)/);
+
+  // Delayed or never-settling cancellation rejects in bounded stallMs and preserves the primary reason.
+  let lateTimer;
+  const delayedCancel = async () => ({
+    ok: false,
+    status: 502,
+    body: {
+      cancel() {
+        return new Promise((_, reject) => {
+          lateTimer = setTimeout(() => reject(new Error('late cancel failure')), 500);
+          lateTimer.unref?.();
+        });
+      },
+    },
+  });
+  const delayedStart = Date.now();
+  await assert.rejects(ensure(options({ fetch: delayedCancel, stallMs: 25 })), /could not download .*\(HTTP 502\)/);
+  assert.ok(Date.now() - delayedStart < 350, 'delayed cancel should not stall refusal');
+  clearTimeout(lateTimer);
+
+  const stuckCancel = async () => ({
+    ok: true,
+    status: 200,
+    headers: new Headers({ 'content-length': String(2 ** 40) }),
+    body: {
+      cancel() {
+        return new Promise(() => {});
+      },
+    },
+  });
+  const stuckStart = Date.now();
+  await assert.rejects(
+    ensure(options({ fetch: stuckCancel, stallMs: 25 })),
+    /could not download .*\(1099511627776 bytes is more than 268435456\)/,
+  );
+  assert.ok(Date.now() - stuckStart < 350, 'never-settling cancel should not hang download');
+});
+
 test('Linux without glibc 2.39 is refused before any download', async () => {
   const { fetch, calls } = fakeFetch(linuxArchive);
   await assert.rejects(ensure(options({ fetch, glibc: () => undefined })), /need glibc 2\.39 or later; build from source/);

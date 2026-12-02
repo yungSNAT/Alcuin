@@ -12,7 +12,7 @@ on:
   pull_request:
     paths:
       - .github/workflows/release.yml
-      - packaging/mcpb/manifest.json
+      - packaging/mcpb/**
       - packaging/smoke/**
       - server.json
       - npm/**
@@ -130,21 +130,34 @@ jobs:
           version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
           bundle="$RUNNER_TEMP/bundle"
           mkdir -p "$bundle/server" "$RUNNER_TEMP/out"
-          tar -xzf dist/alcuin-x86_64-unknown-linux-gnu.tar.gz -C "$RUNNER_TEMP"
+          for target_dir in \
+            "x86_64-unknown-linux-gnu:linux-x64" \
+            "aarch64-unknown-linux-gnu:linux-arm64" \
+            "aarch64-apple-darwin:darwin-arm64"
+          do
+            target=${target_dir%%:*}
+            dir=${target_dir#*:}
+            tar -xzf "dist/alcuin-${target}.tar.gz" -C "$RUNNER_TEMP"
+            # alcuin-mcp starts the alcuin CLI beside it, so each platform folder holds both.
+            mv "$RUNNER_TEMP/alcuin-${target}" "$bundle/server/$dir"
+            for bin in alcuin alcuin-mcp; do
+              test -x "$bundle/server/$dir/$bin"
+            done
+          done
           unzip -q dist/alcuin-x86_64-pc-windows-msvc.zip -d "$RUNNER_TEMP"
-          # alcuin-mcp starts the alcuin CLI beside it, so each platform folder holds both.
-          mv "$RUNNER_TEMP/alcuin-x86_64-unknown-linux-gnu" "$bundle/server/linux-x64"
           mv "$RUNNER_TEMP/alcuin-x86_64-pc-windows-msvc" "$bundle/server/win32-x64"
           for bin in alcuin alcuin-mcp; do
-            test -x "$bundle/server/linux-x64/$bin"
             test -f "$bundle/server/win32-x64/$bin.exe"
           done
+          cp packaging/mcpb/server/alcuin-mcp "$bundle/server/alcuin-mcp"
+          chmod 755 "$bundle/server/alcuin-mcp"
           sed "s/@VERSION@/${version}/" packaging/mcpb/manifest.json > "$bundle/manifest.json"
           python3 -c 'import json, sys; json.load(open(sys.argv[1]))' "$bundle/manifest.json"
           grep -q "\"version\": \"${version}\"" "$bundle/manifest.json"
           (cd "$bundle" && zip -qr "$RUNNER_TEMP/out/alcuin.mcpb" .)
           (cd "$RUNNER_TEMP/out" && sha256sum alcuin.mcpb > alcuin.mcpb.sha256)
-      # The Linux server runs here; the Windows one must match the archive the build job ran.
+      # The Linux x86_64 launcher runs here, the aarch64 and macOS servers run in bundle-smoke,
+      # and the Windows binaries must match the archive the build job already ran.
       - name: Smoke-test the MCP bundle
         run: |
           set -euo pipefail
@@ -152,11 +165,14 @@ jobs:
           smoke="$RUNNER_TEMP/mcpb-smoke"
           (cd "$RUNNER_TEMP/out" && sha256sum -c alcuin.mcpb.sha256)
           unzip -q "$RUNNER_TEMP/out/alcuin.mcpb" -d "$smoke"
-          linux=$(jq -r .server.entry_point "$smoke/manifest.json")
-          # The Windows command is ${__dirname}/<path>; drop that first segment.
+          entry=$(jq -r .server.entry_point "$smoke/manifest.json")
+          # The mcp_config commands start with ${__dirname}/; drop that first segment.
+          command=$(jq -r .server.mcp_config.command "$smoke/manifest.json")
+          command=${command#*/}
+          test "$command" = "$entry"
           windows=$(jq -r .server.mcp_config.platform_overrides.win32.command "$smoke/manifest.json")
           windows=${windows#*/}
-          cargo run --locked --quiet --manifest-path packaging/smoke/Cargo.toml -- "$smoke/$(dirname "$linux")" "$version"
+          cargo run --locked --quiet --manifest-path packaging/smoke/Cargo.toml -- "$smoke/server/linux-x64" "$version" "$smoke/$command"
           for bin in alcuin.exe alcuin-mcp.exe; do
             unzip -p dist/alcuin-x86_64-pc-windows-msvc.zip "alcuin-x86_64-pc-windows-msvc/$bin" |
               cmp - "$smoke/$(dirname "$windows")/$bin"
@@ -191,6 +207,53 @@ jobs:
           name: registry-listing
           path: ${{ runner.temp }}/registry/server.json
           if-no-files-found: error
+
+  # Runs the packed MCP bundle on hosted Linux Arm and Apple silicon macOS so the aarch64
+  # binaries, permissions and launcher inside alcuin.mcpb are exercised end to end.
+  bundle-smoke:
+    needs: bundle
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04-arm
+            server-dir: server/linux-arm64
+            override-key: ""
+          - os: macos-latest
+            server-dir: server/darwin-arm64
+            override-key: darwin
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: alcuin-mcpb
+          path: dist
+      - run: rustup toolchain install
+      - name: Smoke-test the MCP bundle
+        env:
+          SERVER_DIR: ${{ matrix.server-dir }}
+          OVERRIDE_KEY: ${{ matrix.override-key }}
+        run: |
+          set -euo pipefail
+          command -v sha256sum > /dev/null || sha256sum() { shasum -a 256 "$@"; }
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
+          smoke="$RUNNER_TEMP/mcpb-smoke"
+          (cd dist && sha256sum -c alcuin.mcpb.sha256)
+          unzip -q dist/alcuin.mcpb -d "$smoke"
+          entry=$(jq -r .server.entry_point "$smoke/manifest.json")
+          if [ -n "$OVERRIDE_KEY" ]; then
+            cmd=$(jq -r --arg key "$OVERRIDE_KEY" '.server.mcp_config.platform_overrides[$key].command' "$smoke/manifest.json")
+            cmd=${cmd#*/}
+            cargo run --locked --quiet --manifest-path packaging/smoke/Cargo.toml -- "$smoke/$SERVER_DIR" "$version" "$smoke/$cmd"
+          fi
+          cargo run --locked --quiet --manifest-path packaging/smoke/Cargo.toml -- "$smoke/$SERVER_DIR" "$version" "$smoke/$entry"
 
   sbom:
     runs-on: ubuntu-latest
@@ -343,7 +406,7 @@ jobs:
   # Attestations go to the public Sigstore log, so pull request runs skip this job.
   attest:
     if: github.event_name != 'pull_request'
-    needs: [build, bundle, sbom, npm, npm-windows]
+    needs: [build, bundle, bundle-smoke, sbom, npm, npm-windows]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -376,7 +439,7 @@ jobs:
   release:
     # A tag push only: a manual run on a tag leaves its artefacts unpublished.
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
-    needs: [build, bundle, sbom, npm, attest]
+    needs: [build, bundle, bundle-smoke, sbom, npm, attest]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -394,7 +457,7 @@ jobs:
           gh release create "${GITHUB_REF_NAME}" dist/* \
             --repo "${GITHUB_REPOSITORY}" \
             --title "${GITHUB_REF_NAME}" \
-            --notes "Prebuilt alcuin and alcuin-mcp for Linux (x86_64 and aarch64, glibc 2.39 or later), macOS (Apple silicon) and Windows (x86_64), each archive with a SHA-256 checksum, a build provenance attestation and an SPDX SBOM (alcuin.spdx.json), and an MCP bundle (alcuin.mcpb) for Claude Desktop on Linux and Windows, and an npm launcher package (alcuin-${GITHUB_REF_NAME#v}.tgz) that npm install -g installs from its release URL. See CHANGELOG.md for what changed."
+            --notes "Prebuilt alcuin and alcuin-mcp for Linux (x86_64 and aarch64, glibc 2.39 or later), macOS (Apple silicon) and Windows (x86_64), each archive with a SHA-256 checksum, a build provenance attestation and an SPDX SBOM (alcuin.spdx.json), and an MCP bundle (alcuin.mcpb) for Claude Desktop on Linux (x86_64 and aarch64), macOS (Apple silicon) and Windows (x86_64), and an npm launcher package (alcuin-${GITHUB_REF_NAME#v}.tgz) that npm install -g installs from its release URL. See CHANGELOG.md for what changed."
 
   # Lists the release on the MCP Registry. GitHub OIDC proves the io.github.yungSNAT namespace,
   # so no registry secret is stored. It runs after the release job, so the bundle URL resolves.
