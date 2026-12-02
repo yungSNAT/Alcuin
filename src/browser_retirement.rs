@@ -884,14 +884,30 @@ fn gemini_app_path(path: &str) -> bool {
         })
 }
 
+fn grok_conversation_id(value: &str) -> Option<String> {
+    let url = browser::https_provider_url(value, &["grok.com"])?;
+    let segments: Vec<_> = url
+        .path()
+        .trim_end_matches('/')
+        .split('/')
+        .skip(1)
+        .collect();
+    match segments.as_slice() {
+        ["c", id] if browser::stable_conversation_id(id) => Some((*id).into()),
+        _ => None,
+    }
+}
+
 fn expected_conversation_id(
     session: &Value,
     creator: &Value,
     provider: crate::browser_attempt::Provider,
 ) -> Option<String> {
-    if provider != crate::browser_attempt::Provider::Chatgpt {
-        return None;
-    }
+    let url_id = match provider {
+        crate::browser_attempt::Provider::Chatgpt => browser::conversation_id,
+        crate::browser_attempt::Provider::Grok => grok_conversation_id,
+        crate::browser_attempt::Provider::Gemini => return None,
+    };
     let runtime = &session["browser"]["runtime"];
     [
         &session["browser"]["archive"]["conversationUrl"],
@@ -899,7 +915,7 @@ fn expected_conversation_id(
     ]
     .into_iter()
     .filter_map(Value::as_str)
-    .find_map(browser::conversation_id)
+    .find_map(url_id)
     .or_else(|| {
         [
             &runtime["conversationId"],
@@ -932,11 +948,14 @@ fn matching_failed_url(
                 }
             }
         }
-        crate::browser_attempt::Provider::Grok => {
-            expected.is_none()
-                && (url == "about:blank"
-                    || browser::https_provider_url(url, &["grok.com"]).is_some())
-        }
+        crate::browser_attempt::Provider::Grok => match expected {
+            Some(expected) => grok_conversation_id(url).as_deref() == Some(expected),
+            None => {
+                url == "about:blank"
+                    || browser::https_provider_url(url, &["grok.com"])
+                        .is_some_and(|parsed| parsed.path() == "/")
+            }
+        },
         crate::browser_attempt::Provider::Gemini => {
             expected.is_none()
                 && (url == "about:blank"
@@ -3406,7 +3425,12 @@ pub(crate) mod tests {
             (
                 Provider::Grok,
                 json!({"claimed":true,"own":true,"url":"https://grok.com/c/private-1","stopExists":false}),
-                "owned",
+                "navigated",
+            ),
+            (
+                Provider::Grok,
+                json!({"claimed":true,"own":true,"url":"https://grok.com/files","stopExists":false}),
+                "navigated",
             ),
             (
                 Provider::Grok,
@@ -3538,6 +3562,88 @@ pub(crate) mod tests {
                 &json!({"browser":{"archive":{"conversationUrl":"https://chatgpt.com/c/conv-a"}}}),
                 &json!({}),
                 Provider::Grok
+            ),
+            None
+        );
+        for (observed, expected_conversation, expected) in [
+            (
+                json!({"claimed":true,"own":true,"url":"https://grok.com/c/private-1","stopExists":false}),
+                Some("private-1"),
+                "owned",
+            ),
+            (
+                json!({"claimed":true,"own":true,"url":"https://grok.com/c/private-2","stopExists":false}),
+                Some("private-1"),
+                "navigated",
+            ),
+            (
+                json!({"claimed":true,"own":true,"url":"https://grok.com/","stopExists":false}),
+                Some("private-1"),
+                "navigated",
+            ),
+            (
+                json!({"claimed":true,"own":true,"url":"about:blank","stopExists":false}),
+                Some("private-1"),
+                "navigated",
+            ),
+            (
+                json!({"claimed":true,"own":true,"url":"https://grok.com/c/bad!id","stopExists":false}),
+                Some("private-1"),
+                "navigated",
+            ),
+            (
+                json!({"claimed":true,"own":true,"url":"https://grok.com/c/private-1/extra","stopExists":false}),
+                Some("private-1"),
+                "navigated",
+            ),
+        ] {
+            assert_eq!(
+                failed_claim(&observed, Provider::Grok, expected_conversation),
+                expected,
+                "{observed} ({expected_conversation:?})"
+            );
+        }
+        assert_eq!(
+            expected_conversation_id(
+                &json!({"browser":{"runtime":{"tabUrl":"https://grok.com/c/private-1/"}}}),
+                &json!({}),
+                Provider::Grok
+            )
+            .as_deref(),
+            Some("private-1")
+        );
+        assert_eq!(
+            expected_conversation_id(
+                &json!({"browser":{"archive":{"conversationUrl":"https://grok.com/c/private-2"},"runtime":{"tabUrl":"https://grok.com/"}}}),
+                &json!({}),
+                Provider::Grok
+            )
+            .as_deref(),
+            Some("private-2")
+        );
+        assert_eq!(
+            expected_conversation_id(
+                &json!({"browser":{"runtime":{"tabUrl":"https://grok.com/","conversationId":"private-3"}}}),
+                &json!({}),
+                Provider::Grok
+            )
+            .as_deref(),
+            Some("private-3")
+        );
+        assert_eq!(
+            expected_conversation_id(
+                &json!({"browser":{"runtime":{"tabUrl":"https://grok.com/"}}}),
+                &json!({"target":{"conversationId":"private-4"}}),
+                Provider::Grok
+            )
+            .as_deref(),
+            Some("private-4")
+        );
+        assert_eq!(
+            expected_conversation_id(
+                &json!({"browser":{"archive":{"conversationUrl":"https://gemini.google.com/c/private-1"}}}),
+                &json!({"target":{"conversationId":"private-1"}}),
+                Provider::Gemini
             ),
             None
         );
@@ -4849,6 +4955,122 @@ pub(crate) mod tests {
                     "{provider:?}/{case}"
                 );
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_grok_tab_with_changed_conversation_and_unchanged_claim_stays_open() {
+        for (saved_url, live_url, expected_close) in [
+            ("https://grok.com/", "https://grok.com/c/private-1", false),
+            (
+                "https://grok.com/c/private-1",
+                "https://grok.com/c/private-2",
+                false,
+            ),
+            (
+                "https://grok.com/c/private-1",
+                "https://grok.com/c/private-1",
+                true,
+            ),
+        ] {
+            let home = tempfile::tempdir().unwrap();
+            let store = SessionStore::new(home.path().join(".oracle"));
+            let journal = TargetJournal::open(&store).unwrap();
+            let ws = "ws://127.0.0.1:9222/devtools/browser/PUBLIC-live".to_owned();
+            let endpoint = AttachmentEndpoint {
+                host: "127.0.0.1".into(),
+                port: 9222,
+                browser_ws_endpoint: ws.clone(),
+            };
+            let parent = session(&store, home.path(), "PUBLIC grok conversation consultation");
+            let allocation = Uuid::new_v4().to_string();
+            let (child, _) = failed_attempt(&store, home.path(), &parent, &ws, &allocation);
+            let mut record = journal.read(&json!(allocation)).unwrap();
+            record["creator"]["controllerPid"] = json!(u32::MAX);
+            record["nativeOwnerIdentity"]["pid"] = json!(u32::MAX);
+            atomic_json(
+                &store
+                    .home()
+                    .join("target-dispositions")
+                    .join(format!("{allocation}.json")),
+                &record,
+            )
+            .unwrap();
+            let saved_creator = record["creator"].clone();
+            store
+                .update(&child, |current| {
+                    let mut runtime = crate::sessions::merge_object(
+                        &current["browser"]["runtime"],
+                        &json!({"ownedRecoveryTarget":{"creator":saved_creator}}),
+                    );
+                    runtime["provider"] = json!("grok");
+                    runtime["tabUrl"] = json!(saved_url);
+                    Ok(Some(json!({
+                        "browser": {
+                            "provider": "grok",
+                            "attempt": {"parentId": parent, "provider": "grok"},
+                            "runtime": runtime
+                        }
+                    })))
+                })
+                .unwrap();
+            store
+                .update(&parent, |_| {
+                    Ok(Some(json!({
+                        "status": "error",
+                        "errorMessage": "PUBLIC parent error",
+                        "browser": {"consultation": {"attempts": [{"childId": child}]}}
+                    })))
+                })
+                .unwrap();
+            let claim = json!({
+                "claimed": true,
+                "own": true,
+                "url": live_url,
+                "stopExists": false,
+                "submission": null,
+                "inspection": null
+            });
+            let requests = Arc::new(Mutex::new(vec![]));
+            let (client, server) = tokio::io::duplex(262144);
+            let cdp = Cdp::from_socket(
+                WebSocketStream::from_raw_socket(client, Role::Client, None).await,
+                Duration::from_secs(1),
+            );
+            let peer = WebSocketStream::from_raw_socket(server, Role::Server, None).await;
+            let worker = tokio::spawn(serve_failed(peer, false, "page", claim, requests.clone()));
+            let mut errors = vec![];
+            close_failed_targets(
+                &store,
+                &cdp,
+                &endpoint,
+                Some(&parent),
+                Instant::now() + Duration::from_secs(5),
+                &mut errors,
+            )
+            .await
+            .unwrap();
+            cdp.disconnect_and_wait(Duration::from_secs(1))
+                .await
+                .unwrap();
+            worker.await.unwrap();
+            let requests = requests.lock().unwrap();
+            assert_eq!(
+                errors.is_empty(),
+                expected_close,
+                "{saved_url} -> {live_url}: {errors:?}"
+            );
+            assert_eq!(
+                closes(&requests).len(),
+                usize::from(expected_close),
+                "{saved_url} -> {live_url}"
+            );
+            let updated = journal.read(&json!(allocation)).unwrap();
+            assert_eq!(
+                updated["disposition"]["reason"] == "failed-run-closed",
+                expected_close,
+                "{saved_url} -> {live_url}"
+            );
         }
     }
 
