@@ -3557,6 +3557,10 @@ pub(crate) mod tests {
             )
             .is_err()
         );
+    }
+    #[test]
+    fn failed_grok_claim_binds_saved_conversation_identity() {
+        use crate::browser_attempt::Provider;
         assert_eq!(
             expected_conversation_id(
                 &json!({"browser":{"archive":{"conversationUrl":"https://chatgpt.com/c/conv-a"}}}),
