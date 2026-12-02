@@ -237,6 +237,12 @@ impl InspectionTarget {
         match (result, cleanup) {
             (Ok(snapshot), Ok(())) => Ok(snapshot),
             (Err(error), Ok(())) => Err(error),
+            (Ok(mut snapshot), Err(cleanup)) if snapshot.tab["state"] == "completed" => {
+                snapshot.cleanup_error = Some(crate::browser_retirement::cleanup_error(&format!(
+                    "Recovered observation disposition is unconfirmed: {cleanup:#}"
+                )));
+                Ok(snapshot)
+            }
             (Ok(_), Err(cleanup)) => {
                 Err(cleanup.context("Recovered observation disposition is unconfirmed"))
             }
@@ -582,7 +588,7 @@ async fn live_with_timeout(
                     let snippet: String = tab["lastAssistantSnippet"].as_str().unwrap_or_else(|| answer(&tab)).chars().take(160).collect();
                     status(&format!("[{}] state={} stop={} send={} model={} snippet={snippet}",crate::sessions::timestamp(),tab["state"].as_str().unwrap_or("unknown"),if tab["stopExists"]==true{"yes"}else{"no"},if tab["sendExists"]==true{"yes"}else{"no"},tab["currentModelLabel"].as_str().filter(|s|!s.is_empty()).unwrap_or("(unknown)")));
                 }
-                if sample.terminal { return Ok(HarvestSnapshot { endpoint:target.endpoint.clone(), tab, integrity: integrity.context("Final live observation was not persisted")? }); }
+                if sample.terminal { return Ok(HarvestSnapshot { endpoint:target.endpoint.clone(), tab, integrity: integrity.context("Final live observation was not persisted")?, cleanup_error: None }); }
             }
             let delay = match response_deadline {Some(deadline) => Duration::from_secs(2).min(remaining(deadline)?), None => Duration::from_secs(2)};
             tokio::select! {biased;_=cancel.cancelled()=>bail!("Live browser inspection cancelled"),_=tokio::time::sleep(delay)=>{}}

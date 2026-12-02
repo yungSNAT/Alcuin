@@ -448,6 +448,50 @@ impl OwnedTarget {
         self.close_preserving_browser_until(deadline, false, None)
             .await
     }
+    async fn ensure_preserved_page(&self, deadline: std::time::Instant) -> Result<()> {
+        let remaining = || {
+            let time = deadline.saturating_duration_since(std::time::Instant::now());
+            anyhow::ensure!(!time.is_zero(), "Browser preservation deadline reached");
+            Ok::<_, anyhow::Error>(time)
+        };
+        let rows = self
+            .browser
+            .call(
+                "Target.getTargets",
+                json!({}),
+                remaining()?,
+                &CancellationToken::new(),
+            )
+            .await?;
+        let rows = rows["targetInfos"]
+            .as_array()
+            .context("Browser preservation target list is incomplete")?;
+        anyhow::ensure!(
+            rows.iter()
+                .all(|row| row["targetId"].as_str().is_some_and(valid_id)),
+            "Browser preservation target list is malformed"
+        );
+        if !rows
+            .iter()
+            .any(|row| row["type"] == "page" && row["targetId"] != self.id)
+        {
+            let survivor = self
+                .browser
+                .call(
+                    "Target.createTarget",
+                    json!({"url":"about:blank"}),
+                    remaining()?,
+                    &CancellationToken::new(),
+                )
+                .await?;
+            anyhow::ensure!(
+                survivor["targetId"].as_str().is_some_and(valid_id)
+                    && survivor["targetId"] != self.id,
+                "Browser survivor page is unconfirmed"
+            );
+        }
+        Ok(())
+    }
     async fn close_preserving_browser_until(
         &mut self,
         deadline: std::time::Instant,
@@ -468,47 +512,7 @@ impl OwnedTarget {
             })
             .transpose()?;
         let result = async {
-            let remaining = || {
-                let time = deadline.saturating_duration_since(std::time::Instant::now());
-                anyhow::ensure!(!time.is_zero(), "Browser preservation deadline reached");
-                Ok::<_, anyhow::Error>(time)
-            };
-            let rows = self
-                .browser
-                .call(
-                    "Target.getTargets",
-                    json!({}),
-                    remaining()?,
-                    &CancellationToken::new(),
-                )
-                .await?;
-            let rows = rows["targetInfos"]
-                .as_array()
-                .context("Browser preservation target list is incomplete")?;
-            anyhow::ensure!(
-                rows.iter()
-                    .all(|row| row["targetId"].as_str().is_some_and(valid_id)),
-                "Browser preservation target list is malformed"
-            );
-            if !rows
-                .iter()
-                .any(|row| row["type"] == "page" && row["targetId"] != self.id)
-            {
-                let survivor = self
-                    .browser
-                    .call(
-                        "Target.createTarget",
-                        json!({"url":"about:blank"}),
-                        remaining()?,
-                        &CancellationToken::new(),
-                    )
-                    .await?;
-                anyhow::ensure!(
-                    survivor["targetId"].as_str().is_some_and(valid_id)
-                        && survivor["targetId"] != self.id,
-                    "Browser survivor page is unconfirmed"
-                );
-            }
+            self.ensure_preserved_page(deadline).await?;
             if require_blank {
                 self.require_unclaimed_blank(deadline).await?;
             }
@@ -519,12 +523,7 @@ impl OwnedTarget {
             self.close_verified_until(deadline).await
         }
         .await;
-        if let Some(lock) = last_page
-            && let Err(error) =
-                lock.release_until(std::time::Instant::now() + Duration::from_secs(5))
-        {
-            eprintln!("Last-page lock release after tab close failed: {error:#}");
-        }
+        drop(last_page);
         result?;
         self.lease
             .confirm_target_absent_before(&self.id, Some(deadline))

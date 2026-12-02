@@ -354,7 +354,7 @@ async fn close_observation_requires_scope_locks_last_page_and_revalidates() {
         .unwrap();
         let releaser = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(60));
-            held.release().unwrap();
+            drop(held);
         });
         let outcome = target.close_observation(url, Duration::from_secs(2)).await;
         releaser.join().unwrap();
@@ -413,27 +413,31 @@ async fn close_observation_releases_last_page_lock_under_contention_after_spent_
         .join("target-dispositions")
         .join(format!("last-page-{key}.lock"));
     let lock_for_peer = lock_path.clone();
-    let (holder_tx, holder_rx) = std::sync::mpsc::channel();
-    let (cdp, peer) = peer(Duration::from_secs(2), move |request| {
-        match request.method.as_str() {
-            "Target.createTarget" => Reply::Result(json!({"targetId":"PUBLIC-obs"})),
-            "Target.attachToTarget" => Reply::Result(json!({"sessionId":"PUBLIC-obs-session"})),
-            "Target.getTargets" => {
-                assert!(lock_for_peer.exists());
-                // Exhaust the 250 ms close deadline, then contend on release's recovery mutex.
-                std::thread::sleep(Duration::from_millis(300));
-                holder_tx
-                    .send(crate::storage::hold_recovery_mutex(
-                        &lock_for_peer,
-                        Duration::from_millis(300),
-                    ))
-                    .unwrap();
-                Reply::Result(json!({"targetInfos":[
-                    {"targetId":"PUBLIC-obs","type":"page"},
-                    {"targetId":"PUBLIC-survivor","type":"page"}
-                ]}))
+    let (holder_tx, mut holder_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (cdp, peer) = crate::cdp::fake::async_peer(Duration::from_secs(2), move |request| {
+        let lock_for_peer = lock_for_peer.clone();
+        let holder_tx = holder_tx.clone();
+        async move {
+            match request.method.as_str() {
+                "Target.createTarget" => Reply::Result(json!({"targetId":"PUBLIC-obs"})),
+                "Target.attachToTarget" => Reply::Result(json!({"sessionId":"PUBLIC-obs-session"})),
+                "Target.getTargets" => {
+                    assert!(lock_for_peer.exists());
+                    // Contend on release's recovery mutex while exhausting the 250 ms close deadline.
+                    holder_tx
+                        .send(crate::storage::hold_recovery_mutex(
+                            &lock_for_peer,
+                            Duration::from_millis(600),
+                        ))
+                        .unwrap();
+                    tokio::time::sleep(Duration::from_millis(300)).await;
+                    Reply::Result(json!({"targetInfos":[
+                        {"targetId":"PUBLIC-obs","type":"page"},
+                        {"targetId":"PUBLIC-survivor","type":"page"}
+                    ]}))
+                }
+                _ => Reply::ok(),
             }
-            _ => Reply::ok(),
         }
     })
     .await;
@@ -452,7 +456,7 @@ async fn close_observation_releases_last_page_lock_under_contention_after_spent_
         .close_observation(url, Duration::from_millis(250))
         .await;
     assert!(outcome.is_err(), "{outcome:?}");
-    holder_rx.recv().unwrap().join().unwrap();
+    holder_rx.recv().await.unwrap().join().unwrap();
     assert!(!lock_path.exists(), "contended last-page lock was stranded");
     cdp.disconnect_and_wait(Duration::from_secs(1))
         .await

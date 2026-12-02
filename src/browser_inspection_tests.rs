@@ -637,3 +637,63 @@ async fn an_explicit_harvest_reads_the_named_tab_and_leaves_it_open() {
         browser.methods()
     );
 }
+#[tokio::test]
+async fn harvest_preserves_a_completed_reopened_answer_when_close_fails_and_fails_an_unfinished_one()
+ {
+    const URL: &str = "https://chatgpt.com/c/public-conversation";
+    for completed in [true, false] {
+        let browser =
+            crate::cdp::fake::reopen_fail_close_browser(completed, !completed, "PUBLIC prompt")
+                .await;
+        let home = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(home.path().join(".oracle"));
+        let id = store
+            .create(
+                json!({"prompt":"PUBLIC prompt","model":"gpt-6-pro","mode":"browser"}),
+                home.path(),
+                None,
+            )
+            .unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let hash = prompt_fingerprint("PUBLIC prompt", "PUBLIC-user");
+        store.update(&id, |_| Ok(Some(json!({"mode":"browser","status":"running","browser":{"config":{"inputTimeoutMs":5000},"runtime":{
+            "chromeHost":"127.0.0.1","chromePort":browser.port,"chromeBrowserWSEndpoint":browser.browser_ws(),
+            "conversationId":"public-conversation","tabUrl":URL,
+            "submittedPromptHash":hash,"submittedPromptHashFormat":"original-source-v1"}}})))).unwrap();
+        let options = InspectionOptions {
+            reference: None,
+            recover: true,
+            close_recovered: true,
+            ..Default::default()
+        };
+        let result = harvest(
+            &store,
+            &id,
+            &options,
+            &Environment::new(),
+            &CancellationToken::new(),
+        )
+        .await;
+        if completed {
+            let snapshot = result.unwrap();
+            assert_eq!(snapshot.tab["state"], "completed");
+            assert_eq!(
+                snapshot.tab["lastAssistantMarkdown"],
+                "PUBLIC completed answer"
+            );
+            let error = snapshot.cleanup_error.expect("cleanup failure recorded");
+            assert!(
+                error.contains("Recovered observation disposition is unconfirmed"),
+                "{error}"
+            );
+        } else {
+            let error = format!("{:#}", result.unwrap_err());
+            assert!(
+                error.contains("Recovered observation disposition is unconfirmed"),
+                "{error}"
+            );
+        }
+    }
+}

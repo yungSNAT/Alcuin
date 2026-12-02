@@ -2924,3 +2924,168 @@ async fn failed_api_runs_log_the_reference_error_line_once() {
         }
     }
 }
+fn reopen_eval_reply(navigated: bool, request: &Value) -> Value {
+    const URL: &str = "https://chatgpt.com/c/public-conversation";
+    let url = if navigated { URL } else { "about:blank" };
+    if request["params"]["expression"]
+        .as_str()
+        .is_some_and(|s| s.contains("alcuin-dom:observation-handover"))
+    {
+        return json!({"result":{"value":{"url":url,"unclaimed":true}}});
+    }
+    json!({"result":{"value":{
+        "url":URL,"assistantCount":1,"assistantFollowsLatestUser":true,
+        "lastAssistantText":"PUBLIC completed answer","assistantSnapshot":{"text":"PUBLIC completed answer"},
+        "lastUserText":"PUBLIC prompt","lastUserOriginalSourceText":"PUBLIC prompt",
+        "lastUserOriginalSourceMessageId":"PUBLIC-user","promptReady":true,
+        "stopExists":false,"completionVisible":true
+    }}})
+}
+fn reopen_close_fail_reply(
+    request: &Value,
+    created: &std::sync::atomic::AtomicBool,
+    navigated: &std::sync::atomic::AtomicBool,
+    close_calls: &std::sync::atomic::AtomicUsize,
+) -> Value {
+    use std::sync::atomic::Ordering;
+    const URL: &str = "https://chatgpt.com/c/public-conversation";
+    let nav = navigated.load(Ordering::SeqCst);
+    let url = if nav { URL } else { "about:blank" };
+    let result = match request["method"].as_str().unwrap_or("") {
+        "Target.getTargets" => {
+            let mut infos = vec![json!({"targetId":"FOREIGN-PUBLIC","type":"page"})];
+            if created.load(Ordering::SeqCst) {
+                infos.push(json!({"targetId":"REOPEN-PUBLIC","type":"page","url":url}));
+            }
+            json!({"targetInfos":infos})
+        }
+        "Target.createTarget" => {
+            created.store(true, Ordering::SeqCst);
+            json!({"targetId":"REOPEN-PUBLIC"})
+        }
+        "Target.attachToTarget" => json!({"sessionId":"REOPEN-SESSION"}),
+        "Page.navigate" => {
+            navigated.store(true, Ordering::SeqCst);
+            json!({})
+        }
+        "Target.getTargetInfo" => {
+            json!({"targetInfo":{"targetId":"REOPEN-PUBLIC","type":"page","url":url}})
+        }
+        "Runtime.evaluate" => reopen_eval_reply(nav, request),
+        "Target.closeTarget" => {
+            close_calls.fetch_add(1, Ordering::SeqCst);
+            return json!({"id":request["id"],"error":{"message":"PUBLIC close refused"}});
+        }
+        _ => json!({}),
+    };
+    json!({"id":request["id"],"result":result})
+}
+async fn spawn_reopen_close_fail_server() -> (
+    u16,
+    std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    tokio::task::JoinHandle<()>,
+) {
+    use futures_util::{SinkExt, StreamExt};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize},
+    };
+    use tokio_tungstenite::tungstenite::Message;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (created, navigated, close_calls) = (
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(AtomicUsize::new(0)),
+    );
+    let (c, n, cc) = (created.clone(), navigated.clone(), close_calls.clone());
+    let server = tokio::spawn(async move {
+        while let Ok((socket, _)) = listener.accept().await {
+            let (c, n, cc) = (c.clone(), n.clone(), cc.clone());
+            tokio::spawn(async move {
+                let mut peer = tokio_tungstenite::accept_async(socket).await.unwrap();
+                while let Some(Ok(Message::Text(frame))) = peer.next().await {
+                    let req: Value = serde_json::from_str(&frame).unwrap();
+                    let reply = reopen_close_fail_reply(&req, &c, &n, &cc);
+                    if peer
+                        .send(Message::Text(reply.to_string().into()))
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+    (port, close_calls, server)
+}
+async fn run_isolated_harvest_cli(
+    directory: &std::path::Path,
+    id: &str,
+    out: &std::path::Path,
+) -> std::process::Output {
+    let (dir, session, out_arg) = (directory.to_owned(), id.to_owned(), out.to_owned());
+    tokio::task::spawn_blocking(move || {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_alcuin"));
+        command
+            .env_clear()
+            .envs(std::env::var_os("LLVM_PROFILE_FILE").map(|v| ("LLVM_PROFILE_FILE", v)))
+            .env("ORACLE_DISABLE_NOTIFICATIONS", "1")
+            .env("HOME", &dir)
+            .env("USERPROFILE", &dir)
+            .env("ORACLE_HOME_DIR", &dir)
+            .env("LOCALAPPDATA", dir.join("AppData/Local"))
+            .current_dir(&dir)
+            .args(["session", &session, "--harvest", "--write-output"])
+            .arg(&out_arg);
+        if let Ok(root) = std::env::var("SystemRoot") {
+            command.env("SystemRoot", root);
+        }
+        command.output().unwrap()
+    })
+    .await
+    .unwrap()
+}
+#[tokio::test]
+async fn inspection_cli_harvest_writes_completed_reopened_answer_and_reports_close_failure() {
+    use std::sync::atomic::Ordering;
+    let home = tempfile::tempdir().unwrap();
+    fs::create_dir_all(home.path().join("AppData/Local")).unwrap();
+    let store = SessionStore::new(home.path());
+    let id = store
+        .create(
+            json!({"prompt":"PUBLIC prompt","model":"gpt-6-pro","engine":"browser"}),
+            home.path(),
+            None,
+        )
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let (port, close_calls, server) = spawn_reopen_close_fail_server().await;
+    let endpoint = format!("ws://127.0.0.1:{port}/devtools/browser/PUBLIC-reopen");
+    let hash = alcuin::browser::prompt_fingerprint("PUBLIC prompt", "PUBLIC-user");
+    store.update(&id, |_| Ok(Some(json!({"status":"running","mode":"browser","browser":{"config":{"inputTimeoutMs":5000},"runtime":{
+        "chromeHost":"127.0.0.1","chromePort":port,"chromeBrowserWSEndpoint":endpoint,
+        "conversationId":"public-conversation","tabUrl":"https://chatgpt.com/c/public-conversation",
+        "submittedPromptHash":hash,"submittedPromptHashFormat":"original-source-v1"}}})))).unwrap();
+    let out_path = home.path().join("PUBLIC-recovered-answer.md");
+    let output = run_isolated_harvest_cli(home.path(), &id, &out_path).await;
+    server.abort();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert_eq!(
+        fs::read_to_string(&out_path).unwrap(),
+        "PUBLIC completed answer"
+    );
+    assert!(
+        stderr.contains("Recovered answer saved; browser cleanup is incomplete:"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("Recovered observation disposition is unconfirmed"),
+        "{stderr}"
+    );
+    assert_eq!(close_calls.load(Ordering::SeqCst), 1);
+}

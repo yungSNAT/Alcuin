@@ -3603,6 +3603,7 @@ async fn assert_child_refuses_direct_recovery(
             explicit_target: false,
             previous_harvest_conversation_id: None,
         },
+        cleanup_error: None,
     };
     assert!(
         crate::browser_historical::complete_owned(store, child_id, &direct_snapshot, cancel)
@@ -5543,11 +5544,12 @@ async fn a_read_pending_at_the_deadline_still_ends_on_lost_privacy() {
                 .unwrap();
         }
     };
+    let budget = recovery_limits();
     super::read_recovery::TEST_BEFORE_OBSERVATION_READ.set(Some(Box::new(version(0))));
     super::read_recovery::TEST_DURING_OBSERVATION_READ.set(Some(Box::new(version(1))));
     super::read_recovery::TEST_OBSERVATION_READ_DELAY
-        .set(limits().commit + Duration::from_millis(500));
-    let error = run(&f).await.unwrap_err();
+        .set(budget.commit + Duration::from_millis(500));
+    let error = run_within(&f, &budget).await.unwrap_err();
     assert!(
         error
             .downcast_ref::<crate::browser_provider::Failure>()

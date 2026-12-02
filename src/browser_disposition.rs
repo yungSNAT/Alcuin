@@ -157,8 +157,8 @@ pub(crate) fn creator_is_current(record: &Value) -> bool {
 /// Same per-target cap and minimum slice as failed-run retirement (`browser_retirement.rs`).
 const PENDING_TARGET_BUDGET: Duration = Duration::from_secs(2);
 const PENDING_TARGET_MINIMUM: Duration = Duration::from_millis(250);
-/// Browsers whose failed-run sweep progress is kept; each row is under 150 bytes.
-const FAILED_SWEEP_CURSORS: usize = 16;
+/// Browsers whose per-browser sweep progress is kept; each row is under 150 bytes.
+const SWEEP_CURSORS: usize = 16;
 /// A saved `{"after":name}` cursor, or empty when it is missing or invalid.
 fn read_cursor(path: &Path) -> String {
     read_bounded_json(path)
@@ -585,6 +585,7 @@ impl TargetJournal {
         &self,
         named: &[String],
         named_deadline: Instant,
+        cursor_key: &str,
         mut retire: F,
         mut release: R,
     ) -> Result<Vec<Value>>
@@ -594,7 +595,7 @@ impl TargetJournal {
         R: FnMut(&Value, &Value, Instant) -> Result<()>,
     {
         let mut results = self
-            .reconcile_named(named, named_deadline, &mut retire, &mut release)
+            .reconcile_named(named, named_deadline, cursor_key, &mut retire, &mut release)
             .await;
         results.extend(
             self.reconcile_until_skipping(
@@ -622,6 +623,30 @@ impl TargetJournal {
         self.reconcile_until_skipping(deadline, &[], retire, release)
             .await
     }
+    fn next_reconcile_candidate(
+        entry: std::io::Result<fs::DirEntry>,
+        cursor: &str,
+        reached: &mut bool,
+        skip: &[String],
+    ) -> Result<Option<String>> {
+        let entry = entry?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        // std documents DirEntry::file_type as free (no extra system call) on Windows and most Unix.
+        let is_file = entry.file_type()?.is_file(); // NOSONAR: rust:S7493 does not apply
+        if !is_file || !record_file(&name) {
+            return Ok(None);
+        }
+        if !*reached {
+            if name == cursor {
+                *reached = true;
+            }
+            return Ok(None);
+        }
+        if skip.iter().any(|id| id == &name[..36]) {
+            return Ok(None);
+        }
+        Ok(Some(name))
+    }
     async fn reconcile_until_skipping<F, Fut, R>(
         &self,
         deadline: Instant,
@@ -646,22 +671,10 @@ impl TargetJournal {
             if checked >= 4 || Instant::now() >= deadline {
                 break;
             }
-            let entry = entry?;
-            let name = entry.file_name().to_string_lossy().into_owned();
-            // std documents DirEntry::file_type as free (no extra system call) on Windows and most Unix.
-            let is_file = entry.file_type()?.is_file(); // NOSONAR: rust:S7493 does not apply
-            if !is_file || !record_file(&name) {
+            let Some(name) = Self::next_reconcile_candidate(entry, &cursor, &mut reached, skip)?
+            else {
                 continue;
-            }
-            if !reached {
-                if name == cursor {
-                    reached = true;
-                }
-                continue;
-            }
-            if skip.iter().any(|id| id == &name[..36]) {
-                continue;
-            }
+            };
             last = name.clone();
             self.directory.require_matches(&self.path)?;
             if atomic_json_until(&cursor_path, &json!({"after":last}), deadline).is_err() {
@@ -680,16 +693,18 @@ impl TargetJournal {
         }
         Ok(results)
     }
-    /// Reconciles the named allocations, bounded per tab and rotating past the last tried
-    /// allocation so one stalled tab cannot starve later ones. The cursor scan checks 4
-    /// records a call, so it reaches a given record once in a quarter of the journal's size in
-    /// calls: 1,350 runs for the 5,401 records one machine held on 22 November 2026. A caller
-    /// that knows which records still matter, such as those of tabs a browser still shows,
-    /// names them here. Each gets the scan's own eligibility and authority checks.
+    /// Reconciles the named allocations for the browser `cursor_key` identifies, bounded per
+    /// tab and rotating past that browser's last tried allocation so one stalled tab cannot
+    /// starve later ones. The cursor scan checks 4 records a call, so it reaches a given record
+    /// once in a quarter of the journal's size in calls: 1,350 runs for the 5,401 records one
+    /// machine held on 22 November 2026. A caller that knows which records still matter, such as
+    /// those of tabs a browser still shows, names them here. Each gets the scan's own
+    /// eligibility and authority checks.
     pub(crate) async fn reconcile_named<F, Fut, R>(
         &self,
         allocations: &[String],
         deadline: Instant,
+        cursor_key: &str,
         mut retire: F,
         mut release: R,
     ) -> Vec<Value>
@@ -698,8 +713,7 @@ impl TargetJournal {
         Fut: Future<Output = Result<(String, String)>>,
         R: FnMut(&Value, &Value, Instant) -> Result<()>,
     {
-        let cursor_path = self.path.join("reconcile-named-cursor.json");
-        let cursor = read_cursor(&cursor_path);
+        let cursor = self.sweep_cursor("reconcile-named-cursor", cursor_key);
         let mut candidates = allocations.to_vec();
         candidates.sort();
         candidates.dedup();
@@ -718,7 +732,7 @@ impl TargetJournal {
                 self.reconcile_record(
                     &allocation,
                     budget,
-                    Some(&cursor_path),
+                    Some(cursor_key),
                     &mut retire,
                     &mut release,
                 )
@@ -734,7 +748,7 @@ impl TargetJournal {
         &self,
         allocation: &str,
         deadline: Instant,
-        cursor_path: Option<&Path>,
+        named_cursor_key: Option<&str>,
         retire: &mut F,
         release: &mut R,
     ) -> Option<Value>
@@ -759,10 +773,14 @@ impl TargetJournal {
         {
             return None;
         }
-        if let Some(cursor_path) = cursor_path
-            && self.directory.require_matches(&self.path).is_ok()
-        {
-            let _ = atomic_json_until(cursor_path, &json!({"after":allocation}), deadline);
+        if let Some(key) = named_cursor_key {
+            let _ = self.write_sweep_cursor(
+                "reconcile-named-cursor",
+                key,
+                allocation,
+                deadline,
+                &|| {},
+            );
         }
         let disposed = self
             .retire_record_until(&creator, deadline, |record| retire(record, deadline))
@@ -775,15 +793,7 @@ impl TargetJournal {
     }
     /// The allocation the failed-run backstop last tried on the browser `key` identifies.
     pub(crate) fn failed_sweep_cursor(&self, key: &str) -> String {
-        read_bounded_json(&self.path.join("failed-sweep-cursor.json"))
-            .and_then(|saved| {
-                saved["cursors"].as_array().and_then(|rows| {
-                    rows.iter()
-                        .find(|row| row["key"] == key)
-                        .and_then(|row| row["after"].as_str().map(str::to_owned))
-                })
-            })
-            .unwrap_or_default()
+        self.sweep_cursor("failed-sweep-cursor", key)
     }
     /// Keeps one cursor per browser, most recent last, bounded to the newest few browsers.
     pub(crate) fn set_failed_sweep_cursor(
@@ -794,8 +804,6 @@ impl TargetJournal {
     ) -> Result<()> {
         self.write_failed_sweep_cursor(key, id, deadline, &|| {})
     }
-    /// Sweeps of different browsers share the file: the read-modify-write holds its lock.
-    /// A busy lock skips this write rather than delay the sweep.
     fn write_failed_sweep_cursor(
         &self,
         key: &str,
@@ -803,30 +811,53 @@ impl TargetJournal {
         deadline: Instant,
         after_read: &dyn Fn(),
     ) -> Result<()> {
+        self.write_sweep_cursor("failed-sweep-cursor", key, id, deadline, after_read)
+    }
+    fn sweep_cursor(&self, name: &str, key: &str) -> String {
+        read_bounded_json(&self.path.join(format!("{name}.json")))
+            .and_then(|saved| {
+                saved["cursors"].as_array().and_then(|rows| {
+                    rows.iter()
+                        .find(|row| row["key"] == key)
+                        .and_then(|row| row["after"].as_str().map(str::to_owned))
+                })
+            })
+            .unwrap_or_default()
+    }
+    /// Sweeps of different browsers share `{name}.json`: the read-modify-write holds its lock.
+    /// A busy lock skips this write rather than delay the sweep.
+    fn write_sweep_cursor(
+        &self,
+        name: &str,
+        key: &str,
+        id: &str,
+        deadline: Instant,
+        after_read: &dyn Fn(),
+    ) -> Result<()> {
         ensure!(
             digest(&json!(key)) && uuid(&json!(id)),
-            "Invalid failed-run sweep cursor"
+            "Invalid sweep cursor"
         );
         self.directory.require_matches(&self.path)?;
         let lock = DirectoryLock::acquire_until(
-            &self.path.join("failed-sweep-cursor.lock"),
+            &self.path.join(format!("{name}.lock")),
             deadline.min(Instant::now() + Duration::from_millis(250)),
         )
-        .context("Failed-run sweep cursor is busy")?;
-        let path = self.path.join("failed-sweep-cursor.json");
+        .context("Sweep cursor is busy")?;
+        let path = self.path.join(format!("{name}.json"));
         let mut rows = read_bounded_json(&path)
             .and_then(|saved| saved["cursors"].as_array().cloned())
             .unwrap_or_default();
         after_read();
         rows.retain(|row| row["key"] != key && digest(&row["key"]) && uuid(&row["after"]));
         rows.push(json!({"key":key,"after":id}));
-        let excess = rows.len().saturating_sub(FAILED_SWEEP_CURSORS);
+        let excess = rows.len().saturating_sub(SWEEP_CURSORS);
         rows.drain(..excess);
         let written = atomic_json_until(&path, &json!({"version":1,"cursors":rows}), deadline);
         // The lock's own deadline is the 250 ms acquisition cap, often spent by now: release
         // within the write's deadline so a contended recovery mutex is waited for.
         if let Err(error) = lock.release_until(deadline) {
-            eprintln!("Failed-run sweep cursor lock release remains pending: {error:#}");
+            eprintln!("Sweep cursor lock release remains pending: {error:#}");
         }
         written
     }
@@ -883,15 +914,15 @@ impl TargetJournal {
         let reason = match closed {
             Ok(reason) => reason,
             Err(error) => {
-                if let Err(release) = lock.release() {
+                if let Err(release) = lock.release_until(Instant::now() + Duration::from_secs(5)) {
                     eprintln!("Target record lock release remains pending: {release:#}");
                 }
                 return Err(error);
             }
         };
         record["disposition"] = disposition(creator, "retired", &reason, "confirmed-absent");
-        let saved = self.save_until(&record, deadline)?;
-        lock.release()?;
+        let saved = self.save(&record)?;
+        lock.release_until(Instant::now() + Duration::from_secs(5))?;
         Ok(Some(saved["disposition"].clone()))
     }
     pub fn commit(&self, creator: &Value, commit: &Value) -> Result<Value> {
@@ -1591,6 +1622,17 @@ mod tests {
             journal.failed_sweep_cursor(&key),
             "00000000-0000-4000-8000-000000000001"
         );
+        journal
+            .write_failed_sweep_cursor(
+                &key,
+                "00000000-0000-4000-8000-000000000002",
+                Instant::now() + Duration::from_secs(5),
+                &|| {
+                    let _ = fs::remove_file(lock.join("owner.json"));
+                },
+            )
+            .unwrap();
+        assert!(lock.exists());
     }
     #[test]
     fn concurrent_failed_sweep_cursor_writes_keep_both_browsers() {
@@ -1609,9 +1651,9 @@ mod tests {
                         "00000000-0000-4000-8000-000000000001",
                         Instant::now() + Duration::from_secs(5),
                         &|| {
-                            // The other writer starts now; hold the read state briefly.
+                            // The other writer starts now; hold past the 250 ms cap so the retry runs.
                             read.wait();
-                            std::thread::sleep(Duration::from_millis(100));
+                            std::thread::sleep(Duration::from_millis(350));
                         },
                     )
                     .unwrap();
@@ -1626,7 +1668,7 @@ mod tests {
         })
         .find(|written| {
             !written.as_ref().is_err_and(|error| {
-                error.to_string() == "Failed-run sweep cursor is busy" && Instant::now() < deadline
+                error.to_string() == "Sweep cursor is busy" && Instant::now() < deadline
             })
         })
         .unwrap()
@@ -2524,11 +2566,12 @@ mod tests {
             journal.read(&json!(id)).unwrap()["disposition"]["decision"],
             "retired"
         );
+        let browser_a = sha256(b"PUBLIC-browser-a");
         // A deadline already reached names nothing.
         let named = [id.clone()];
         assert!(
             journal
-                .reconcile_named(&named, Instant::now(), retire, release)
+                .reconcile_named(&named, Instant::now(), &browser_a, retire, release)
                 .await
                 .is_empty()
         );
@@ -2545,6 +2588,7 @@ mod tests {
             .reconcile_named(
                 &named,
                 Instant::now() + Duration::from_secs(5),
+                &browser_a,
                 retire,
                 release,
             )
@@ -2577,9 +2621,10 @@ mod tests {
             releases.set(releases.get() + 1);
             Ok(())
         };
+        let browser_a = sha256(b"PUBLIC-browser-a");
         let deadline = || Instant::now() + Duration::from_secs(5);
         let results = journal
-            .reconcile_named(&named, deadline(), retire, release)
+            .reconcile_named(&named, deadline(), &browser_a, retire, release)
             .await;
         assert!(results.is_empty());
         assert_eq!((closes.get(), releases.get()), (0, 0));
@@ -2589,7 +2634,7 @@ mod tests {
         let _ = child.wait();
         abandoned(&journal, &record["creator"]);
         let results = journal
-            .reconcile_named(&named, deadline(), retire, release)
+            .reconcile_named(&named, deadline(), &browser_a, retire, release)
             .await;
         assert_eq!(results.len(), 1);
         assert_eq!((closes.get(), releases.get()), (1, 1));
@@ -2620,12 +2665,14 @@ mod tests {
             }
             Ok(("confirmed-absent".to_owned(), "PUBLIC closed".to_owned()))
         };
+        let (browser_a, browser_b) = (sha256(b"PUBLIC-browser-a"), sha256(b"PUBLIC-browser-b"));
         // Within a 5 s sweep, stalling on a1 is capped at PENDING_TARGET_BUDGET (2 s), so a2 still retires.
         let started = Instant::now();
         let results = journal
             .reconcile_named(
                 &[a2.clone(), a1.clone()],
                 Instant::now() + Duration::from_secs(5),
+                &browser_a,
                 |record, _| {
                     let id = record["creator"]["allocationId"]
                         .as_str()
@@ -2663,6 +2710,7 @@ mod tests {
                 .reconcile_named(
                     &[a1.clone(), a2.clone(), a3.clone()],
                     Instant::now() + Duration::from_millis(600),
+                    &browser_a,
                     move |record, _| {
                         let id = record["creator"]["allocationId"]
                             .as_str()
@@ -2687,13 +2735,35 @@ mod tests {
             journal.read(&json!(a3)).unwrap()["disposition"]["decision"],
             "retired"
         );
-        // Even if the cursor record (a3) is absent in a later pass, a4 (> a3) runs before stalled a1.
+        // Browser B keeps its own cursor, so running B does not reset A's cursor past a3.
+        let b1 = make_record("ffffffff-ffff-4fff-8fff-ffffffffffff");
+        let order_b = std::sync::Arc::new(std::sync::Mutex::new(vec![]));
+        let order_b_ref = order_b.clone();
+        journal
+            .reconcile_named(
+                std::slice::from_ref(&b1),
+                Instant::now() + Duration::from_secs(2),
+                &browser_b,
+                move |record, _| {
+                    let id = record["creator"]["allocationId"]
+                        .as_str()
+                        .unwrap()
+                        .to_owned();
+                    order_b_ref.lock().unwrap().push(id);
+                    async { Ok(("confirmed-absent".to_owned(), "PUBLIC closed".to_owned())) }
+                },
+                |_, _, _| Ok(()),
+            )
+            .await;
+        assert_eq!(*order_b.lock().unwrap(), vec![b1]);
+        // Even if the cursor record (a3) is absent in a later pass, a4 (> a3) runs before stalled a1 on A.
         let order = std::sync::Arc::new(std::sync::Mutex::new(vec![]));
         let order_ref = order.clone();
         journal
             .reconcile_named(
                 &[a1.clone(), a4.clone()],
                 Instant::now() + Duration::from_secs(2),
+                &browser_a,
                 move |record, _| {
                     let id = record["creator"]["allocationId"]
                         .as_str()

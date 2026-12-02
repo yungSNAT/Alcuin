@@ -41,6 +41,72 @@ pub(crate) async fn reconcile_after_run(
 ) -> Result<()> {
     reconcile_with_disposal(store, browser, endpoint, true).await
 }
+fn endpoint_cursor_key(endpoint: &AttachmentEndpoint) -> String {
+    sha256(
+        format!(
+            "{}\n{}\n{}",
+            browser::normalise_host(&endpoint.host),
+            endpoint.port,
+            endpoint.browser_ws_endpoint
+        )
+        .as_bytes(),
+    )
+}
+fn release_reconciled(
+    store: &SessionStore,
+    journal: &TargetJournal,
+    creator: &Value,
+    disposed: &Value,
+    deadline: Instant,
+) -> Result<()> {
+    if !creator["lease"].is_object()
+        || disposed["decision"] != "retired"
+        || disposed["absence"] != "confirmed-absent"
+    {
+        return Ok(());
+    }
+    let path = creator["lease"]["profileDir"]
+        .as_str()
+        .context("Creator profile is missing")?;
+    let own = journal.is_current_completed_owner(&journal.read(&creator["allocationId"])?);
+    let registry = ProfileRegistry::open_existing(Path::new(path))?;
+    registry.release_disposed(journal, creator, disposed, deadline, own)?;
+    settle_unused_authentication(store, journal, creator, disposed, deadline)?;
+    crate::browser_runner::settle_completed_retirement(store, journal, creator, disposed, deadline)
+}
+async fn settle_disposed_browsers(
+    store: &SessionStore,
+    journal: &TargetJournal,
+    endpoint: &AttachmentEndpoint,
+    disposed: &[Value],
+    dispose_current_endpoint: bool,
+) {
+    for result in disposed {
+        let Ok(record) = journal.read(&result["allocationId"]) else {
+            continue;
+        };
+        let Some(id) = record["creator"]["sessionId"].as_str() else {
+            continue;
+        };
+        let Ok(saved) = store.stored_for_update(id) else {
+            continue;
+        };
+        // This connection is about to request admission. Do not retire its browser
+        // underneath that new run; a completed recovery settles the same endpoint.
+        let current = |owner: &str| {
+            saved["browser"]["runtime"][owner]["endpoint"]["browserWsEndpoint"]
+                == endpoint.browser_ws_endpoint
+        };
+        if dispose_current_endpoint || !current("freshProfileOwner") {
+            crate::browser_runner::settle_saved_fresh(store, id).await;
+        }
+        // A persistent owner whose first idle attempt missed is retried here too,
+        // once and without the exit grace: a run may be waiting on this reconcile.
+        if dispose_current_endpoint || !current("persistentBrowserOwner") {
+            crate::browser_runner::settle_saved_idle_now(store, id).await;
+        }
+    }
+}
 async fn reconcile_with_disposal(
     store: &SessionStore,
     browser: &Cdp,
@@ -60,10 +126,12 @@ async fn reconcile_with_disposal(
             vec![]
         }
     };
+    let cursor_key = endpoint_cursor_key(endpoint);
     let disposed = journal
         .reconcile_named_first(
             &pending,
             pending_deadline,
+            &cursor_key,
             |record, deadline| {
                 let own_completed = journal.is_current_completed_owner(&record);
                 Box::pin(retire(
@@ -79,54 +147,18 @@ async fn reconcile_with_disposal(
                 ))
             },
             |creator, disposed, deadline| {
-                if !creator["lease"].is_object()
-                    || disposed["decision"] != "retired"
-                    || disposed["absence"] != "confirmed-absent"
-                {
-                    return Ok(());
-                }
-                let path = creator["lease"]["profileDir"]
-                    .as_str()
-                    .context("Creator profile is missing")?;
-                ProfileRegistry::open_existing(Path::new(path))?.release_disposed(
-                    &journal,
-                    creator,
-                    disposed,
-                    deadline,
-                    journal.is_current_completed_owner(&journal.read(&creator["allocationId"])?),
-                )?;
-                settle_unused_authentication(store, &journal, creator, disposed, deadline)?;
-                crate::browser_runner::settle_completed_retirement(
-                    store, &journal, creator, disposed, deadline,
-                )?;
-                Ok(())
+                release_reconciled(store, &journal, creator, disposed, deadline)
             },
         )
         .await?;
-    for result in disposed {
-        let Ok(record) = journal.read(&result["allocationId"]) else {
-            continue;
-        };
-        if let Some(id) = record["creator"]["sessionId"].as_str() {
-            let Ok(saved) = store.stored_for_update(id) else {
-                continue;
-            };
-            // This connection is about to request admission. Do not retire its browser
-            // underneath that new run; a completed recovery settles the same endpoint.
-            let current = |owner: &str| {
-                saved["browser"]["runtime"][owner]["endpoint"]["browserWsEndpoint"]
-                    == endpoint.browser_ws_endpoint
-            };
-            if dispose_current_endpoint || !current("freshProfileOwner") {
-                crate::browser_runner::settle_saved_fresh(store, id).await;
-            }
-            // A persistent owner whose first idle attempt missed is retried here too,
-            // once and without the exit grace: a run may be waiting on this reconcile.
-            if dispose_current_endpoint || !current("persistentBrowserOwner") {
-                crate::browser_runner::settle_saved_idle_now(store, id).await;
-            }
-        }
-    }
+    settle_disposed_browsers(
+        store,
+        &journal,
+        endpoint,
+        &disposed,
+        dispose_current_endpoint,
+    )
+    .await;
     // Backstop for failed workers that exited before closing their own tabs.
     let mut errors = vec![];
     if let Err(error) = close_failed_targets(
@@ -292,6 +324,19 @@ fn restarted(target: &Value, endpoint: &AttachmentEndpoint, browser: &Cdp) -> bo
         && target["port"] == endpoint.port
 }
 
+/// Releases a browser's last-page lock with a fresh 5 s grace even when cancelled or dropped.
+pub(crate) struct LastPageLock(Option<DirectoryLock>);
+
+impl Drop for LastPageLock {
+    fn drop(&mut self) {
+        if let Some(lock) = self.0.take()
+            && let Err(error) = lock.release_until(Instant::now() + Duration::from_secs(5))
+        {
+            eprintln!("Last-page lock release remains pending: {error:#}");
+        }
+    }
+}
+
 /// Serialises one browser's surviving-page check and close across processes: two closes
 /// that each counted the other's tab as the survivor would leave the browser no page.
 /// A port serves one browser at a time, so the host and port name the browser.
@@ -300,15 +345,16 @@ pub(crate) fn last_page_lock_for_home(
     host: &str,
     port: u16,
     deadline: Instant,
-) -> Result<DirectoryLock> {
+) -> Result<LastPageLock> {
     let key = sha256(format!("{}\n{port}", browser::normalise_host(host)).as_bytes());
-    DirectoryLock::acquire_until(
+    let lock = DirectoryLock::acquire_until(
         &home
             .join("target-dispositions")
             .join(format!("last-page-{key}.lock")),
         deadline,
     )
-    .context("Another tab close on this browser is still checking its last page")
+    .context("Another tab close on this browser is still checking its last page")?;
+    Ok(LastPageLock(Some(lock)))
 }
 
 fn last_page_lock(
@@ -316,7 +362,7 @@ fn last_page_lock(
     host: &str,
     port: u16,
     deadline: Instant,
-) -> Result<DirectoryLock> {
+) -> Result<LastPageLock> {
     last_page_lock_for_home(store.home(), host, port, deadline)
 }
 
@@ -516,17 +562,7 @@ pub(crate) async fn close_failed_targets(
     let records = failed_records(store, &journal, consultation, deadline)?;
     let mut candidates = failed_candidates(store, &records, Some(endpoint), consultation, deadline);
     // The backstop sweeps one browser at a time, so each browser keeps its own progress.
-    let cursor_key = sha256(
-        format!(
-            "{}
-{}
-{}",
-            browser::normalise_host(&endpoint.host),
-            endpoint.port,
-            endpoint.browser_ws_endpoint
-        )
-        .as_bytes(),
-    );
+    let cursor_key = endpoint_cursor_key(endpoint);
     if consultation.is_none() {
         let cursor = journal.failed_sweep_cursor(&cursor_key);
         let start = candidates
@@ -788,7 +824,7 @@ async fn close_failed(
     }
     .await;
     for lock in [Some(lock), parent_lock].into_iter().flatten() {
-        if let Err(error) = lock.release() {
+        if let Err(error) = lock.release_until(Instant::now() + Duration::from_secs(5)) {
             eprintln!("Failed-run recovery lock release remains pending: {error:#}");
         }
     }
@@ -978,27 +1014,66 @@ async fn require_failed_claim(
     );
     Ok(())
 }
-/// Closes exactly the record's target, preserving the browser's final page.
-async fn close_exact(
+async fn ensure_surviving_page(
+    browser: &Cdp,
+    rows: &[Value],
+    closing_id: &str,
+    deadline: Instant,
+) -> Result<()> {
+    if rows
+        .iter()
+        .any(|row| row["type"] == "page" && row["targetId"] != closing_id)
+    {
+        return Ok(());
+    }
+    let replacement = browser
+        .call(
+            "Target.createTarget",
+            json!({"url":"about:blank"}),
+            remaining(deadline)?,
+            &CancellationToken::new(),
+        )
+        .await?;
+    ensure!(
+        replacement["targetId"]
+            .as_str()
+            .is_some_and(crate::browser_target::valid_id)
+            && replacement["targetId"] != closing_id,
+        "Unable to preserve the browser's final page"
+    );
+    Ok(())
+}
+async fn close_and_await_absence(browser: &Cdp, id: &str, deadline: Instant) -> Result<String> {
+    let _ = browser
+        .close_owned_target(id, remaining(deadline)?, &CancellationToken::new())
+        .await;
+    loop {
+        if targets(browser, deadline)
+            .await?
+            .iter()
+            .all(|row| row["targetId"] != id)
+        {
+            return Ok("failed-run-closed".into());
+        }
+        tokio::time::sleep(Duration::from_millis(25).min(remaining(deadline)?)).await;
+    }
+}
+async fn attach_owned_failed_page(
     store: &SessionStore,
     browser: &Cdp,
-    record: &Value,
+    creator: &Value,
     provider: crate::browser_attempt::Provider,
     expected_conversation: Option<&str>,
-    deadline: Instant,
+    operation_deadline: Instant,
     allow_current_owner: bool,
-) -> Result<String> {
-    let operation_deadline = deadline
-        .checked_sub(Duration::from_millis(100))
-        .context("Target disposition deadline reached")?;
-    let creator = &record["creator"];
+) -> Result<Option<(String, Cdp)>> {
     let id = creator["target"]["targetId"]
         .as_str()
         .context("Creator target is missing")?;
     let rows = targets(browser, operation_deadline).await?;
     require_controllers(store, creator, operation_deadline, allow_current_owner)?;
     let Some(row) = rows.iter().find(|row| row["targetId"] == id) else {
-        return Ok("failed-run-already-absent".into());
+        return Ok(None);
     };
     // Live ownership witness: the exact page still carries the run's own claim. A tab
     // that never received one (the run failed before the provider loaded) is kept, because
@@ -1022,7 +1097,36 @@ async fn close_exact(
         operation_deadline,
     )
     .await?;
-    let last_page = last_page_lock(
+    Ok(Some((id.to_owned(), page)))
+}
+/// Closes exactly the record's target, preserving the browser's final page.
+async fn close_exact(
+    store: &SessionStore,
+    browser: &Cdp,
+    record: &Value,
+    provider: crate::browser_attempt::Provider,
+    expected_conversation: Option<&str>,
+    deadline: Instant,
+    allow_current_owner: bool,
+) -> Result<String> {
+    let operation_deadline = deadline
+        .checked_sub(Duration::from_millis(100))
+        .context("Target disposition deadline reached")?;
+    let creator = &record["creator"];
+    let Some((id, page)) = attach_owned_failed_page(
+        store,
+        browser,
+        creator,
+        provider,
+        expected_conversation,
+        operation_deadline,
+        allow_current_owner,
+    )
+    .await?
+    else {
+        return Ok("failed-run-already-absent".into());
+    };
+    let _last_page = last_page_lock(
         store,
         creator["target"]["host"]
             .as_str()
@@ -1034,63 +1138,21 @@ async fn close_exact(
         )?,
         operation_deadline,
     )?;
-    let result = async {
-        let rows = targets(browser, operation_deadline).await?;
-        if rows.iter().all(|row| row["targetId"] != id) {
-            return Ok("failed-run-already-absent".into());
-        }
-        if !rows
-            .iter()
-            .any(|row| row["type"] == "page" && row["targetId"] != id)
-        {
-            let replacement = browser
-                .call(
-                    "Target.createTarget",
-                    json!({"url":"about:blank"}),
-                    remaining(operation_deadline)?,
-                    &CancellationToken::new(),
-                )
-                .await?;
-            ensure!(
-                replacement["targetId"]
-                    .as_str()
-                    .is_some_and(crate::browser_target::valid_id)
-                    && replacement["targetId"] != id,
-                "Unable to preserve the browser's final page"
-            );
-        }
-        require_controllers(store, creator, operation_deadline, allow_current_owner)?;
-        require_failed_claim(
-            &page,
-            &creator["target"]["claimId"],
-            provider,
-            expected_conversation,
-            operation_deadline,
-        )
-        .await?;
-        let _ = browser
-            .close_owned_target(
-                id,
-                remaining(operation_deadline)?,
-                &CancellationToken::new(),
-            )
-            .await;
-        loop {
-            if targets(browser, operation_deadline)
-                .await?
-                .iter()
-                .all(|row| row["targetId"] != id)
-            {
-                return Ok("failed-run-closed".into());
-            }
-            tokio::time::sleep(Duration::from_millis(25).min(remaining(operation_deadline)?)).await;
-        }
+    let rows = targets(browser, operation_deadline).await?;
+    if rows.iter().all(|row| row["targetId"] != id) {
+        return Ok("failed-run-already-absent".into());
     }
-    .await;
-    if let Err(error) = last_page.release_until(Instant::now() + Duration::from_secs(5)) {
-        eprintln!("Failed-run last-page lock release remains pending: {error:#}");
-    }
-    result
+    ensure_surviving_page(browser, &rows, &id, operation_deadline).await?;
+    require_controllers(store, creator, operation_deadline, allow_current_owner)?;
+    require_failed_claim(
+        &page,
+        &creator["target"]["claimId"],
+        provider,
+        expected_conversation,
+        operation_deadline,
+    )
+    .await?;
+    close_and_await_absence(browser, &id, operation_deadline).await
 }
 fn settle_unused_authentication(
     store: &SessionStore,
@@ -4790,39 +4852,52 @@ pub(crate) mod tests {
         }
     }
 
+    fn failed_close_fixture() -> (
+        tempfile::TempDir,
+        SessionStore,
+        TargetJournal,
+        String,
+        Value,
+        std::path::PathBuf,
+    ) {
+        let home = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(home.path().join(".oracle"));
+        let journal = TargetJournal::open(&store).unwrap();
+        let endpoint = AttachmentEndpoint {
+            host: "127.0.0.1".into(),
+            port: 9222,
+            browser_ws_endpoint: "ws://127.0.0.1:9222/devtools/browser/PUBLIC-browser".into(),
+        };
+        let parent = session(&store, home.path(), "PUBLIC failed consultation");
+        let allocation = Uuid::new_v4().to_string();
+        let (_child, _creator) = failed_attempt(
+            &store,
+            home.path(),
+            &parent,
+            &endpoint.browser_ws_endpoint,
+            &allocation,
+        );
+        let record = journal.read(&json!(allocation)).unwrap();
+        let key = sha256(b"loopback\n9222");
+        let lock_path = store
+            .home()
+            .join("target-dispositions")
+            .join(format!("last-page-{key}.lock"));
+        (home, store, journal, allocation, record, lock_path)
+    }
+
     #[tokio::test]
     async fn close_exact_releases_last_page_lock_under_contention_after_spent_deadline() {
         for case in [
             "contended-spent",
             "release-warning",
+            "absent-before-lock",
             "already-absent",
             "delayed-close",
         ] {
-            let home = tempfile::tempdir().unwrap();
-            let store = SessionStore::new(home.path().join(".oracle"));
-            let journal = TargetJournal::open(&store).unwrap();
-            let endpoint = AttachmentEndpoint {
-                host: "127.0.0.1".into(),
-                port: 9222,
-                browser_ws_endpoint: "ws://127.0.0.1:9222/devtools/browser/PUBLIC-browser".into(),
-            };
-            let parent = session(&store, home.path(), "PUBLIC failed consultation");
-            let allocation = Uuid::new_v4().to_string();
-            let (_child, _creator) = failed_attempt(
-                &store,
-                home.path(),
-                &parent,
-                &endpoint.browser_ws_endpoint,
-                &allocation,
-            );
-            let record = journal.read(&json!(allocation)).unwrap();
-            let key = sha256(b"loopback\n9222");
-            let lock_path = store
-                .home()
-                .join("target-dispositions")
-                .join(format!("last-page-{key}.lock"));
+            let (_home, store, _journal, _allocation, record, lock_path) = failed_close_fixture();
             let lock_for_peer = lock_path.clone();
-            let (holder_tx, holder_rx) = std::sync::mpsc::channel();
+            let (holder_tx, mut holder_rx) = tokio::sync::mpsc::unbounded_channel();
             let (client, server) = tokio::io::duplex(262144);
             let cdp = Cdp::from_socket(
                 WebSocketStream::from_raw_socket(client, Role::Client, None).await,
@@ -4842,15 +4917,16 @@ pub(crate) mod tests {
                             targets_calls += 1;
                             if case == "contended-spent" && targets_calls == 2 {
                                 assert!(lock_for_peer.exists());
-                                std::thread::sleep(Duration::from_millis(260));
                                 holder_tx
                                     .send(crate::storage::hold_recovery_mutex(
                                         &lock_for_peer,
-                                        Duration::from_millis(300),
+                                        Duration::from_millis(550),
                                     ))
                                     .unwrap();
+                                tokio::time::sleep(Duration::from_millis(260)).await;
                             }
                             let absent_now = closed
+                                || case == "absent-before-lock"
                                 || (case == "already-absent" && targets_calls >= 2)
                                 || (case == "delayed-close" && targets_calls >= 4);
                             let mut rows =
@@ -4877,13 +4953,17 @@ pub(crate) mod tests {
                         }
                         other => panic!("Unexpected command {other}"),
                     };
-                    peer.send(Message::Text(
-                        json!({"id":request["id"],"result":result})
-                            .to_string()
-                            .into(),
-                    ))
-                    .await
-                    .unwrap();
+                    if peer
+                        .send(Message::Text(
+                            json!({"id":request["id"],"result":result})
+                                .to_string()
+                                .into(),
+                        ))
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
                 }
             });
             let deadline = Instant::now()
@@ -4905,14 +4985,14 @@ pub(crate) mod tests {
             match case {
                 "contended-spent" => {
                     assert!(result.is_err(), "{result:?}");
-                    holder_rx.recv().unwrap().join().unwrap();
+                    holder_rx.recv().await.unwrap().join().unwrap();
                     assert!(!lock_path.exists(), "contended last-page lock was stranded");
                 }
                 "release-warning" => {
                     assert_eq!(result.unwrap(), "failed-run-closed");
                     assert!(lock_path.exists());
                 }
-                "already-absent" => {
+                "absent-before-lock" | "already-absent" => {
                     assert_eq!(result.unwrap(), "failed-run-already-absent");
                     assert!(!lock_path.exists());
                 }
@@ -4929,78 +5009,212 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn named_reconciliation_does_not_starve_later_pending_tabs_behind_a_stalled_tab() {
+    async fn retire_uncommitted_close_exact_releases_last_page_lock_under_timeout_and_contention() {
+        let (_home, store, journal, allocation, record, lock_path) = failed_close_fixture();
+        let lock_for_peer = lock_path.clone();
+        let (holder_tx, mut holder_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (cdp, peer) = crate::cdp::fake::async_peer(Duration::from_secs(2), move |request| {
+            let lock_for_peer = lock_for_peer.clone();
+            let holder_tx = holder_tx.clone();
+            async move {
+                match request.method.as_str() {
+                    "Target.getTargets" => {
+                        if lock_for_peer.exists() {
+                            // Hold the recovery mutex across retire_uncommitted's timeout drop, then stall CDP.
+                            holder_tx
+                                .send(crate::storage::hold_recovery_mutex(
+                                    &lock_for_peer,
+                                    Duration::from_millis(900),
+                                ))
+                                .unwrap();
+                            tokio::time::sleep(Duration::from_millis(800)).await;
+                        }
+                        crate::cdp::fake::Reply::Result(json!({"targetInfos":[
+                            {"targetId":"PUBLIC-failed-target","type":"page"},
+                            {"targetId":"PUBLIC-user-page","type":"page"}
+                        ]}))
+                    }
+                    "Target.attachToTarget" => {
+                        crate::cdp::fake::Reply::Result(json!({"sessionId":"PUBLIC-attachment"}))
+                    }
+                    other => {
+                        assert_eq!(other, "Runtime.evaluate");
+                        crate::cdp::fake::Reply::value(json!({
+                            "claimed":true,"own":true,"url":"https://chatgpt.com/",
+                            "stopExists":false,"submission":null,"inspection":null
+                        }))
+                    }
+                }
+            }
+        })
+        .await;
+        let deadline = Instant::now() + Duration::from_millis(500);
+        let (store_ref, cdp_ref) = (&store, &cdp);
+        let result = journal
+            .retire_uncommitted(&record["creator"], deadline, |locked| async move {
+                close_exact(
+                    store_ref,
+                    cdp_ref,
+                    &locked,
+                    crate::browser_attempt::Provider::Chatgpt,
+                    None,
+                    deadline,
+                    true,
+                )
+                .await
+            })
+            .await;
+        assert!(result.is_err(), "{result:?}");
+        holder_rx.recv().await.unwrap().join().unwrap();
+        assert!(
+            !lock_path.exists(),
+            "last-page lock stranded after retire_uncommitted timeout"
+        );
+        assert!(
+            !store
+                .home()
+                .join("target-dispositions")
+                .join(format!("{allocation}.lock"))
+                .exists()
+        );
+        assert_eq!(
+            journal.read(&json!(allocation)).unwrap()["disposition"]["decision"],
+            "retained"
+        );
+        cdp.disconnect_and_wait(Duration::from_secs(1))
+            .await
+            .unwrap();
+        let trace = peer.await.unwrap();
+        assert!(trace.iter().all(|request| matches!(
+            request["method"].as_str(),
+            Some("Target.getTargets" | "Target.attachToTarget" | "Runtime.evaluate")
+        )));
+    }
+
+    #[tokio::test]
+    async fn settle_disposed_browsers_skips_unreadable_records_and_current_endpoints() {
         let home = tempfile::tempdir().unwrap();
         let store = SessionStore::new(home.path().join(".oracle"));
         let journal = TargetJournal::open(&store).unwrap();
         let endpoint = AttachmentEndpoint {
             host: "127.0.0.1".into(),
             port: 9222,
-            browser_ws_endpoint: "ws://127.0.0.1:9222/devtools/browser/PUBLIC-browser".into(),
+            browser_ws_endpoint: "ws://127.0.0.1:9222/devtools/browser/PUBLIC-current".into(),
         };
-        let mut allocs = vec![];
-        for (target, alloc) in [
-            (
-                "PUBLIC-pending-stall",
-                "00000000-0000-4000-8000-000000000001",
-            ),
-            (
-                "PUBLIC-pending-healthy",
-                "00000000-0000-4000-8000-000000000002",
-            ),
-        ] {
-            let id = session(&store, home.path(), "PUBLIC pending run");
-            let creator = journal
-                .record_creation(
-                    &TargetCreation::allocated(target),
-                    &json!({"host":"127.0.0.1","port":9222,"browserWSEndpoint":endpoint.browser_ws_endpoint,"targetId":target,"claimId":Uuid::new_v4().to_string()}),
-                    &ProcessIdentity::current().unwrap(),
-                    Some(&id),
-                    None,
-                )
-                .unwrap();
-            let output = home.path().join(format!("{target}.md"));
-            std::fs::write(&output, b"**PUBLIC native answer**").unwrap();
-            let commit = json!({
-                "version": 1,
-                "kind": "native",
-                "allocationId": creator["allocationId"],
-                "claimId": creator["target"]["claimId"],
-                "conversationId": "PUBLIC-conversation",
-                "output": {"file": output, "bytes": b"**PUBLIC native answer**".len(), "sha256": sha256(b"**PUBLIC native answer**")},
-                "userMessageId": "PUBLIC-user",
-                "userText": "PUBLIC source",
-                "assistantMessageId": "PUBLIC-assistant",
-                "committedAt": "PUBLIC commitment"
-            });
-            journal.commit(&creator, &commit).unwrap();
-            journal.finalise(&commit).unwrap();
-            let mut record = journal.read(&creator["allocationId"]).unwrap();
-            let dispositions = store.home().join("target-dispositions");
-            let from = dispositions.join(format!(
-                "{}.json",
-                creator["allocationId"].as_str().unwrap()
-            ));
-            std::fs::remove_file(from).unwrap();
-            record["creator"]["allocationId"] = json!(alloc);
-            record["creator"]["controllerPid"] = json!(u32::MAX);
-            record["nativeOwnerIdentity"]["pid"] = json!(u32::MAX);
-            record["commit"]["allocationId"] = json!(alloc);
-            record["disposition"]["allocationId"] = json!(alloc);
-            atomic_json(&dispositions.join(format!("{alloc}.json")), &record).unwrap();
-            let saved_creator = record["creator"].clone();
+        let missing_session_id = session(&store, home.path(), "PUBLIC missing session");
+        let missing_session_creator = journal
+            .record_creation(
+                &TargetCreation::allocated("PUBLIC-missing-session"),
+                &json!({"host":"127.0.0.1","port":9222,"targetId":"PUBLIC-missing-session","claimId":Uuid::new_v4().to_string()}),
+                &ProcessIdentity::current().unwrap(),
+                Some(&missing_session_id),
+                None,
+            )
+            .unwrap();
+        std::fs::write(
             store
-                .update(&id, |_| {
-                    Ok(Some(json!({"status":"completed","browser":{"runtime":{
-                        "chromeTargetId": target,
-                        "targetDispositionPending": true,
-                        "ownedRecoveryTarget": {"creator": saved_creator}
-                    }}})))
-                })
-                .unwrap();
-            allocs.push(alloc);
-        }
+                .directory(&missing_session_id)
+                .unwrap()
+                .join("meta.json"),
+            "{corrupt",
+        )
+        .unwrap();
+        let current_id = session(&store, home.path(), "PUBLIC current endpoint");
+        let current_creator = journal
+            .record_creation(
+                &TargetCreation::allocated("PUBLIC-current-endpoint"),
+                &json!({"host":"127.0.0.1","port":9222,"targetId":"PUBLIC-current-endpoint","claimId":Uuid::new_v4().to_string()}),
+                &ProcessIdentity::current().unwrap(),
+                Some(&current_id),
+                None,
+            )
+            .unwrap();
+        store
+            .update(&current_id, |_| {
+                Ok(Some(json!({"browser":{"runtime":{
+                    "freshProfileOwner":{"endpoint":{"browserWsEndpoint":endpoint.browser_ws_endpoint}},
+                    "persistentBrowserOwner":{"endpoint":{"browserWsEndpoint":endpoint.browser_ws_endpoint}}
+                }}})))
+            })
+            .unwrap();
+        let disposed = vec![
+            json!({"allocationId": Uuid::new_v4().to_string()}),
+            json!({"allocationId": missing_session_creator["allocationId"]}),
+            json!({"allocationId": current_creator["allocationId"]}),
+        ];
+        settle_disposed_browsers(&store, &journal, &endpoint, &disposed, false).await;
+        assert_eq!(
+            store.require(&current_id).unwrap()["browser"]["runtime"]["freshProfileOwner"]["endpoint"]
+                ["browserWsEndpoint"],
+            endpoint.browser_ws_endpoint
+        );
+    }
 
+    fn pending_completed_record(
+        store: &SessionStore,
+        home: &Path,
+        endpoint: &AttachmentEndpoint,
+        target: &str,
+        alloc: &str,
+    ) -> String {
+        let journal = TargetJournal::open(store).unwrap();
+        let id = session(store, home, "PUBLIC pending run");
+        let creator = journal
+            .record_creation(
+                &TargetCreation::allocated(target),
+                &json!({"host":"127.0.0.1","port":endpoint.port,"browserWSEndpoint":endpoint.browser_ws_endpoint,"targetId":target,"claimId":Uuid::new_v4().to_string()}),
+                &ProcessIdentity::current().unwrap(),
+                Some(&id),
+                None,
+            )
+            .unwrap();
+        let output = home.join(format!("{target}.md"));
+        std::fs::write(&output, b"**PUBLIC native answer**").unwrap();
+        let commit = json!({
+            "version": 1,
+            "kind": "native",
+            "allocationId": creator["allocationId"],
+            "claimId": creator["target"]["claimId"],
+            "conversationId": "PUBLIC-conversation",
+            "output": {"file": output, "bytes": b"**PUBLIC native answer**".len(), "sha256": sha256(b"**PUBLIC native answer**")},
+            "userMessageId": "PUBLIC-user",
+            "userText": "PUBLIC source",
+            "assistantMessageId": "PUBLIC-assistant",
+            "committedAt": "PUBLIC commitment"
+        });
+        journal.commit(&creator, &commit).unwrap();
+        journal.finalise(&commit).unwrap();
+        let mut record = journal.read(&creator["allocationId"]).unwrap();
+        let dispositions = store.home().join("target-dispositions");
+        let from = dispositions.join(format!(
+            "{}.json",
+            creator["allocationId"].as_str().unwrap()
+        ));
+        std::fs::remove_file(from).unwrap();
+        record["creator"]["allocationId"] = json!(alloc);
+        record["creator"]["controllerPid"] = json!(u32::MAX);
+        record["nativeOwnerIdentity"]["pid"] = json!(u32::MAX);
+        record["commit"]["allocationId"] = json!(alloc);
+        record["disposition"]["allocationId"] = json!(alloc);
+        atomic_json(&dispositions.join(format!("{alloc}.json")), &record).unwrap();
+        let saved_creator = record["creator"].clone();
+        store
+            .update(&id, |_| {
+                Ok(Some(json!({"status":"completed","browser":{"runtime":{
+                    "chromeTargetId": target,
+                    "targetDispositionPending": true,
+                    "ownedRecoveryTarget": {"creator": saved_creator}
+                }}})))
+            })
+            .unwrap();
+        alloc.to_owned()
+    }
+
+    async fn fake_pending_browser(
+        pages: Vec<String>,
+        stall_targets: Vec<String>,
+        error_targets: Vec<String>,
+    ) -> (Cdp, tokio::task::JoinHandle<()>, Arc<Mutex<Vec<Value>>>) {
         let (client, server) = tokio::io::duplex(262144);
         let cdp = Cdp::from_socket(
             WebSocketStream::from_raw_socket(client, Role::Client, None).await,
@@ -5010,11 +5224,7 @@ pub(crate) mod tests {
         let requests = Arc::new(Mutex::new(vec![]));
         let seen = requests.clone();
         let worker = tokio::spawn(async move {
-            let mut pages = vec![
-                "PUBLIC-pending-stall".to_owned(),
-                "PUBLIC-pending-healthy".to_owned(),
-                "PUBLIC-user-page".to_owned(),
-            ];
+            let mut pages = pages;
             let mut marked = false;
             while let Some(Ok(Message::Text(text))) = peer.next().await {
                 let request: Value = serde_json::from_str(&text).unwrap();
@@ -5027,16 +5237,27 @@ pub(crate) mod tests {
                         | "Runtime.evaluate"
                         | "Target.closeTarget"
                 ));
+                if method == "Target.attachToTarget" {
+                    let target = request["params"]["targetId"].as_str().unwrap();
+                    if stall_targets.iter().any(|t| t == target) {
+                        continue;
+                    }
+                    if error_targets.iter().any(|t| t == target) {
+                        peer.send(Message::Text(
+                            json!({"id":request["id"],"error":{"message":"PUBLIC-attach-busy"}})
+                                .to_string()
+                                .into(),
+                        ))
+                        .await
+                        .unwrap();
+                        continue;
+                    }
+                }
                 let result = match method {
                     "Target.getTargets" => json!({
                         "targetInfos": pages.iter().map(|id| json!({"targetId":id,"type":"page"})).collect::<Vec<_>>()
                     }),
-                    "Target.attachToTarget" => {
-                        if request["params"]["targetId"] == "PUBLIC-pending-stall" {
-                            continue;
-                        }
-                        json!({"sessionId":"PUBLIC-attachment"})
-                    }
+                    "Target.attachToTarget" => json!({"sessionId":"PUBLIC-attachment"}),
                     "Runtime.evaluate" => {
                         let source = request["params"]["expression"].as_str().unwrap();
                         let value = if source.contains("alcuin-dom:pending-retirement") {
@@ -5071,6 +5292,45 @@ pub(crate) mod tests {
                 .unwrap();
             }
         });
+        (cdp, worker, requests)
+    }
+
+    #[tokio::test]
+    async fn named_reconciliation_does_not_starve_later_pending_tabs_behind_a_stalled_tab() {
+        let home = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(home.path().join(".oracle"));
+        let journal = TargetJournal::open(&store).unwrap();
+        let endpoint = AttachmentEndpoint {
+            host: "127.0.0.1".into(),
+            port: 9222,
+            browser_ws_endpoint: "ws://127.0.0.1:9222/devtools/browser/PUBLIC-browser".into(),
+        };
+        let allocs = [
+            pending_completed_record(
+                &store,
+                home.path(),
+                &endpoint,
+                "PUBLIC-pending-stall",
+                "00000000-0000-4000-8000-000000000001",
+            ),
+            pending_completed_record(
+                &store,
+                home.path(),
+                &endpoint,
+                "PUBLIC-pending-healthy",
+                "00000000-0000-4000-8000-000000000002",
+            ),
+        ];
+        let (cdp, worker, requests) = fake_pending_browser(
+            vec![
+                "PUBLIC-pending-stall".into(),
+                "PUBLIC-pending-healthy".into(),
+                "PUBLIC-user-page".into(),
+            ],
+            vec!["PUBLIC-pending-stall".into()],
+            vec![],
+        )
+        .await;
 
         let started = Instant::now();
         reconcile(&store, &cdp, &endpoint).await.unwrap();
@@ -5091,5 +5351,106 @@ pub(crate) mod tests {
             .await
             .unwrap();
         worker.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn named_reconciliation_progress_is_kept_per_browser() {
+        let home = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(home.path().join(".oracle"));
+        let journal = TargetJournal::open(&store).unwrap();
+        let browser = |name: &str, port: u16| AttachmentEndpoint {
+            host: "127.0.0.1".into(),
+            port,
+            browser_ws_endpoint: format!("ws://127.0.0.1:{port}/devtools/browser/PUBLIC-{name}"),
+        };
+        let (a, b) = (browser("a", 9222), browser("b", 9223));
+        let a1 = pending_completed_record(
+            &store,
+            home.path(),
+            &a,
+            "PUBLIC-a-stall-1",
+            "00000000-0000-4000-8000-000000000001",
+        );
+        let a2 = pending_completed_record(
+            &store,
+            home.path(),
+            &a,
+            "PUBLIC-a-stall-2",
+            "00000000-0000-4000-8000-000000000002",
+        );
+        let a3 = pending_completed_record(
+            &store,
+            home.path(),
+            &a,
+            "PUBLIC-a-stall-3",
+            "00000000-0000-4000-8000-000000000003",
+        );
+        let a4 = pending_completed_record(
+            &store,
+            home.path(),
+            &a,
+            "PUBLIC-a-closable",
+            "00000000-0000-4000-8000-000000000004",
+        );
+        let _b1 = pending_completed_record(
+            &store,
+            home.path(),
+            &b,
+            "PUBLIC-b-busy",
+            "ffffffff-ffff-4fff-8fff-ffffffffffff",
+        );
+        let (cdp_a, worker_a, seen_a) = fake_pending_browser(
+            vec![
+                "PUBLIC-a-stall-1".into(),
+                "PUBLIC-a-stall-2".into(),
+                "PUBLIC-a-stall-3".into(),
+                "PUBLIC-a-closable".into(),
+                "PUBLIC-user-page".into(),
+            ],
+            vec![
+                "PUBLIC-a-stall-1".into(),
+                "PUBLIC-a-stall-2".into(),
+                "PUBLIC-a-stall-3".into(),
+            ],
+            vec![],
+        )
+        .await;
+        let (cdp_b, worker_b, _) = fake_pending_browser(
+            vec!["PUBLIC-b-busy".into(), "PUBLIC-user-page".into()],
+            vec![],
+            vec!["PUBLIC-b-busy".into()],
+        )
+        .await;
+
+        // Pass 1 on A spends the 5 s named sweep across the first 3 stalled tabs before reaching a4.
+        reconcile(&store, &cdp_a, &a).await.unwrap();
+        assert_eq!(
+            journal.read(&json!(a4)).unwrap()["disposition"]["decision"],
+            "pending"
+        );
+        // Sweeping B must keep its own cursor rather than resetting A behind its stalled tabs.
+        reconcile(&store, &cdp_b, &b).await.unwrap();
+        reconcile(&store, &cdp_a, &a).await.unwrap();
+        assert_eq!(
+            journal.read(&json!(a4)).unwrap()["disposition"]["decision"],
+            "retired"
+        );
+        for id in [&a1, &a2, &a3] {
+            assert_eq!(
+                journal.read(&json!(id)).unwrap()["disposition"]["decision"],
+                "retained"
+            );
+        }
+        assert_eq!(
+            closes(&seen_a.lock().unwrap()),
+            [&json!("PUBLIC-a-closable")]
+        );
+        for cdp in [cdp_a, cdp_b] {
+            cdp.disconnect_and_wait(Duration::from_secs(1))
+                .await
+                .unwrap();
+        }
+        worker_a.await.unwrap();
+        worker_b.await.unwrap();
     }
 }
