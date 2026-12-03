@@ -353,6 +353,13 @@ mod tests {
         }
     }
     #[test]
+    fn an_unknown_type_name_matches_nothing_and_an_array_needs_no_items_schema() {
+        let unknown = parse(r#"{"type":"blob"}"#).unwrap();
+        assert_eq!(report(&unknown, "1")["errors"], json!(["$: expected blob"]));
+        let loose = parse(r#"{"type":"array"}"#).unwrap();
+        assert_eq!(report(&loose, "[1,\"a\"]")["valid"], json!(true));
+    }
+    #[test]
     fn an_answer_is_read_through_one_code_fence_and_must_be_json() {
         let fenced = "```json\n{\"name\":\"ab\",\"tags\":[\"x\"]}\n```";
         assert_eq!(report(&schema(), fenced)["valid"], true);
