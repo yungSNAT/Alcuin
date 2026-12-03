@@ -104,12 +104,8 @@ fn ignore_rule_compilation_failure_names_the_rule_file() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
     let rules = root.join(".gitignore");
-    // The glob parses, but its nested alternatives exceed the regex parser's nesting limit.
-    let pattern = format!(
-        "/{}PUBLIC-leaf{}\n",
-        "{PUBLIC-branch,".repeat(300),
-        "}".repeat(300)
-    );
+    // The glob parses, but its automaton exceeds the regex engine's size limit.
+    let pattern = format!("/{}PUBLIC-leaf\n", "?".repeat(200_000));
     fs::write(&rules, pattern).unwrap();
 
     let mut builder = ignore::gitignore::GitignoreBuilder::new(root);
