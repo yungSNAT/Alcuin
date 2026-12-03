@@ -193,6 +193,7 @@ pub struct HarvestSnapshot {
     pub endpoint: AttachmentEndpoint,
     pub tab: Value,
     pub integrity: HarvestIntegrity,
+    pub cleanup_error: Option<String>,
 }
 pub async fn tabs_status(store: &SessionStore, cancel: &CancellationToken) -> Result<String> {
     let metas = store.list(true).unwrap_or_default();
@@ -408,6 +409,7 @@ pub(crate) async fn harvest_target_within(
                     endpoint: endpoint.clone(),
                     tab,
                     integrity,
+                    cleanup_error: None,
                 });
             }
             tokio::select! {biased; _=operation_cancel.cancelled()=>bail!("Browser harvest cancelled"),_=tokio::time::sleep(Duration::from_millis(250))=>{}}
@@ -717,3 +719,9 @@ mod stale_harvest_tests {
         );
     }
 }
+#[cfg(test)]
+#[path = "browser_sessions_coverage2_tests.rs"]
+mod coverage2_tests;
+#[cfg(test)]
+#[path = "browser_sessions_coverage_tests.rs"]
+mod coverage_tests;

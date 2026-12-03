@@ -4,9 +4,11 @@
 
 Alcuin runs as a local CLI and a stdio MCP server under your account. It:
 
-- drives a signed-in ChatGPT (and, if you enable the fallback, Grok) session in a Chrome profile it controls, and can attach to a Chrome you already run when you ask it to;
+- drives a signed-in ChatGPT session in a Chrome profile it controls, and can attach to a Chrome you already run when you ask it to; a Grok or Gemini run uses its own separate signed-in profile (`grok-browser-profile` or `gemini-browser-profile` under `~/.oracle`, or under `ORACLE_HOME_DIR` when set), never ChatGPT's or its cookies;
 - can read Chrome cookies for chatgpt.com when you enable cookie sync;
-- sends your prompt and the files you select to the provider you chose: OpenAI (ChatGPT or the API), Azure OpenAI, or xAI (grok.com, when the fallback is enabled);
+- sends your prompt and the files you select to the provider you chose: OpenAI (ChatGPT, or the API over HTTPS on `api.openai.com` or a subdomain of it) or the Azure OpenAI endpoint you set; an API run through OpenRouter or any other base URL is refused before anything is sent;
+- sends your prompt and system prompt, never files, to xAI (grok.com) or Google (gemini.google.com) only when you choose that provider: directly with `--browser-provider grok` or `gemini`, or as the fallback with `--browser-fallback grok` or `gemini`, the MCP `consult` tool's `browserFallback` argument or `fallbackProvider` under `browser` in your user config (a project's config cannot set it); the fallback fires only after a ChatGPT failure that [docs/browser.md](docs/browser.md#gemini) describes and may send a prompt ChatGPT already received;
+- with `--remote-host`, `ORACLE_REMOTE_HOST` (which the MCP entries `alcuin bridge` prints without `--local-browser` can carry) or `remoteHost` under `browser` in your config (which `alcuin bridge client` writes), sends your prompt and files to the `alcuin serve` host you name, which runs them in its own browser;
 - reads API keys from the environment for API runs;
 - stores prompts, answers and session logs under `~/.oracle`.
 

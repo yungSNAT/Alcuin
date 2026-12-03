@@ -1,3 +1,10 @@
+/// A script from `browser-scripts/`, as the browser receives it: `build.rs` splices the ownership
+/// prelude into the scripts that mark its place.
+macro_rules! browser_script {
+    ($name:literal) => {
+        include_str!(concat!(env!("OUT_DIR"), "/browser-scripts/", $name))
+    };
+}
 pub mod artifacts;
 pub mod bridge;
 pub mod bridge_host;
@@ -17,6 +24,7 @@ pub mod browser_detect;
 pub mod browser_disposition;
 pub mod browser_dom;
 pub mod browser_download;
+mod browser_gemini;
 mod browser_grok;
 pub mod browser_harvest;
 pub mod browser_health;
@@ -83,3 +91,46 @@ pub mod sessions;
 pub mod storage;
 pub mod tokenizer;
 mod window_keeper;
+
+#[cfg(test)]
+mod browser_script_tests {
+    /// Pins the text the browser receives for the scripts that read target ownership. They run
+    /// in a signed-in session, so a change to that text is a reviewed change: update the
+    /// hash with it.
+    #[test]
+    fn injected_ownership_scripts_are_pinned() {
+        let text = [
+            browser_script!("attachment-evidence.js"),
+            browser_script!("attachment-ready.js"),
+            browser_script!("completion-install.js"),
+            browser_script!("copy-markdown.js"),
+            browser_script!("file-input-prepare.js"),
+            crate::browser_gemini::DOM,
+            browser_script!("inspection-finish.js"),
+            browser_script!("inspection-prepare.js"),
+            browser_script!("model.js"),
+            browser_script!("owned_commit.js"),
+            browser_script!("prompt-check.js"),
+            browser_script!("prompt-prepare.js"),
+            browser_script!("send-focus.js"),
+            browser_script!("send-prepare.js"),
+            browser_script!("submission.js"),
+            browser_script!("thinking.js"),
+        ]
+        .map(|script| {
+            // A spliced prelude takes its script's line ends.
+            let crlf = script.matches("\r\n").count();
+            assert!(
+                crlf == 0 || crlf == script.matches('\n').count(),
+                "mixed line ends"
+            );
+            let lf = script.replace("\r\n", "\n");
+            format!("{}\n{lf}", lf.len())
+        })
+        .concat();
+        assert_eq!(
+            crate::artifacts::sha256(text.as_bytes()),
+            "578d8896bfbb834d8e00e8ac36eefa2eece665791917b6ac5ec9a5dd8aaebb77"
+        );
+    }
+}

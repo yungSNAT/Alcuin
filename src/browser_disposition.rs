@@ -33,6 +33,13 @@ pub(crate) fn creator_admission(creator: &Value) -> &Value {
         .get("sessionId")
         .unwrap_or(&creator["lease"]["admissionId"])
 }
+/// Session commit kinds representing a finalised consultation answer.
+pub(crate) fn retirable_kind(kind: Option<&str>) -> bool {
+    matches!(
+        kind,
+        Some("session" | "research-report" | "grok-session" | "gemini-session")
+    )
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -147,8 +154,11 @@ pub(crate) fn creator_is_current(record: &Value) -> bool {
             })
     })
 }
-/// Browsers whose failed-run sweep progress is kept; each row is under 150 bytes.
-const FAILED_SWEEP_CURSORS: usize = 16;
+/// Same per-target cap and minimum slice as failed-run retirement (`browser_retirement.rs`).
+const PENDING_TARGET_BUDGET: Duration = Duration::from_secs(2);
+const PENDING_TARGET_MINIMUM: Duration = Duration::from_millis(250);
+/// Browsers whose per-browser sweep progress is kept; each row is under 150 bytes.
+const SWEEP_CURSORS: usize = 16;
 /// A saved `{"after":name}` cursor, or empty when it is missing or invalid.
 fn read_cursor(path: &Path) -> String {
     read_bounded_json(path)
@@ -380,12 +390,10 @@ impl TargetJournal {
         let Ok(current) = ProcessIdentity::current() else {
             return false;
         };
-        matches!(
-            record["commit"]["kind"].as_str(),
-            Some("session" | "research-report" | "grok-session")
-        ) && record["finalisedAt"]
-            .as_str()
-            .is_some_and(|time| !time.is_empty())
+        retirable_kind(record["commit"]["kind"].as_str())
+            && record["finalisedAt"]
+                .as_str()
+                .is_some_and(|time| !time.is_empty())
             && record["creator"]["controllerPid"] == current.pid
             && record["creator"]["controllerStartedAtMs"].as_f64() == Some(current.started_at_ms)
             && serde_json::from_value::<ProcessIdentity>(record["nativeOwnerIdentity"].clone())
@@ -569,12 +577,80 @@ impl TargetJournal {
         R: FnMut(&Value, &Value, Instant) -> Result<()>,
     {
         let deadline = Instant::now() + Duration::from_secs(5);
-        self.reconcile_until(deadline, &mut retire, &mut release)
+        self.reconcile_until_skipping(deadline, &[], &mut retire, &mut release)
             .await
     }
+    /// Reconciles `named` until `named_deadline` (`reconcile_named`), then scans remaining rows.
+    pub(crate) async fn reconcile_named_first<F, Fut, R>(
+        &self,
+        named: &[String],
+        named_deadline: Instant,
+        cursor_key: &str,
+        mut retire: F,
+        mut release: R,
+    ) -> Result<Vec<Value>>
+    where
+        F: FnMut(Value, Instant) -> Fut,
+        Fut: Future<Output = Result<(String, String)>>,
+        R: FnMut(&Value, &Value, Instant) -> Result<()>,
+    {
+        let mut results = self
+            .reconcile_named(named, named_deadline, cursor_key, &mut retire, &mut release)
+            .await;
+        results.extend(
+            self.reconcile_until_skipping(
+                Instant::now() + Duration::from_secs(5),
+                named,
+                &mut retire,
+                &mut release,
+            )
+            .await?,
+        );
+        Ok(results)
+    }
+    #[cfg(test)]
     async fn reconcile_until<F, Fut, R>(
         &self,
         deadline: Instant,
+        retire: &mut F,
+        release: &mut R,
+    ) -> Result<Vec<Value>>
+    where
+        F: FnMut(Value, Instant) -> Fut,
+        Fut: Future<Output = Result<(String, String)>>,
+        R: FnMut(&Value, &Value, Instant) -> Result<()>,
+    {
+        self.reconcile_until_skipping(deadline, &[], retire, release)
+            .await
+    }
+    fn next_reconcile_candidate(
+        entry: std::io::Result<fs::DirEntry>,
+        cursor: &str,
+        reached: &mut bool,
+        skip: &[String],
+    ) -> Result<Option<String>> {
+        let entry = entry?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        // std documents DirEntry::file_type as free (no extra system call) on Windows and most Unix.
+        let is_file = entry.file_type()?.is_file(); // NOSONAR: rust:S7493 does not apply
+        if !is_file || !record_file(&name) {
+            return Ok(None);
+        }
+        if !*reached {
+            if name == cursor {
+                *reached = true;
+            }
+            return Ok(None);
+        }
+        if skip.iter().any(|id| id == &name[..36]) {
+            return Ok(None);
+        }
+        Ok(Some(name))
+    }
+    async fn reconcile_until_skipping<F, Fut, R>(
+        &self,
+        deadline: Instant,
+        skip: &[String],
         retire: &mut F,
         release: &mut R,
     ) -> Result<Vec<Value>>
@@ -595,57 +671,21 @@ impl TargetJournal {
             if checked >= 4 || Instant::now() >= deadline {
                 break;
             }
-            let entry = entry?;
-            let name = entry.file_name().to_string_lossy().into_owned();
-            // std documents DirEntry::file_type as free (no extra system call) on Windows and most Unix.
-            let is_file = entry.file_type()?.is_file(); // NOSONAR: rust:S7493 does not apply
-            if !is_file || !record_file(&name) {
+            let Some(name) = Self::next_reconcile_candidate(entry, &cursor, &mut reached, skip)?
+            else {
                 continue;
-            }
-            if !reached {
-                if name == cursor {
-                    reached = true;
-                }
-                continue;
-            }
+            };
             last = name.clone();
             self.directory.require_matches(&self.path)?;
             if atomic_json_until(&cursor_path, &json!({"after":last}), deadline).is_err() {
                 break;
             }
             checked += 1;
-            let record = match self.read(&json!(&name[..36])) {
-                Ok(record) => record,
-                Err(_) => continue,
-            };
-            if !(record["finalisedAt"]
-                .as_str()
-                .is_some_and(|time| !time.is_empty())
-                && record["commit"].is_object())
-                && record["disposition"]["reason"] != "settled-pre-dispatch-close-pending"
-                && record["disposition"]["decision"] != "retired"
-            {
-                continue;
-            }
-            let creator = record["creator"].clone();
-            let own_completed = self.is_current_completed_owner(&record);
-            if creator["controllerStartedAtMs"].is_null() {
-                continue;
-            }
-            if !creator_dead(&record) && !own_completed {
-                continue;
-            }
-            let result = self
-                .retire_record_until(&creator, deadline, |record| retire(record, deadline))
-                .await;
-            if let Ok(disposed) = result {
-                if let Err(error) = release(&creator, &disposed, deadline) {
-                    eprintln!(
-                        "Owned tab is closed but admission cleanup remains pending: {error:#}"
-                    );
-                }
-                results.push(disposed);
-            }
+            let budget = deadline.min(Instant::now() + PENDING_TARGET_BUDGET);
+            results.extend(
+                self.reconcile_record(&name[..36], budget, None, retire, release)
+                    .await,
+            );
         }
         if Instant::now() < deadline {
             self.directory.require_matches(&self.path)?;
@@ -653,17 +693,107 @@ impl TargetJournal {
         }
         Ok(results)
     }
+    /// Reconciles the named allocations for the browser `cursor_key` identifies, bounded per
+    /// tab and rotating past that browser's last tried allocation so one stalled tab cannot
+    /// starve later ones. The cursor scan checks 4 records a call, so it reaches a given record
+    /// once in a quarter of the journal's size in calls: 1,350 runs for the 5,401 records one
+    /// machine held on 22 November 2026. A caller that knows which records still matter, such as
+    /// those of tabs a browser still shows, names them here. Each gets the scan's own
+    /// eligibility and authority checks.
+    pub(crate) async fn reconcile_named<F, Fut, R>(
+        &self,
+        allocations: &[String],
+        deadline: Instant,
+        cursor_key: &str,
+        mut retire: F,
+        mut release: R,
+    ) -> Vec<Value>
+    where
+        F: FnMut(Value, Instant) -> Fut,
+        Fut: Future<Output = Result<(String, String)>>,
+        R: FnMut(&Value, &Value, Instant) -> Result<()>,
+    {
+        let cursor = self.sweep_cursor("reconcile-named-cursor", cursor_key);
+        let mut candidates = allocations.to_vec();
+        candidates.sort();
+        candidates.dedup();
+        let start = candidates
+            .iter()
+            .position(|id| id.as_str() > cursor.as_str())
+            .unwrap_or(0);
+        candidates.rotate_left(start);
+        let mut results = vec![];
+        for allocation in candidates {
+            if deadline.saturating_duration_since(Instant::now()) < PENDING_TARGET_MINIMUM {
+                break;
+            }
+            let budget = deadline.min(Instant::now() + PENDING_TARGET_BUDGET);
+            results.extend(
+                self.reconcile_record(
+                    &allocation,
+                    budget,
+                    Some(cursor_key),
+                    &mut retire,
+                    &mut release,
+                )
+                .await,
+            );
+        }
+        results
+    }
+    /// Retires one record that is finalised, pre-dispatch pending or already retired, when its
+    /// creator is dead or is this process's completed run, then releases its admission. `None`
+    /// for any other record and for a retirement that could not be decided.
+    async fn reconcile_record<F, Fut, R>(
+        &self,
+        allocation: &str,
+        deadline: Instant,
+        named_cursor_key: Option<&str>,
+        retire: &mut F,
+        release: &mut R,
+    ) -> Option<Value>
+    where
+        F: FnMut(Value, Instant) -> Fut,
+        Fut: Future<Output = Result<(String, String)>>,
+        R: FnMut(&Value, &Value, Instant) -> Result<()>,
+    {
+        let record = self.read(&json!(allocation)).ok()?;
+        if !(record["finalisedAt"]
+            .as_str()
+            .is_some_and(|time| !time.is_empty())
+            && record["commit"].is_object())
+            && record["disposition"]["reason"] != "settled-pre-dispatch-close-pending"
+            && record["disposition"]["decision"] != "retired"
+        {
+            return None;
+        }
+        let creator = record["creator"].clone();
+        if creator["controllerStartedAtMs"].is_null()
+            || !creator_dead(&record) && !self.is_current_completed_owner(&record)
+        {
+            return None;
+        }
+        if let Some(key) = named_cursor_key {
+            let _ = self.write_sweep_cursor(
+                "reconcile-named-cursor",
+                key,
+                allocation,
+                deadline,
+                &|| {},
+            );
+        }
+        let disposed = self
+            .retire_record_until(&creator, deadline, |record| retire(record, deadline))
+            .await
+            .ok()?;
+        if let Err(error) = release(&creator, &disposed, deadline) {
+            eprintln!("Owned tab is closed but admission cleanup remains pending: {error:#}");
+        }
+        Some(disposed)
+    }
     /// The allocation the failed-run backstop last tried on the browser `key` identifies.
     pub(crate) fn failed_sweep_cursor(&self, key: &str) -> String {
-        read_bounded_json(&self.path.join("failed-sweep-cursor.json"))
-            .and_then(|saved| {
-                saved["cursors"].as_array().and_then(|rows| {
-                    rows.iter()
-                        .find(|row| row["key"] == key)
-                        .and_then(|row| row["after"].as_str().map(str::to_owned))
-                })
-            })
-            .unwrap_or_default()
+        self.sweep_cursor("failed-sweep-cursor", key)
     }
     /// Keeps one cursor per browser, most recent last, bounded to the newest few browsers.
     pub(crate) fn set_failed_sweep_cursor(
@@ -674,8 +804,6 @@ impl TargetJournal {
     ) -> Result<()> {
         self.write_failed_sweep_cursor(key, id, deadline, &|| {})
     }
-    /// Sweeps of different browsers share the file: the read-modify-write holds its lock.
-    /// A busy lock skips this write rather than delay the sweep.
     fn write_failed_sweep_cursor(
         &self,
         key: &str,
@@ -683,30 +811,53 @@ impl TargetJournal {
         deadline: Instant,
         after_read: &dyn Fn(),
     ) -> Result<()> {
+        self.write_sweep_cursor("failed-sweep-cursor", key, id, deadline, after_read)
+    }
+    fn sweep_cursor(&self, name: &str, key: &str) -> String {
+        read_bounded_json(&self.path.join(format!("{name}.json")))
+            .and_then(|saved| {
+                saved["cursors"].as_array().and_then(|rows| {
+                    rows.iter()
+                        .find(|row| row["key"] == key)
+                        .and_then(|row| row["after"].as_str().map(str::to_owned))
+                })
+            })
+            .unwrap_or_default()
+    }
+    /// Sweeps of different browsers share `{name}.json`: the read-modify-write holds its lock.
+    /// A busy lock skips this write rather than delay the sweep.
+    fn write_sweep_cursor(
+        &self,
+        name: &str,
+        key: &str,
+        id: &str,
+        deadline: Instant,
+        after_read: &dyn Fn(),
+    ) -> Result<()> {
         ensure!(
             digest(&json!(key)) && uuid(&json!(id)),
-            "Invalid failed-run sweep cursor"
+            "Invalid sweep cursor"
         );
         self.directory.require_matches(&self.path)?;
         let lock = DirectoryLock::acquire_until(
-            &self.path.join("failed-sweep-cursor.lock"),
+            &self.path.join(format!("{name}.lock")),
             deadline.min(Instant::now() + Duration::from_millis(250)),
         )
-        .context("Failed-run sweep cursor is busy")?;
-        let path = self.path.join("failed-sweep-cursor.json");
+        .context("Sweep cursor is busy")?;
+        let path = self.path.join(format!("{name}.json"));
         let mut rows = read_bounded_json(&path)
             .and_then(|saved| saved["cursors"].as_array().cloned())
             .unwrap_or_default();
         after_read();
         rows.retain(|row| row["key"] != key && digest(&row["key"]) && uuid(&row["after"]));
         rows.push(json!({"key":key,"after":id}));
-        let excess = rows.len().saturating_sub(FAILED_SWEEP_CURSORS);
+        let excess = rows.len().saturating_sub(SWEEP_CURSORS);
         rows.drain(..excess);
         let written = atomic_json_until(&path, &json!({"version":1,"cursors":rows}), deadline);
         // The lock's own deadline is the 250 ms acquisition cap, often spent by now: release
         // within the write's deadline so a contended recovery mutex is waited for.
         if let Err(error) = lock.release_until(deadline) {
-            eprintln!("Failed-run sweep cursor lock release remains pending: {error:#}");
+            eprintln!("Sweep cursor lock release remains pending: {error:#}");
         }
         written
     }
@@ -763,15 +914,15 @@ impl TargetJournal {
         let reason = match closed {
             Ok(reason) => reason,
             Err(error) => {
-                if let Err(release) = lock.release() {
+                if let Err(release) = lock.release_until(Instant::now() + Duration::from_secs(5)) {
                     eprintln!("Target record lock release remains pending: {release:#}");
                 }
                 return Err(error);
             }
         };
         record["disposition"] = disposition(creator, "retired", &reason, "confirmed-absent");
-        let saved = self.save_until(&record, deadline)?;
-        lock.release()?;
+        let saved = self.save(&record)?;
+        lock.release_until(Instant::now() + Duration::from_secs(5))?;
         Ok(Some(saved["disposition"].clone()))
     }
     pub fn commit(&self, creator: &Value, commit: &Value) -> Result<Value> {
@@ -850,6 +1001,35 @@ impl TargetJournal {
             .as_str()
             .or_else(|| observed["text"].as_str())
             .context("Completed assistant has no content evidence")?;
+        if session["browser"]["runtime"]["provider"] == "gemini"
+            || observed["kind"] == "gemini-temporary-answer"
+        {
+            crate::browser_gemini::accept_saved_answer(
+                &crate::browser_runner::request(
+                    &self.store,
+                    session["id"]
+                        .as_str()
+                        .context("Gemini session ID missing")?,
+                )?,
+                session,
+                observed,
+            )?;
+            let mut commit = self.session_commit_content(
+                creator,
+                session,
+                &observed["id"],
+                provider_text,
+                "text",
+            )?;
+            commit["kind"] = json!("gemini-session");
+            commit["geminiCommitReceipt"] =
+                session["browser"]["runtime"]["geminiCommitReceipt"].clone();
+            commit
+                .as_object_mut()
+                .expect("Session commitment object")
+                .remove("conversationId");
+            return Ok(commit);
+        }
         if session["browser"]["runtime"]["provider"] == "grok"
             || observed["kind"] == "grok-private-answer"
         {
@@ -1006,6 +1186,71 @@ impl TargetJournal {
     ) -> Result<()> {
         self.verify_with_session(record, Some(session), Some(cancel), deadline)
     }
+    fn verify_alternate_commit(
+        &self,
+        record: &Value,
+        commit: &Value,
+        session: &Value,
+        id: &str,
+        gemini: bool,
+    ) -> Result<()> {
+        let runtime = &session["browser"]["runtime"];
+        let observed = &runtime["acceptedObservation"];
+        let (provider, kind, obs_kind, receipt_key, msg_key, missing, changed, wrong_kind) =
+            if gemini {
+                (
+                    "gemini",
+                    "gemini-session",
+                    "gemini-temporary-answer",
+                    "geminiCommitReceipt",
+                    "id",
+                    "Gemini text missing",
+                    "Gemini commitment or captured text changed",
+                    "Gemini evidence cannot use another provider commitment kind",
+                )
+            } else {
+                (
+                    "grok",
+                    "grok-session",
+                    "grok-private-answer",
+                    "grokCommitReceipt",
+                    "assistantMessageId",
+                    "Grok content is missing",
+                    "Grok commitment, original native receipt or complete text capture changed",
+                    "Grok evidence cannot use another provider commitment kind",
+                )
+            };
+        if commit["kind"] == kind {
+            let request = crate::browser_runner::request(&self.store, id)?;
+            let extra = if gemini {
+                crate::browser_gemini::accept_saved_answer(&request, session, observed)?;
+                true
+            } else {
+                crate::browser_grok::accept_saved_answer(&request, session, observed)?;
+                commit["grokCompletionReceipt"] == observed["wireReceipt"]
+            };
+            let text = observed["text"].as_str().context(missing)?;
+            ensure!(
+                record.get("nativeOwnerIdentity").is_some()
+                    && commit[receipt_key] == runtime[receipt_key]
+                    && extra
+                    && commit["assistantMessageId"] == observed[msg_key]
+                    && commit["assistantContent"]["representation"] == "text"
+                    && commit["assistantContent"]["sha256"] == sha256(text.as_bytes())
+                    && commit["output"]["sha256"] == commit["assistantContent"]["sha256"],
+                "{changed}"
+            );
+        } else {
+            ensure!(
+                runtime["provider"] != provider
+                    && observed["kind"] != obs_kind
+                    && commit.get(receipt_key).is_none()
+                    && (gemini || commit.get("grokCompletionReceipt").is_none()),
+                "{wrong_kind}"
+            );
+        }
+        Ok(())
+    }
     fn verify_with_session(
         &self,
         record: &Value,
@@ -1016,12 +1261,15 @@ impl TargetJournal {
         crate::artifacts::check_deadline(deadline)?;
         let creator = &record["creator"];
         let commit = &record["commit"];
-        let grok = commit["kind"] == "grok-session";
+        let alternate_kind = matches!(
+            commit["kind"].as_str(),
+            Some("grok-session" | "gemini-session")
+        );
         ensure!(
             commit["version"] == 1
                 && commit["allocationId"] == creator["allocationId"]
                 && commit["claimId"] == creator["target"]["claimId"]
-                && (if grok {
+                && (if alternate_kind {
                     commit.get("conversationId").is_none()
                 } else {
                     commit["conversationId"]
@@ -1054,10 +1302,7 @@ impl TargetJournal {
             return Ok(());
         }
         ensure!(
-            matches!(
-                commit["kind"].as_str(),
-                Some("session" | "research-report" | "grok-session")
-            ),
+            retirable_kind(commit["kind"].as_str()),
             "Invalid target commitment kind"
         );
         let id = commit["sessionId"]
@@ -1083,37 +1328,8 @@ impl TargetJournal {
                 "Native completed dispatch or its exact reservation changed"
             );
         }
-        if grok {
-            let observed = &runtime["acceptedObservation"];
-            crate::browser_grok::accept_saved_answer(
-                &crate::browser_runner::request(&self.store, id)?,
-                &session,
-                observed,
-            )?;
-            ensure!(
-                record.get("nativeOwnerIdentity").is_some()
-                    && commit["grokCommitReceipt"] == runtime["grokCommitReceipt"]
-                    && commit["grokCompletionReceipt"] == observed["wireReceipt"]
-                    && commit["assistantMessageId"] == observed["assistantMessageId"]
-                    && commit["assistantContent"]["representation"] == "text"
-                    && commit["assistantContent"]["sha256"]
-                        == sha256(
-                            observed["text"]
-                                .as_str()
-                                .context("Grok content is missing")?
-                                .as_bytes()
-                        )
-                    && commit["output"]["sha256"] == commit["assistantContent"]["sha256"],
-                "Grok commitment, original native receipt or complete text capture changed"
-            );
-        } else {
-            ensure!(
-                runtime["provider"] != "grok"
-                    && runtime["acceptedObservation"]["kind"] != "grok-private-answer"
-                    && commit.get("grokCommitReceipt").is_none()
-                    && commit.get("grokCompletionReceipt").is_none(),
-                "Grok evidence cannot use another provider commitment kind"
-            );
+        for is_gemini in [false, true] {
+            self.verify_alternate_commit(record, commit, &session, id, is_gemini)?;
         }
         if commit["kind"] == "research-report" {
             let observed = &runtime["acceptedObservation"];
@@ -1406,6 +1622,17 @@ mod tests {
             journal.failed_sweep_cursor(&key),
             "00000000-0000-4000-8000-000000000001"
         );
+        journal
+            .write_failed_sweep_cursor(
+                &key,
+                "00000000-0000-4000-8000-000000000002",
+                Instant::now() + Duration::from_secs(5),
+                &|| {
+                    let _ = fs::remove_file(lock.join("owner.json"));
+                },
+            )
+            .unwrap();
+        assert!(lock.exists());
     }
     #[test]
     fn concurrent_failed_sweep_cursor_writes_keep_both_browsers() {
@@ -1424,9 +1651,9 @@ mod tests {
                         "00000000-0000-4000-8000-000000000001",
                         Instant::now() + Duration::from_secs(5),
                         &|| {
-                            // The other writer starts now; hold the read state briefly.
+                            // The other writer starts now; hold past the 250 ms cap so the retry runs.
                             read.wait();
-                            std::thread::sleep(Duration::from_millis(100));
+                            std::thread::sleep(Duration::from_millis(350));
                         },
                     )
                     .unwrap();
@@ -1441,7 +1668,7 @@ mod tests {
         })
         .find(|written| {
             !written.as_ref().is_err_and(|error| {
-                error.to_string() == "Failed-run sweep cursor is busy" && Instant::now() < deadline
+                error.to_string() == "Sweep cursor is busy" && Instant::now() < deadline
             })
         })
         .unwrap()
@@ -2286,4 +2513,271 @@ mod tests {
         assert!(journal.read(&creator["allocationId"]).is_err());
         assert_eq!(fs::read(&path).unwrap(), before);
     }
+    /// A finalised, unretired record whose creator is dead, beside 5 retired records of dead
+    /// creators. The scan cursor rests on the record and a scan never wraps within a call, so
+    /// a plain scan starts after it and does not reach it.
+    fn behind_the_cursor(home: &std::path::Path) -> (TargetJournal, Value) {
+        let (journal, creator, commit) = native(home);
+        journal.commit(&creator, &commit).unwrap();
+        journal.finalise(&commit).unwrap();
+        let unretired = journal.read(&creator["allocationId"]).unwrap();
+        journal
+            .record_disposition(&creator, "confirmed-absent", "PUBLIC earlier retirement")
+            .unwrap();
+        let template = journal.read(&creator["allocationId"]).unwrap();
+        for _ in 0..5 {
+            let mut row = template.clone();
+            let id = json!(Uuid::new_v4().to_string());
+            row["creator"]["allocationId"] = id.clone();
+            row["commit"]["allocationId"] = id.clone();
+            row["disposition"]["allocationId"] = id.clone();
+            atomic_json(&journal.file(&id).unwrap(), &row).unwrap();
+            abandoned(&journal, &row["creator"]);
+        }
+        atomic_json(&journal.file(&creator["allocationId"]).unwrap(), &unretired).unwrap();
+        let creator = abandoned(&journal, &creator);
+        let name = format!("{}.json", creator["allocationId"].as_str().unwrap());
+        atomic_json(
+            &journal.path.join("reconcile-cursor.json"),
+            &json!({"after":name}),
+        )
+        .unwrap();
+        (journal, creator)
+    }
+    #[tokio::test]
+    async fn named_reconciliation_retires_a_record_the_scan_does_not_reach() {
+        let home = tempfile::tempdir().unwrap();
+        let (journal, creator) = behind_the_cursor(home.path());
+        let id = creator["allocationId"].as_str().unwrap().to_owned();
+        let (closes, releases) = (std::cell::Cell::new(0), std::cell::Cell::new(0));
+        let retire = |record: Value, _| {
+            assert_eq!(record["creator"], creator);
+            closes.set(closes.get() + 1);
+            async { Ok(("confirmed-absent".to_owned(), "PUBLIC closed".to_owned())) }
+        };
+        // The scan may release the other, already retired records; only this one counts.
+        let release = |owner: &Value, disposed: &Value, _| {
+            assert!(owner != &creator || disposed["absence"] == "confirmed-absent");
+            releases.set(releases.get() + usize::from(owner == &creator));
+            Ok(())
+        };
+        journal.reconcile(retire, release).await.unwrap();
+        assert_ne!(
+            journal.read(&json!(id)).unwrap()["disposition"]["decision"],
+            "retired"
+        );
+        let browser_a = sha256(b"PUBLIC-browser-a");
+        // A deadline already reached names nothing.
+        let named = [id.clone()];
+        assert!(
+            journal
+                .reconcile_named(&named, Instant::now(), &browser_a, retire, release)
+                .await
+                .is_empty()
+        );
+        assert_eq!((closes.get(), releases.get()), (0, 0));
+        // Unknown and malformed names are skipped without failing the rest.
+        let named = [
+            Uuid::new_v4().to_string(),
+            "../PUBLIC-other-record".into(),
+            "PUBLIC-not-an-allocation".into(),
+            String::new(),
+            id.clone(),
+        ];
+        let results = journal
+            .reconcile_named(
+                &named,
+                Instant::now() + Duration::from_secs(5),
+                &browser_a,
+                retire,
+                release,
+            )
+            .await;
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0]["decision"], "retired");
+        assert_eq!((closes.get(), releases.get()), (1, 1));
+        assert_eq!(journal.read(&json!(id)).unwrap()["disposition"], results[0]);
+    }
+    #[tokio::test]
+    async fn named_reconciliation_waits_for_a_live_creator_that_is_not_this_process() {
+        let home = tempfile::tempdir().unwrap();
+        let (journal, creator, commit) = native(home.path());
+        journal.commit(&creator, &commit).unwrap();
+        journal.finalise(&commit).unwrap();
+        let (mut child, foreign) = crate::browser_retirement::tests::live_foreign();
+        let mut record = journal.read(&creator["allocationId"]).unwrap();
+        record["nativeOwnerIdentity"] = json!(foreign);
+        record["creator"]["controllerPid"] = json!(foreign.pid);
+        record["creator"]["controllerStartedAtMs"] = json!(foreign.started_at_ms);
+        atomic_json(&journal.file(&creator["allocationId"]).unwrap(), &record).unwrap();
+        let before = journal.read(&creator["allocationId"]).unwrap();
+        let named = [creator["allocationId"].as_str().unwrap().to_owned()];
+        let (closes, releases) = (std::cell::Cell::new(0), std::cell::Cell::new(0));
+        let retire = |_, _| {
+            closes.set(closes.get() + 1);
+            async { Ok(("confirmed-absent".to_owned(), "PUBLIC closed".to_owned())) }
+        };
+        let release = |_: &Value, _: &Value, _| {
+            releases.set(releases.get() + 1);
+            Ok(())
+        };
+        let browser_a = sha256(b"PUBLIC-browser-a");
+        let deadline = || Instant::now() + Duration::from_secs(5);
+        let results = journal
+            .reconcile_named(&named, deadline(), &browser_a, retire, release)
+            .await;
+        assert!(results.is_empty());
+        assert_eq!((closes.get(), releases.get()), (0, 0));
+        assert_eq!(journal.read(&creator["allocationId"]).unwrap(), before);
+        // Once that creator has exited, the same name retires the record.
+        let _ = child.kill();
+        let _ = child.wait();
+        abandoned(&journal, &record["creator"]);
+        let results = journal
+            .reconcile_named(&named, deadline(), &browser_a, retire, release)
+            .await;
+        assert_eq!(results.len(), 1);
+        assert_eq!((closes.get(), releases.get()), (1, 1));
+    }
+    #[tokio::test]
+    async fn named_reconciliation_slices_per_tab_budget_and_rotates_past_stalled_records() {
+        let home = tempfile::tempdir().unwrap();
+        let (journal, template_creator, template_commit) = native(home.path());
+        journal.commit(&template_creator, &template_commit).unwrap();
+        journal.finalise(&template_commit).unwrap();
+        let base = journal.read(&template_creator["allocationId"]).unwrap();
+        let make_record = |id: &str| {
+            let mut row = base.clone();
+            row["creator"]["allocationId"] = json!(id);
+            row["commit"]["allocationId"] = json!(id);
+            row["disposition"]["allocationId"] = json!(id);
+            atomic_json(&journal.file(&json!(id)).unwrap(), &row).unwrap();
+            abandoned(&journal, &row["creator"]);
+            id.to_owned()
+        };
+        let a1 = make_record("00000000-0000-4000-8000-000000000001");
+        let a2 = make_record("00000000-0000-4000-8000-000000000002");
+        let a3 = make_record("00000000-0000-4000-8000-000000000003");
+        let a4 = make_record("00000000-0000-4000-8000-000000000004");
+        let stall = |id: String, wait: Duration| async move {
+            if id == "00000000-0000-4000-8000-000000000001" {
+                tokio::time::sleep(wait).await;
+            }
+            Ok(("confirmed-absent".to_owned(), "PUBLIC closed".to_owned()))
+        };
+        let (browser_a, browser_b) = (sha256(b"PUBLIC-browser-a"), sha256(b"PUBLIC-browser-b"));
+        // Within a 5 s sweep, stalling on a1 is capped at PENDING_TARGET_BUDGET (2 s), so a2 still retires.
+        let started = Instant::now();
+        let results = journal
+            .reconcile_named(
+                &[a2.clone(), a1.clone()],
+                Instant::now() + Duration::from_secs(5),
+                &browser_a,
+                |record, _| {
+                    let id = record["creator"]["allocationId"]
+                        .as_str()
+                        .unwrap()
+                        .to_owned();
+                    stall(id, Duration::from_secs(4))
+                },
+                |_, _, _| Ok(()),
+            )
+            .await;
+        assert!(started.elapsed() < Duration::from_secs(4));
+        assert_eq!(results.len(), 2);
+        assert_eq!(
+            journal.read(&json!(a1)).unwrap()["disposition"]["decision"],
+            "retained"
+        );
+        assert_eq!(
+            journal.read(&json!(a2)).unwrap()["disposition"]["decision"],
+            "retired"
+        );
+
+        // Reset a1/a2 to unretired and verify short-budget passes rotate past stalled records.
+        for id in [&a1, &a2] {
+            let mut row = journal.read(&json!(id)).unwrap();
+            row["disposition"]["decision"] = json!("retained");
+            row["disposition"]["absence"] = json!("unknown");
+            row["disposition"]["reason"] = json!("commit-missing");
+            atomic_json(&journal.file(&json!(id)).unwrap(), &row).unwrap();
+        }
+        std::fs::remove_file(journal.path.join("reconcile-named-cursor.json")).unwrap();
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(vec![]));
+        for _pass in 0..3 {
+            let seen_pass = seen.clone();
+            journal
+                .reconcile_named(
+                    &[a1.clone(), a2.clone(), a3.clone()],
+                    Instant::now() + Duration::from_millis(600),
+                    &browser_a,
+                    move |record, _| {
+                        let id = record["creator"]["allocationId"]
+                            .as_str()
+                            .unwrap()
+                            .to_owned();
+                        seen_pass.lock().unwrap().push(id.clone());
+                        async move {
+                            if id != "00000000-0000-4000-8000-000000000003" {
+                                tokio::time::sleep(Duration::from_secs(2)).await;
+                            }
+                            Ok(("confirmed-absent".to_owned(), "PUBLIC closed".to_owned()))
+                        }
+                    },
+                    |_, _, _| Ok(()),
+                )
+                .await;
+            if journal.read(&json!(a3)).unwrap()["disposition"]["decision"] == "retired" {
+                break;
+            }
+        }
+        assert_eq!(
+            journal.read(&json!(a3)).unwrap()["disposition"]["decision"],
+            "retired"
+        );
+        // Browser B keeps its own cursor, so running B does not reset A's cursor past a3.
+        let b1 = make_record("ffffffff-ffff-4fff-8fff-ffffffffffff");
+        let order_b = std::sync::Arc::new(std::sync::Mutex::new(vec![]));
+        let order_b_ref = order_b.clone();
+        journal
+            .reconcile_named(
+                std::slice::from_ref(&b1),
+                Instant::now() + Duration::from_secs(2),
+                &browser_b,
+                move |record, _| {
+                    let id = record["creator"]["allocationId"]
+                        .as_str()
+                        .unwrap()
+                        .to_owned();
+                    order_b_ref.lock().unwrap().push(id);
+                    async { Ok(("confirmed-absent".to_owned(), "PUBLIC closed".to_owned())) }
+                },
+                |_, _, _| Ok(()),
+            )
+            .await;
+        assert_eq!(*order_b.lock().unwrap(), vec![b1]);
+        // Even if the cursor record (a3) is absent in a later pass, a4 (> a3) runs before stalled a1 on A.
+        let order = std::sync::Arc::new(std::sync::Mutex::new(vec![]));
+        let order_ref = order.clone();
+        journal
+            .reconcile_named(
+                &[a1.clone(), a4.clone()],
+                Instant::now() + Duration::from_secs(2),
+                &browser_a,
+                move |record, _| {
+                    let id = record["creator"]["allocationId"]
+                        .as_str()
+                        .unwrap()
+                        .to_owned();
+                    order_ref.lock().unwrap().push(id);
+                    async { Ok(("confirmed-absent".to_owned(), "PUBLIC closed".to_owned())) }
+                },
+                |_, _, _| Ok(()),
+            )
+            .await;
+        assert_eq!(*order.lock().unwrap(), vec![a4, a1]);
+    }
 }
+#[cfg(test)]
+#[path = "browser_disposition_coverage_tests.rs"]
+mod coverage_tests;

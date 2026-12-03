@@ -437,7 +437,8 @@ async fn recover_connected(
         let lease = Arc::new(registry.acquire(&admission_id, COMMAND, cancel).await?);
         heartbeat = Some(lease.heartbeat());
         lease.update(&json!({"chromeHost":endpoint.host,"chromePort":endpoint.port}))?;
-        let allocation = TargetAcquisition::default();
+        let allocation =
+            TargetAcquisition::for_browser(store.home(), &endpoint.host, endpoint.port);
         let target = allocation
             .acquire(browser.clone(), lease.clone(), cancel, COMMAND)
             .await?;
@@ -519,6 +520,9 @@ async fn recover_connected(
     Ok(answer.encode_utf16().count())
 }
 
+#[cfg(test)]
+#[path = "native_reply_coverage_tests.rs"]
+mod coverage_tests;
 #[cfg(test)]
 #[path = "native_reply_tests.rs"]
 mod tests;

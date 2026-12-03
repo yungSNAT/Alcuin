@@ -151,6 +151,7 @@ pub fn sanitise_project(config: &Value) -> Value {
         for key in [
             "attachRunning",
             "timeoutMs",
+            "slotWaitMs",
             "inputTimeoutMs",
             "approvalWaitMs",
             "attachmentTimeoutMs",
@@ -607,3 +608,6 @@ mod tests {
         );
     }
 }
+#[cfg(test)]
+#[path = "config_coverage_tests.rs"]
+mod coverage_tests;

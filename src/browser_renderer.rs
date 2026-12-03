@@ -12,11 +12,11 @@ use std::time::Duration;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
-const SUBMISSION: &str = include_str!("../browser-scripts/submission.js");
-const PREPARE: &str = include_str!("../browser-scripts/inspection-prepare.js");
-const FINISH: &str = include_str!("../browser-scripts/inspection-finish.js");
-const MODEL: &str = include_str!("../browser-scripts/model.js");
-const THINKING: &str = include_str!("../browser-scripts/thinking.js");
+const SUBMISSION: &str = browser_script!("submission.js");
+const PREPARE: &str = browser_script!("inspection-prepare.js");
+const FINISH: &str = browser_script!("inspection-finish.js");
+const MODEL: &str = browser_script!("model.js");
+const THINKING: &str = browser_script!("thinking.js");
 /// Node MODEL_BUTTON_WAIT_MS: how long a missing composer pill may take to mount.
 const MODEL_BUTTON_WAIT: Duration = Duration::from_secs(20);
 /// How long one batch of renderer ownership controls (quarantine, release, picker cleanup) may
@@ -85,6 +85,7 @@ pub struct RendererReservation {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum RendererProvider {
     Chatgpt,
+    Gemini,
     Grok,
 }
 // This permit is created only from the exact positively cleaned disabled-Pro inspection.
@@ -113,6 +114,14 @@ impl RendererReservation {
     ) -> Result<Self> {
         crate::browser_grok::require(&page, timeout, cancel).await?;
         Self::acquire_provider(page, claim_id, RendererProvider::Grok, timeout, cancel).await
+    }
+    pub(crate) async fn acquire_gemini(
+        page: Cdp,
+        claim_id: String,
+        timeout: Duration,
+        cancel: &CancellationToken,
+    ) -> Result<Self> {
+        Self::acquire_provider(page, claim_id, RendererProvider::Gemini, timeout, cancel).await
     }
     /// Initial entry is separate from recovery, which must preserve the original
     /// document and never changes privacy or creates a second request.
@@ -381,7 +390,12 @@ impl RendererReservation {
         timeout: Duration,
         cancel: &CancellationToken,
     ) -> Result<()> {
-        let cfg = json!({"owner":self.owner,"action":action,"receipt":receipt,"inspection":self.inspection.take(),"provider":if self.provider==RendererProvider::Grok{"grok"}else{"chatgpt"}});
+        let provider = match self.provider {
+            RendererProvider::Chatgpt => "chatgpt",
+            RendererProvider::Gemini => "gemini",
+            RendererProvider::Grok => "grok",
+        };
+        let cfg = json!({"owner":self.owner,"action":action,"receipt":receipt,"inspection":self.inspection.take(),"provider":provider});
         let result = self
             .evaluate_tracked(SUBMISSION, &json!([cfg]), timeout, cancel)
             .await;
@@ -497,6 +511,32 @@ impl RendererReservation {
         let mut value = receipt.clone();
         value["digest"] = json!(sha256(&serde_json::to_vec(receipt)?));
         self.transition("acknowledge", Some(value), timeout, cancel)
+            .await?;
+        self.state = DispatchState::Acknowledged;
+        Ok(())
+    }
+    pub(crate) async fn acknowledge_gemini(
+        &mut self,
+        receipt: Value,
+        timeout: Duration,
+        cancel: &CancellationToken,
+    ) -> Result<()> {
+        anyhow::ensure!(
+            self.provider == RendererProvider::Gemini && self.state == DispatchState::Started,
+            "Gemini receipt requires its original started reservation"
+        );
+        anyhow::ensure!(
+            self.evaluate_mutation(
+                crate::browser_gemini::DOM,
+                json!({"action":"acknowledge","id":receipt["id"]}),
+                timeout,
+                cancel
+            )
+            .await?
+                == true,
+            "Gemini's original Temporary Chat no longer owns this dispatch"
+        );
+        self.transition("acknowledge", Some(receipt), timeout, cancel)
             .await?;
         self.state = DispatchState::Acknowledged;
         Ok(())
@@ -779,6 +819,7 @@ impl RendererReservation {
         cfg["owner"] = json!(self.owner);
         let function = match self.provider {
             RendererProvider::Chatgpt => crate::browser_privacy::guard(function),
+            RendererProvider::Gemini => function.to_owned(),
             RendererProvider::Grok => crate::browser_grok::guard(function),
         };
         let result = self
@@ -1242,30 +1283,28 @@ impl RendererReservation {
         let mut model = self.select_model(strategy, false, timeout, cancel).await?;
         model.requested_model = Some(requested.to_owned());
         // A requested Extra High never opens the Pro step, so it leaves Pro's usage alone.
-        let (level, outcome) = if level == "extra-high" {
+        let (level, outcome, fell_back) = if level == "extra-high" {
             (
                 "extra-high",
                 self.select_effort("extra-high", timeout, cancel).await?,
+                false,
             )
         } else {
             match self.select_pro(timeout, cancel).await? {
-                Ok(outcome) => ("pro", outcome),
+                Ok(outcome) => ("pro", outcome, false),
                 Err(permit) => {
                     self.note(format!(
                         "[browser] Confirmed owned Pro unavailability; trying {requested} with Extra High."
                     ));
-                    ("extra-high", self.fallback(permit, timeout, cancel).await?)
+                    (
+                        "extra-high",
+                        self.fallback(permit, timeout, cancel).await?,
+                        true,
+                    )
                 }
             }
         };
-        // Node ensureThinkingTime evidence: a selection that closed the picker verified as
-        // already selected, and the later verification keeps a switched status. Only GPT-6 and
-        // Latest reach here, and inferThinkingTargetModelKind finds no kind in either.
-        let selection = json!({
-            "status": if outcome["status"] == "switched" {"switched"} else {"already-selected"},
-            "targetModelKind": null,
-            "observedModelKind": outcome["modelKind"].as_str(),
-        });
+        let selection = pair_selection(&outcome, fell_back);
         self.observe_pair(model, level, selection, timeout, cancel)
             .await
     }
@@ -1352,6 +1391,21 @@ impl RendererReservation {
         policy::assert_browser_completion(Some(&model), Some(&thinking), Some(effective))?;
         Ok((model, thinking, effective.into()))
     }
+}
+/// Node ensureThinkingTime evidence: a selection that closed the picker verified as already
+/// selected, and the later verification keeps a switched status. Only GPT-6 and Latest reach
+/// here, and inferThinkingTargetModelKind finds no kind in either. A Pro request answered at
+/// Extra High records `fallbackFrom`, so the result can say it is not a Pro answer.
+fn pair_selection(outcome: &Value, fell_back: bool) -> Value {
+    let mut selection = json!({
+        "status": if outcome["status"] == "switched" {"switched"} else {"already-selected"},
+        "targetModelKind": null,
+        "observedModelKind": outcome["modelKind"].as_str(),
+    });
+    if fell_back {
+        selection["fallbackFrom"] = json!("pro");
+    }
+    selection
 }
 /// Node PickerSelectionError wording.
 fn picker(reason: &str) -> anyhow::Error {
@@ -1604,6 +1658,26 @@ mod cleanup_detail_tests {
 }
 
 #[cfg(test)]
+mod pair_selection_tests {
+    use serde_json::json;
+
+    #[test]
+    fn a_pro_fallback_is_recorded_in_the_selection() {
+        let outcome = json!({"status":"switched","modelKind":"thinking"});
+        let fell_back = super::pair_selection(&outcome, true);
+        assert_eq!(
+            fell_back,
+            json!({"status":"switched","targetModelKind":null,"observedModelKind":"thinking","fallbackFrom":"pro"})
+        );
+        let asked = super::pair_selection(&json!({"status":"already-selected"}), false);
+        assert_eq!(
+            asked,
+            json!({"status":"already-selected","targetModelKind":null,"observedModelKind":null})
+        );
+    }
+}
+
+#[cfg(test)]
 mod model_button_tests {
     #[test]
     fn model_button_is_the_page_scripts_selector() {
@@ -1647,3 +1721,6 @@ mod model_button_tests {
         );
     }
 }
+#[cfg(test)]
+#[path = "browser_renderer_coverage_tests.rs"]
+mod coverage_tests;

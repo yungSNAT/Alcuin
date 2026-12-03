@@ -356,9 +356,17 @@ fn route_logging_and_custom_base_classification_follow_the_reference() {
         providers::route_target(&long),
         format!("{}\u{2026}LIC-tail", "x".repeat(32))
     );
+    assert!(
+        providers::resolve_route(
+            "openai/gpt-6-astra",
+            &json!({"baseUrl":"not a url"}),
+            &Environment::new(),
+        )
+        .is_err()
+    );
     let (route, _) = providers::resolve_route(
         "openai/gpt-6-astra",
-        &json!({"baseUrl":"not a url"}),
+        &json!({"baseUrl":"https://api.openai.com/v1"}),
         &Environment::new(),
     )
     .unwrap();
@@ -522,6 +530,7 @@ fn over_budget_cli_runs_print_the_file_report_before_the_refusal() {
     .unwrap();
     let output = std::process::Command::new(env!("CARGO_BIN_EXE_alcuin"))
         .env_clear()
+        .envs(std::env::var_os("LLVM_PROFILE_FILE").map(|value| ("LLVM_PROFILE_FILE", value)))
         .env("ORACLE_DISABLE_NOTIFICATIONS", "1")
         .env("HOME", home.path())
         .env("USERPROFILE", home.path())
@@ -690,6 +699,7 @@ fn the_cli_refuses_a_capped_run_it_cannot_bound_before_creating_a_session() {
     let home = tempfile::tempdir().unwrap();
     let output = std::process::Command::new(env!("CARGO_BIN_EXE_alcuin"))
         .env_clear()
+        .envs(std::env::var_os("LLVM_PROFILE_FILE").map(|value| ("LLVM_PROFILE_FILE", value)))
         .env("ORACLE_DISABLE_NOTIFICATIONS", "1")
         .env("HOME", home.path())
         .env("USERPROFILE", home.path())

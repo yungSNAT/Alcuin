@@ -4,7 +4,6 @@ use crate::{
 };
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File, OpenOptions},
     io::Write,
@@ -302,9 +301,19 @@ impl DirectoryLock {
         Self::acquire_with(path, timeout, &mut |_| {})
     }
     pub(crate) fn acquire_until(path: &Path, deadline: Instant) -> Result<Self> {
+        Self::acquire_with_wait_until(path, deadline, deadline)
+    }
+    /// Limit retries on a busy lock separately from durable owner publication.
+    pub(crate) fn acquire_with_wait_until(
+        path: &Path,
+        wait_until: Instant,
+        deadline: Instant,
+    ) -> Result<Self> {
         Self::acquire_with_deadline(
             path,
-            deadline.saturating_duration_since(Instant::now()),
+            wait_until
+                .min(deadline)
+                .saturating_duration_since(Instant::now()),
             Some(deadline),
             &mut |_| {},
         )
@@ -586,10 +595,7 @@ impl RecoveryMutex {
         let identity = canonical.to_string_lossy().into_owned();
         #[cfg(windows)]
         let identity = normalise_windows_path_identity(&identity);
-        let digest: String = Sha256::digest(identity.as_bytes())
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect();
+        let digest: String = crate::artifacts::sha256(identity.as_bytes());
         #[cfg(unix)]
         {
             use std::os::unix::{fs::OpenOptionsExt, io::AsRawFd};
@@ -719,6 +725,24 @@ mod lock_race_tests {
         assert!(!path.exists());
     }
     #[test]
+    fn expired_wait_still_allows_uncontended_owner_publication() {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("PUBLIC-no-wait.lock");
+        let wait_until = Instant::now();
+        let deadline = wait_until + Duration::from_secs(5);
+        let lock = DirectoryLock::acquire_with_wait_until(&path, wait_until, deadline).unwrap();
+        let error = DirectoryLock::acquire_with_wait_until(&path, wait_until, deadline)
+            .err()
+            .expect("Never acquire a second lock over the existing owner");
+        assert!(
+            error
+                .to_string()
+                .contains("Timed out waiting for Alcuin directory lock")
+        );
+        lock.require_owned().unwrap();
+        lock.release().unwrap();
+    }
+    #[test]
     fn expiry_after_directory_creation_does_not_leave_an_ownerless_lock() {
         let home = tempfile::tempdir().unwrap();
         let path = home.path().join("PUBLIC-unpublished.lock");
@@ -786,10 +810,13 @@ mod lock_race_tests {
     fn bounded_lock_release_and_drop_do_not_restart_the_mutex_timeout() {
         let home = tempfile::tempdir().unwrap();
         let path = home.path().join("PUBLIC-bounded.lock");
-        let deadline = Instant::now() + Duration::from_millis(100);
+        // The acquisition gets 2 s, as a durable write on a busy runner outlasted 100 ms. The
+        // release starts once that deadline has passed, so it may wait for nothing.
+        let deadline = Instant::now() + Duration::from_secs(2);
         let lock = DirectoryLock::acquire_until(&path, deadline).unwrap();
         let mutex = RecoveryMutex::acquire(&path, Duration::from_secs(1)).unwrap();
         let owner = fs::read(path.join("owner.json")).unwrap();
+        std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
         let started = Instant::now();
         assert!(lock.release().is_err());
         assert!(started.elapsed() < Duration::from_secs(1));
@@ -797,10 +824,10 @@ mod lock_race_tests {
         drop(mutex);
 
         let other_path = home.path().join("PUBLIC-drop.lock");
-        let lock =
-            DirectoryLock::acquire_until(&other_path, Instant::now() + Duration::from_millis(100))
-                .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let lock = DirectoryLock::acquire_until(&other_path, deadline).unwrap();
         let mutex = RecoveryMutex::acquire(&other_path, Duration::from_secs(1)).unwrap();
+        std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
         let started = Instant::now();
         drop(lock);
         assert!(started.elapsed() < Duration::from_secs(1));
@@ -935,3 +962,6 @@ mod lock_race_tests {
         assert!(!path.exists());
     }
 }
+#[cfg(test)]
+#[path = "storage_coverage_tests.rs"]
+mod coverage_tests;

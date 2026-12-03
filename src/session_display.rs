@@ -177,6 +177,15 @@ pub(crate) fn response_owners(sessions: &[Value]) -> BTreeMap<String, String> {
     }
     owners
 }
+/// Whether an entry follows a previous response that no session in `sessions` owns, so a row
+/// could only name its parent from sessions outside them.
+pub(crate) fn unresolved_parent(entries: &[Value], sessions: &[Value]) -> bool {
+    let owners = response_owners(sessions);
+    entries.iter().any(|entry| {
+        lineage(entry, Some(&owners))
+            .is_some_and(|lineage| lineage.session.is_none() && lineage.response.is_some())
+    })
+}
 struct Lineage {
     response: Option<String>,
     session: Option<String>,
@@ -817,6 +826,74 @@ mod tests {
     use super::*;
     use serde_json::json;
     #[test]
+    fn model_filters_ignore_case_and_space_and_read_the_run_list_first() {
+        let runs =
+            json!({"model":"PUBLIC-solo","models":[{"model":"GPT-6"},{"model":"GPT-6-Pro"}]});
+        assert!(matches_model(&runs, " gpt-6-pro "));
+        assert!(matches_model(&runs, ""));
+        // With a run list, the session's own model is not consulted.
+        assert!(!matches_model(&runs, "public-solo"));
+        assert!(!matches_model(&runs, "gpt"));
+        let single = json!({"model":"GPT-6"});
+        assert!(matches_model(&single, "GPT-6"));
+        assert!(!matches_model(&single, "gpt-6-pro"));
+        assert!(!matches_model(&json!({}), "gpt-6"));
+    }
+    #[test]
+    fn relative_durations_and_sizes_follow_the_reference_units() {
+        let ago = |seconds: i64| {
+            let time = jiff::Timestamp::now() - jiff::SignedDuration::from_secs(seconds);
+            relative_duration(&time.to_string())
+        };
+        for (seconds, text) in [
+            (30, "30s"),
+            (300, "5m"),
+            (307, "5m 7s"),
+            (7_200, "2h"),
+            (7_380, "2h 3m"),
+            (259_200, "3d"),
+            (273_600, "3d 4h"),
+        ] {
+            assert_eq!(ago(seconds).as_deref(), Some(text), "{seconds}");
+        }
+        // A time a moment ago still reads as 1 second, never 0.
+        assert_eq!(ago(0).as_deref(), Some("1s"));
+        assert_eq!(ago(-3_600), None);
+        assert_eq!(relative_duration("PUBLIC not a time"), None);
+        assert_eq!(bytes(512.0), "512 B");
+        assert_eq!(bytes(1_536.0), "1.5 KB");
+        assert_eq!(bytes(3.0 * 1024.0 * 1024.0), "3.0 MB");
+    }
+    #[test]
+    fn a_running_browser_session_with_dead_owners_names_the_harvest_command() {
+        let meta = json!({"id":"PUBLIC-run","status":"running","mode":"browser","lifecycle":{"workerPid":u32::MAX},"browser":{"runtime":{"chromePort":9222}}});
+        assert_eq!(
+            recovery_notice(&meta).as_deref(),
+            Some(
+                "Worker exited for PUBLIC-run; stored status remains running. Use \"alcuin session PUBLIC-run --harvest\" to inspect the saved conversation."
+            )
+        );
+        let mut endpoint = meta.clone();
+        endpoint["browser"]["runtime"] =
+            json!({"chromeBrowserWSEndpoint":"ws://127.0.0.1:9222/devtools/browser/PUBLIC"});
+        assert!(recovery_notice(&endpoint).is_some());
+        for (pointer, value) in [
+            ("/status", json!("completed")),
+            ("/mode", json!("api")),
+            ("/lifecycle/workerPid", json!(0)),
+            (
+                "/browser/runtime",
+                json!({"chromePort":0,"chromeBrowserWSEndpoint":" "}),
+            ),
+            // A live worker is not reported as gone.
+            ("/lifecycle/workerPid", json!(std::process::id())),
+        ] {
+            let mut changed = meta.clone();
+            *changed.pointer_mut(pointer).unwrap() = value;
+            assert_eq!(recovery_notice(&changed), None, "{pointer}");
+        }
+    }
+    #[test]
     fn table_rows_follow_the_reference_columns() {
         assert_eq!(
             table_header(),
@@ -882,6 +959,16 @@ mod tests {
         assert_eq!(execution_label(&json!({"mode":"browser"})), "browser");
     }
     #[test]
+    fn a_parent_named_only_by_a_response_no_session_read_owns_is_unresolved() {
+        let parent = json!({"id":"public-parent","response":{"responseId":"resp_PUBLIC_parent_response_1234"}});
+        let child = json!({"id":"public-child","options":{"previousResponseId":"resp_PUBLIC_parent_response_1234"}});
+        let named = json!({"id":"public-named","options":{"followupSessionId":"public-gone","previousResponseId":"resp_PUBLIC_gone_response_99999"}});
+        let root = json!({"id":"public-root"});
+        assert!(unresolved_parent(std::slice::from_ref(&child), &[]));
+        assert!(!unresolved_parent(std::slice::from_ref(&child), &[parent]));
+        assert!(!unresolved_parent(&[named, root], &[]));
+    }
+    #[test]
     fn attach_metadata_and_summary_follow_the_reference_lines() {
         let meta = json!({"id":"public-attach","status":"completed","createdAt":"2026-10-26T01:00:00.000Z","model":"gpt-6-astra","mode":"api","elapsedMs":1500,
             "lifecycle":{"engine":"api","execution":"background","attached":false,"reattachCommand":"alcuin session public-attach"},
@@ -924,3 +1011,9 @@ mod tests {
         assert_eq!(trim_before_first_answer("no heading\n"), "no heading\n");
     }
 }
+#[cfg(test)]
+#[path = "session_display_coverage2_tests.rs"]
+mod coverage2_tests;
+#[cfg(test)]
+#[path = "session_display_coverage_tests.rs"]
+mod coverage_tests;

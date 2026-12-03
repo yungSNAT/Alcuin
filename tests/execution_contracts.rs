@@ -271,6 +271,53 @@ async fn background_retrieval_retries_only_connection_failures_with_capped_delay
     }
 }
 #[tokio::test(start_paused = true)]
+async fn an_acknowledged_response_is_retained_when_polling_times_out() {
+    for (background, seconds, expected_reads) in [(true, 4, 0), (true, 6, 1), (false, 1, 0)] {
+        let status = if background { "queued" } else { "in_progress" };
+        let response = json!({"id":"resp_public","status":status});
+        let (_home, store, id, identity, inner) = fixture(
+            response.clone(),
+            json!({"background":background,"timeoutSeconds":seconds}),
+        );
+        let provider = RetryProvider {
+            inner,
+            failures: 1,
+            api_error: false,
+            reads_at: Mutex::new(vec![]),
+        };
+        let error =
+            execution::execute(&store, &id, &provider, &identity, &CancellationToken::new())
+                .await
+                .unwrap_err();
+        let failure = error.downcast_ref::<ProviderError>().unwrap();
+        assert_eq!(failure.reason, FailureReason::ClientTimeout);
+        assert_eq!(
+            failure.message,
+            if background {
+                "Timed out waiting for API background response to finish."
+            } else {
+                "Timed out waiting for API response after 1s."
+            }
+        );
+        assert_eq!(provider.inner.sends.load(Ordering::SeqCst), 1);
+        assert_eq!(provider.reads_at.lock().unwrap().len(), expected_reads);
+        let meta = store.require(&id).unwrap();
+        assert_eq!(meta["status"], "error");
+        assert_eq!(meta["dispatch"]["state"], "uncertain");
+        assert_eq!(meta["dispatch"]["responseId"], "resp_public");
+        assert_eq!(meta["recoveryRequired"], true);
+        assert!(meta.get("capturedAnswer").is_none());
+        assert!(
+            meta["artifacts"]
+                .as_array()
+                .is_none_or(|items| items.iter().all(|item| item["kind"] != "transcript"))
+        );
+        let saved = fs::read(store.directory(&id).unwrap().join("provider-response.json")).unwrap();
+        assert_eq!(serde_json::from_slice::<Value>(&saved).unwrap(), response);
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn foreground_uses_two_second_grace_poll_and_allows_completed_answers_without_ids() {
     let (_home, store, id, identity, provider) = fixture(
         json!({"id":"resp_public","status":"in_progress"}),
@@ -458,6 +505,36 @@ async fn positive_response_is_captured_and_published_once_with_exact_bytes() {
     assert_eq!(provider.sends.load(Ordering::SeqCst), 1);
     assert!(!home.path().join("output.md").exists());
 }
+
+#[tokio::test]
+async fn missing_or_incomplete_saved_request_stops_before_provider_send() {
+    let (_home, store, id, identity, provider) = fixture(completed(), json!({}));
+    let request_path = store.directory(&id).unwrap().join("dispatch-request.json");
+    let cancel = CancellationToken::new();
+
+    fs::remove_file(&request_path).unwrap();
+    let missing = execution::execute(&store, &id, &provider, &identity, &cancel)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        missing.downcast_ref::<std::io::Error>().unwrap().kind(),
+        std::io::ErrorKind::NotFound
+    );
+
+    fs::write(request_path, b"{").unwrap();
+    let incomplete = execution::execute(&store, &id, &provider, &identity, &cancel)
+        .await
+        .unwrap_err();
+    assert!(
+        incomplete
+            .downcast_ref::<serde_json::Error>()
+            .unwrap()
+            .is_eof()
+    );
+    assert_eq!(provider.sends.load(Ordering::SeqCst), 0);
+    assert!(store.require(&id).unwrap().get("dispatch").is_none());
+}
+
 #[tokio::test]
 async fn lost_provider_acknowledgement_retains_reservation_and_forbids_duplicate_send() {
     let (_home, store, id, identity, provider) = fixture(Value::Null, json!({}));

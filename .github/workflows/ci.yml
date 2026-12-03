@@ -110,18 +110,20 @@ jobs:
       - if: matrix.shard != 2 && env.SKIP != 'true'
         run: cargo clippy --all-targets --locked -- -D warnings && cargo clippy --all-targets --locked --manifest-path packaging/smoke/Cargo.toml -- -D warnings
       # The release smoke test's own test needs a Unix shell.
-      - if: runner.os != 'Windows'
+      - if: runner.os == 'macOS' || (runner.os == 'Linux' && runner.arch == 'ARM64')
         run: cargo test --locked --manifest-path packaging/smoke/Cargo.toml
       # Coverage needs llvm-tools and a prebuilt cargo-llvm-cov, with no fallback to compiling it.
       - if: runner.os == 'Linux' && runner.arch == 'X64'
         run: rustup component add llvm-tools
       - if: runner.os == 'Linux' && runner.arch == 'X64'
-        uses: taiki-e/install-action@3a3daafd3b7f23b8f65d9f5ba2db203fb59b79e2 # v2.90.2
+        uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
         with:
           tool: cargo-llvm-cov@0.9.1
           fallback: none
+      - if: runner.os == 'Linux' && runner.arch == 'X64'
+        run: cargo llvm-cov --locked --manifest-path packaging/smoke/Cargo.toml --lcov --output-path coverage-smoke.lcov
       - if: runner.os == 'Windows' && env.SKIP != 'true'
-        uses: taiki-e/install-action@3a3daafd3b7f23b8f65d9f5ba2db203fb59b79e2 # v2.90.2
+        uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
         with:
           tool: cargo-nextest@0.9.150
           fallback: none
@@ -142,7 +144,45 @@ jobs:
           TMP: ${{ runner.temp }}
       # The x86_64 Linux leg runs the same tests under cargo-llvm-cov for the Codecov report.
       - if: runner.os == 'Linux' && runner.arch == 'X64'
-        run: cargo llvm-cov --locked --lcov --output-path coverage-rust.lcov -- --test-threads=2
+        run: |
+          # The following runs retain their profiles for the report. Start with this job's data.
+          cargo llvm-cov clean --workspace
+          cargo llvm-cov --no-report --locked -- --test-threads=2
+        env:
+          TEMP: ${{ runner.temp }}
+          TMP: ${{ runner.temp }}
+      # Peak RSS belongs to the process. Run each fixture in its own test process.
+      - name: Exercise isolated memory regressions
+        if: runner.os == 'Linux' && runner.arch == 'X64'
+        run: |
+          for test in \
+            browser_images::tests::saved_image_recovery_has_bounded_peak_rss \
+            browser_output::tests::streamed_file_exports_have_bounded_peak_rss \
+            remote_host::artifact::tests::remote_artifact_stream_has_bounded_peak_rss
+          do
+            cargo llvm-cov --no-report --locked --lib -- --ignored --exact --test-threads=1 "$test"
+          done
+        env:
+          TEMP: ${{ runner.temp }}
+          TMP: ${{ runner.temp }}
+      # The ignored native fixtures drive a real browser through launch, ownership and profile
+      # disposal, code no other test reaches. They exec /usr/lib/chromium/chromium, which is
+      # Google Chrome on the runner, and some need a display. The fixtures pass Chrome DISPLAY
+      # but not XAUTHORITY, so the disposable display takes any local client (-ac).
+      - if: runner.os == 'Linux' && runner.arch == 'X64'
+        run: |
+          sudo mkdir -p /usr/lib/chromium
+          sudo ln -s /opt/google/chrome/chrome /usr/lib/chromium/chromium
+          xvfb-run -a -s "-screen 0 1280x1024x24 -ac" cargo llvm-cov --no-report --locked --lib -- --ignored --test-threads=1 \
+            native_temporary_chat_predicate_and_retained_send_guard \
+            native_persistent_idle_browser_exits_without_removing_its_profile \
+            copied_profile_reuses_synthetic_cookies_and_removes_only_its_owned_copy \
+            explicit_cookie_bootstrap_holds_the_original_launch_lock_until_seeding \
+            home_cookie_bootstrap_holds_the_original_launch_lock_until_seeding \
+            fresh_ordinary_profile_is_seeded_privately_and_disposed_only_when_untouched \
+            real_chromium_on_prefixed_profiles_owns_only_its_own \
+            grok_borrows_only_the_verified_browser_left_on_its_profile
+          cargo llvm-cov report --lcov --output-path coverage-rust.lcov
         env:
           TEMP: ${{ runner.temp }}
           TMP: ${{ runner.temp }}
@@ -150,7 +190,9 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: coverage-rust
-          path: coverage-rust.lcov
+          path: |
+            coverage-rust.lcov
+            coverage-smoke.lcov
           retention-days: 1
 
   # This fixture test is #[ignore]d only because it needs an installed Chrome. It drives
@@ -186,6 +228,7 @@ jobs:
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo test --locked native_temporary_chat_predicate_and_retained_send_guard -- --ignored
+      - run: cargo test --locked --lib native_chrome_on_another_profile_leaves_a_macos_profile_free -- --ignored --nocapture
 
   # The upload runs apart from the tests so the OIDC token is never available
   # while test code runs. A Codecov outage fails only this job.
@@ -209,6 +252,6 @@ jobs:
       - uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
         with:
           use_oidc: true
-          files: coverage-rust.lcov
+          files: coverage-rust.lcov,coverage-smoke.lcov
           disable_search: true
           fail_ci_if_error: true

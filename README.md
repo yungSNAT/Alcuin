@@ -10,8 +10,8 @@
 <div align="center">
 
 [![tests](https://github.com/yungSNAT/Alcuin/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/yungSNAT/Alcuin/actions/workflows/ci.yml) [![Codecov](https://codecov.io/gh/yungSNAT/Alcuin/graph/badge.svg)](https://codecov.io/gh/yungSNAT/Alcuin) [![CodeQL](https://github.com/yungSNAT/Alcuin/actions/workflows/codeql.yml/badge.svg?branch=main)](https://github.com/yungSNAT/Alcuin/actions/workflows/codeql.yml) [![OSV-Scanner](https://github.com/yungSNAT/Alcuin/actions/workflows/osv-scanner.yml/badge.svg?branch=main)](https://github.com/yungSNAT/Alcuin/actions/workflows/osv-scanner.yml) [![SonarCloud](https://sonarcloud.io/api/project_badges/measure?project=EquityBot_Industrious&metric=alert_status)](https://sonarcloud.io/summary/new_code?id=EquityBot_Industrious) [![Codacy code quality](https://app.codacy.com/project/badge/Grade/64b01c5d3b174763951ce4fa40124a84)](https://app.codacy.com/gh/yungSNAT/Alcuin/dashboard)<br>
-[![OpenSSF Scorecard](https://raw.githubusercontent.com/ryanduguid/.github/badges/EquityBot/Alcuin.svg)](https://scorecard.dev/viewer/?uri=github.com/yungSNAT/Alcuin)<br>
-[![rust: 1.99+](.github/assets/badges/rust.svg)](https://www.rust-lang.org/) [![licence: FSL-1.1-ALv2](.github/assets/badges/licence.svg)](LICENSE)
+[![OpenSSF Scorecard](https://raw.githubusercontent.com/ryanduguid/.github/badges/yungSNAT/Alcuin.svg)](https://scorecard.dev/viewer/?uri=github.com/yungSNAT/Alcuin) [![SLSA build provenance](.github/assets/badges/slsa.svg)](https://github.com/yungSNAT/Alcuin/attestations) [![VirusTotal](.github/assets/badges/virustotal.svg)](https://github.com/yungSNAT/Alcuin/releases/latest)<br>
+[![Latest release](https://img.shields.io/github/v/release/yungSNAT/Alcuin?style=flat&label=release&labelColor=000000&color=66023C)](https://github.com/yungSNAT/Alcuin/releases/latest) [![rust: 1.99+](.github/assets/badges/rust.svg)](https://www.rust-lang.org/) [![licence: Apache-2.0](.github/assets/badges/licence.svg)](LICENSE)
 
 [Install](#install) · [Use](#use) · [Settings and storage](#settings-and-storage) · [Known limitations](#known-limitations) · [Security](#security) · [When to choose something else](#when-to-choose-something-else) · [Development](#development) · [Credits](#credits) · [Licence](#licence)
 
@@ -19,15 +19,15 @@ Guides: [Quickstart](docs/quickstart.md) · [Install, update and remove](docs/in
 
 </div>
 
-Alcuin sends a question and the source files you choose to ChatGPT, or to the OpenAI or Azure OpenAI API, and saves the answer as a durable session. It runs as a CLI (`alcuin`) and a stdio MCP server (`alcuin-mcp`) on Windows, Linux and macOS (Apple silicon, from the first release after v0.1.0).
+Alcuin sends a question and the source files you choose to ChatGPT, or to the OpenAI or Azure OpenAI API, and saves the answer as a durable session. It runs as a CLI (`alcuin`) and a stdio MCP server (`alcuin-mcp`) on Windows, Linux and macOS (Apple silicon, from v0.2.0).
 
-It is a Rust port of [Oracle](https://github.com/steipete/oracle) by Peter Steinberger, made from a private fork of Oracle that has since been retired. Use Oracle itself for Gemini, Claude or multi-model runs, or on an Intel Mac: see [When to choose something else](#when-to-choose-something-else).
+It is a Rust port of [Oracle](https://github.com/steipete/oracle) by Peter Steinberger, made from a private fork of Oracle that has since been retired. See [When to choose something else](#when-to-choose-something-else) for API and platform alternatives.
 
 ## Install
 
 One command installs both binaries from the latest release, after checking the archive's SHA-256 checksum and that the binary runs on your machine.
 
-Linux, or macOS from the first release after v0.1.0, into `~/.local/bin`:
+Linux, or macOS on Apple silicon, into `~/.local/bin`:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/yungSNAT/Alcuin/main/install.sh | sh
@@ -39,35 +39,11 @@ Windows, in PowerShell, into `%LOCALAPPDATA%\Programs\Alcuin`, which it adds to 
 irm https://raw.githubusercontent.com/yungSNAT/Alcuin/main/install.ps1 | iex
 ```
 
-[Install](docs/install.md) covers the scripts' options. To check each step yourself, and the build provenance too, download both binaries from the [latest release](https://github.com/yungSNAT/Alcuin/releases/latest), built for Linux (x86_64, glibc 2.39 or later, such as Ubuntu 24.04) and Windows (x86_64); [Install](docs/install.md#macos) covers macOS. Keep `alcuin` and `alcuin-mcp` in the same folder: the MCP server starts the CLI beside it for detached runs. Each block checks the archive's SHA-256 checksum, unpacks it and, with the [GitHub CLI](https://cli.github.com/), verifies its build provenance attestation.
+With Node.js 20 or later, from the first release after v0.2.0, the release's `alcuin-<version>.tgz` is an npm launcher: `npm install -g https://github.com/yungSNAT/Alcuin/releases/download/v<version>/alcuin-<version>.tgz` installs `alcuin` and `alcuin-mcp` commands that download that release's binaries on first run and check them against checksums shipped inside the package ([npm/alcuin](npm/alcuin/README.md)).
 
-Linux (put `~/.local/bin` on your `PATH`):
+[Install](docs/install.md) covers the scripts' options and, to check each step yourself, including the build provenance, the manual download for each platform from the [latest release](https://github.com/yungSNAT/Alcuin/releases/latest). Keep `alcuin` and `alcuin-mcp` in the same folder: the MCP server starts the CLI beside it for detached runs.
 
-```sh
-t=alcuin-x86_64-unknown-linux-gnu
-curl -fsSLO "https://github.com/yungSNAT/Alcuin/releases/latest/download/$t.tar.gz"
-curl -fsSLO "https://github.com/yungSNAT/Alcuin/releases/latest/download/$t.tar.gz.sha256"
-sha256sum -c "$t.tar.gz.sha256"
-gh attestation verify "$t.tar.gz" --repo yungSNAT/Alcuin
-tar -xzf "$t.tar.gz"
-mkdir -p ~/.local/bin && cp "$t/alcuin" "$t/alcuin-mcp" ~/.local/bin/
-alcuin --version
-```
-
-Windows, in PowerShell (then add `%LOCALAPPDATA%\Programs\Alcuin\alcuin-x86_64-pc-windows-msvc` to your `PATH`):
-
-```powershell
-$t = 'alcuin-x86_64-pc-windows-msvc'
-$base = 'https://github.com/yungSNAT/Alcuin/releases/latest/download'
-Invoke-WebRequest "$base/$t.zip" -OutFile "$t.zip"
-Invoke-WebRequest "$base/$t.zip.sha256" -OutFile "$t.zip.sha256"
-if ((Get-FileHash "$t.zip" -Algorithm SHA256).Hash -ne (Get-Content "$t.zip.sha256").Split(' ')[0]) { throw "Checksum mismatch: $t.zip" }
-gh attestation verify "$t.zip" --repo yungSNAT/Alcuin
-Expand-Archive "$t.zip" -DestinationPath "$env:LOCALAPPDATA\Programs\Alcuin" -Force
-& "$env:LOCALAPPDATA\Programs\Alcuin\$t\alcuin.exe" --version
-```
-
-For Claude Desktop, the same release has [`alcuin.mcpb`](https://github.com/yungSNAT/Alcuin/releases/latest/download/alcuin.mcpb), an MCP bundle holding `alcuin-mcp` for both platforms; open it with Claude Desktop to install the server as an extension.
+For Claude Desktop, the same release has [`alcuin.mcpb`](https://github.com/yungSNAT/Alcuin/releases/latest/download/alcuin.mcpb), an MCP bundle holding `alcuin-mcp` for Windows (x64), Linux (x64 and aarch64) and macOS (Apple silicon); open it with Claude Desktop to install the server as an extension.
 
 For Claude Code, with both binaries on your `PATH`, install the plugin from this repository. It runs `alcuin-mcp` with the browser profile you sign in to under [Use](#use) and adds the skill below ([MCP setup](docs/mcp.md#claude-code-plugin)):
 
@@ -125,7 +101,7 @@ Then run consultations with `--engine browser`. Each new request opens a Tempora
 
 **Checking an answer's evidence.** `alcuin ground <id>` flags each `path:line` citation in a saved answer that runs past the end of a sent file or names a file the session did not send, and each quote of 8 or more characters found in neither the sent files nor the prompt. It exits 1 when it flags anything, 0 when it flags nothing and 2 when it cannot check; `alcuin ground <id> --json` prints every citation and quote with its status. [Sessions and checking answers](docs/sessions.md#check-an-answers-evidence) has a worked example, the rules and the limits.
 
-**MCP.** `alcuin-mcp` serves `consult`, `wait`, `sessions`, `ground` and `project_sources` to any MCP client. `alcuin bridge codex-config --local-browser` and `alcuin bridge claude-config --local-browser` print a server entry that uses the browser profile you sign in to above; without `--local-browser` they print entries for the remote browser bridge ([Install](#install)). [MCP setup](docs/mcp.md) describes each tool's results.
+**MCP.** `alcuin-mcp` serves `consult`, `wait`, `sessions`, `ground` and `project_sources` to any MCP client; [Install](#install) covers adding it to Claude Desktop, Claude Code and Codex. [MCP setup](docs/mcp.md) describes each tool's results.
 
 **Remote browser.** `alcuin serve` runs the browser on one machine for clients elsewhere; see `alcuin bridge --help`. It listens on 127.0.0.1 unless you pass `--host`. Its traffic, including the access token and attachments, is plain HTTP, so reach it through an SSH tunnel or a trusted network.
 
@@ -137,8 +113,8 @@ Alcuin keeps Oracle's names so existing setups carry over: settings use `ORACLE_
 
 ## Known limitations
 
-- Windows, Linux and macOS on Apple silicon; macOS from the first release after v0.1.0. On macOS, CI runs the offline tests and the Chrome fixture test; no browser run has been checked against live ChatGPT there. Intel Macs, WSL-launched Chrome and the terminal UI (`tui`) are not supported.
-- Providers are ChatGPT in the browser, the OpenAI and Azure OpenAI APIs, and Grok in the browser as an optional fallback (`--browser-fallback grok`) or directly (`--browser-provider grok`, which never opens ChatGPT); a run that uploads attachments never falls back to Grok, and Grok-direct refuses `--file`. Gemini, Claude, multi-model and custom gateways from Oracle are not included.
+- Windows, Linux and macOS on Apple silicon; macOS from v0.2.0. On macOS, CI runs the offline tests and the Chrome fixture test; no browser run has been checked against live ChatGPT there. Intel Macs, WSL-launched Chrome and the terminal UI (`tui`) are not supported.
+- Providers are ChatGPT in the browser, the OpenAI and Azure OpenAI APIs, and Gemini or Grok in the browser, each in its own signed-in profile, as an optional fallback (`--browser-fallback gemini` or `grok`) or directly (`--browser-provider gemini` or `grok`, which never opens ChatGPT). Gemini runs require Temporary Chat, Gemini 4 Neon and High thinking; the Gemini route is tested against a stand-in page and has not yet been checked against a signed-in Gemini account. Grok runs use Private Chat. A run that uploads attachments never falls back, and the direct routes refuse `--file`. The fallback fires only when the first ChatGPT dispatch is uncertain and its bounded read-only recovery has expired; a certainly-unsent failure takes the fresh-tab ChatGPT retry and never switches. With the fallback configured or passed, a prompt ChatGPT may already have received is sent once to the second provider. Claude, multi-model and custom gateways from Oracle are not included.
 - A failed API dispatch saves the transport reason and response metadata, not Oracle's structured `error` object.
 - Model labels in the ChatGPT interface do not prove which backend model answered.
 - OpenAI's Terms of Use say you may not 'Automatically or programmatically extract data or Output', which browser runs may fall under; check the terms that govern your account first. ChatGPT Plus offers neither Pro nor Extra High thinking, so browser runs need a Pro, Business or Enterprise plan, subject to OpenAI's rollout and workspace settings. See [SECURITY.md](SECURITY.md#openais-terms-and-chatgpt-plans).
@@ -156,10 +132,10 @@ Read [SECURITY.md](SECURITY.md) before attaching files: everything you attach go
 
 Alcuin suits you if you want a model from another vendor to answer about a fixed set of files, and to keep every answer. Other tools fit other needs:
 
-- **A second look from the same family, with nothing to install:** Claude Code's [advisor tool](https://code.claude.com/docs/en/advisor) lets Claude consult a stronger Claude model, which reads the whole conversation.
-- **Review without driving a web page:** OpenAI's [codex-plugin-cc](https://github.com/openai/codex-plugin-cc) runs Codex reviews from Claude Code. Codex reads what it chooses, not a packet you fix in advance.
-- **Several models at once:** [consult-llm](https://github.com/raine/consult-llm) and [pal-mcp-server](https://github.com/BeehiveInnovations/pal-mcp-server) consult several providers through their APIs or local CLIs.
-- **Gemini, Claude or an Intel Mac:** [Oracle](https://github.com/steipete/oracle), the tool Alcuin is ported from.
+- **A second look from the same family, with nothing to install:** some coding agents can consult a stronger model of their own family, which reads the whole conversation.
+- **Review without driving a web page:** comparable tools run another vendor's coding agent as a reviewer inside yours. That agent reads what it chooses, not a packet you fix in advance.
+- **Several models at once:** comparable tools consult several providers through their APIs or local CLIs.
+- **The Gemini API, Claude or an Intel Mac:** the tool Alcuin is ported from, named above.
 
 ## Development
 
@@ -173,13 +149,13 @@ cargo test --locked -- --test-threads=1
 
 ## Credits
 
-Alcuin is a Rust port of [Oracle](https://github.com/steipete/oracle) by Peter Steinberger, made from a private fork of Oracle that has since been retired.
-
 The banner's lettering and emblem are drawn from Cascadia Mono and Besley glyphs (SIL OFL 1.1).
 
 ## Licence
 
-FSL-1.1-ALv2 (Functional Source License, Version 1.1, ALv2 Future License); see [LICENSE](LICENSE). Two years after its release, each version also becomes available under Apache-2.0. Oracle's MIT notice and third-party notices are in [NOTICE](NOTICE).
+Apache-2.0; see [LICENSE](LICENSE). If you redistribute this work or build on it, keep the attribution in [NOTICE](NOTICE). Oracle's MIT notice and third-party notices are in [NOTICE](NOTICE).
+
+Earlier versions, including the 0.1.0 release, stay under the licence they were released with, FSL-1.1-ALv2 for Ryan Duguid's work; each becomes available under Apache-2.0 2 years after it was made available.
 
 ---
 

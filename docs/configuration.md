@@ -66,7 +66,8 @@ alcuin --dry-run json -p "Review main.rs please" --file src/main.rs
 | `browser.manualLoginProfileDir` | Where that profile lives | `--browser-manual-login-profile-dir` |
 | `browser.chromePath` | Chrome or Chromium executable | `--browser-chrome-path` |
 | `browser.chatgptUrl` | ChatGPT URL, such as a project's | `--chatgpt-url` |
-| `browser.timeoutMs` | Longest a browser run may take, in milliseconds | `--browser-timeout` |
+| `browser.timeoutMs` | Longest a browser run may wait for the answer after the send, in milliseconds | `--browser-timeout` |
+| `browser.slotWaitMs` | Longest a browser run may wait for a free tab before it starts, in milliseconds (7,200,000, 2 hours, by default) | `--browser-slot-wait` |
 | `browser.maxConcurrentTabs` | Most ChatGPT tabs open at once in one profile | `--browser-max-concurrent-tabs` |
 | `browser.archiveConversations` | `auto`, `always` or `never` | `--browser-archive` |
 | `browser.endMarker` | Ask for an end line and save an answer without it as `partial` | `--browser-end-marker` |
@@ -92,7 +93,7 @@ When both are set, the lower cap applies, so a run or an MCP client can tighten 
 A project file comes with the code you are reviewing, so Alcuin reads only these keys from it and ignores the rest:
 
 - `engine`, only as `browser`; and `model`, `search`, `maxFileSizeBytes`, `notify`, `heartbeatSeconds`, `filesReport` and `background`;
-- under `browser`: `attachRunning`, `timeoutMs`, `inputTimeoutMs`, `approvalWaitMs`, `attachmentTimeoutMs`, `profileLockTimeoutMs`, `maxConcurrentTabs`, `cookieSyncWaitMs`, `hideWindow`, `keepBrowser`, `modelStrategy`, `thinkingTime`, `researchMode`, `archiveConversations` and `manualLogin`;
+- under `browser`: `attachRunning`, `timeoutMs`, `slotWaitMs`, `inputTimeoutMs`, `approvalWaitMs`, `attachmentTimeoutMs`, `profileLockTimeoutMs`, `maxConcurrentTabs`, `cookieSyncWaitMs`, `hideWindow`, `keepBrowser`, `modelStrategy`, `thinkingTime`, `researchMode`, `archiveConversations` and `manualLogin`;
 - `browser.chatgptUrl`, only when it is a ChatGPT address.
 
 Keys such as `browser.chromePath`, `apiBaseUrl`, `azure` and `promptSuffix`, and `engine` set to `api`, are read from the user file only, so a cloned repository cannot point Alcuin at another program or endpoint, make a run a paid API run or add text to every prompt.
@@ -121,7 +122,7 @@ Alcuin keeps Oracle's names, so existing setups carry over.
 
 | Variable | Effect |
 | --- | --- |
-| `ORACLE_HOME_DIR` | Folder for sessions, the Grok profile and the user config (default `~/.oracle`); the ChatGPT browser profile stays in `~/.oracle/browser-profile` |
+| `ORACLE_HOME_DIR` | Folder for sessions, alternate provider profiles and the user config (default `~/.oracle`). The ChatGPT browser profile stays in `~/.oracle/browser-profile` |
 | `ORACLE_ENGINE` | `api` or `browser`; any other value is ignored |
 | `ORACLE_MAX_FILE_SIZE_BYTES` | File size limit, in bytes |
 | `ORACLE_MIN_PROMPT_CHARS` | Shortest prompt an API run accepts (default 10; a browser run always needs 10) |
@@ -131,5 +132,5 @@ Alcuin keeps Oracle's names, so existing setups carry over.
 | `ORACLE_DISABLE_NOTIFICATIONS` | `1` turns notifications off |
 | `CHROME_PATH` | Chrome or Chromium executable to use |
 | `OPENAI_API_KEY`, `OPENAI_BASE_URL` | OpenAI API key and base URL (an `api.openai.com` host) |
-| `AZURE_OPENAI_API_KEY`, `AZURE_OPENAI_ENDPOINT`, `AZURE_OPENAI_DEPLOYMENT`, `AZURE_OPENAI_API_VERSION` | Azure OpenAI |
+| `AZURE_OPENAI_API_KEY`, `AZURE_OPENAI_ENDPOINT`, `AZURE_OPENAI_DEPLOYMENT`, `AZURE_OPENAI_API_VERSION` | Azure OpenAI. Without `AZURE_OPENAI_API_KEY`, `OPENAI_API_KEY` is used only for a Microsoft-run endpoint (`*.openai.azure.com`, `*.cognitiveservices.azure.com`, `*.services.ai.azure.com`, and the `.azure.us` forms) |
 | `ORACLE_REMOTE_HOST`, `ORACLE_REMOTE_TOKEN` | A remote `alcuin serve` and its access token |

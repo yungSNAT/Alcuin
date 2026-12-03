@@ -2,7 +2,11 @@
 use crate::{browser_disposition::TargetCreation, browser_profile::TabLease, cdp::Cdp};
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
-use std::{sync::Arc, time::Duration};
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
 use tokio::{
     sync::{Mutex, oneshot},
     time::Instant,
@@ -35,17 +39,36 @@ pub enum AllocationState {
     Unconfirmed(Option<String>),
 }
 
+#[derive(Clone, Debug)]
+pub(crate) struct LastPageScope {
+    pub(crate) home: PathBuf,
+    pub(crate) host: String,
+    pub(crate) port: u16,
+}
+
 pub struct TargetAcquisition {
     state: Arc<Mutex<AllocationState>>,
+    last_page: Option<LastPageScope>,
 }
 impl Default for TargetAcquisition {
     fn default() -> Self {
         Self {
             state: Arc::new(Mutex::new(AllocationState::Idle)),
+            last_page: None,
         }
     }
 }
 impl TargetAcquisition {
+    pub(crate) fn for_browser(home: &Path, host: &str, port: u16) -> Self {
+        Self {
+            last_page: Some(LastPageScope {
+                home: home.to_owned(),
+                host: host.to_owned(),
+                port,
+            }),
+            ..Self::default()
+        }
+    }
     pub async fn state(&self) -> AllocationState {
         self.state.lock().await.clone()
     }
@@ -100,6 +123,7 @@ impl TargetAcquisition {
         drop(allocation);
         let state = self.state.clone();
         let token = cancel.clone();
+        let last_page = self.last_page.clone();
         let (reply, answer) = oneshot::channel();
         // Keep observing allocation after caller cancellation. The raw acknowledgement supplies
         // the exact late target identity; a lost acknowledgement leaves admission retained until
@@ -142,6 +166,7 @@ impl TargetAcquisition {
                         ),
                         None => TargetCreation::allocated(&id),
                     }),
+                    last_page,
                 };
                 if token.is_cancelled() {
                     target.retire_unused(LATE_CLEANUP).await?;
@@ -178,6 +203,7 @@ pub struct OwnedTarget {
     lease: Arc<TabLease>,
     retired: bool,
     creation: Option<TargetCreation>,
+    last_page: Option<LastPageScope>,
 }
 impl OwnedTarget {
     pub async fn handover_open_observation(
@@ -194,10 +220,12 @@ impl OwnedTarget {
             .handover_observation(creation, &self.id, url, deadline, cancel)
     }
     pub(crate) async fn close_observation(&mut self, url: &str, timeout: Duration) -> Result<()> {
+        anyhow::ensure!(
+            self.last_page.is_some(),
+            "Observation close requires browser last-page lock scope"
+        );
         let deadline = std::time::Instant::now() + timeout;
-        self.require_observation(url, true, deadline, &CancellationToken::new())
-            .await?;
-        self.close_preserving_browser(deadline.saturating_duration_since(std::time::Instant::now()))
+        self.close_preserving_browser_until(deadline, false, Some(url))
             .await
     }
     async fn require_observation(
@@ -317,6 +345,7 @@ impl OwnedTarget {
             lease,
             retired: false,
             creation: None,
+            last_page: None,
         };
         target.require(timeout, cancel).await?;
         Ok(target)
@@ -362,7 +391,8 @@ impl OwnedTarget {
     pub(crate) async fn retire_unclaimed_blank(&mut self, timeout: Duration) -> Result<()> {
         let deadline = std::time::Instant::now() + timeout;
         self.require_unclaimed_blank(deadline).await?;
-        self.close_preserving_browser_until(deadline, true).await
+        self.close_preserving_browser_until(deadline, true, None)
+            .await
     }
     fn require_blank_admission(&self, deadline: std::time::Instant) -> Result<()> {
         let creation = self
@@ -415,14 +445,10 @@ impl OwnedTarget {
     }
     pub(crate) async fn close_preserving_browser(&mut self, timeout: Duration) -> Result<()> {
         let deadline = std::time::Instant::now() + timeout;
-        self.close_preserving_browser_until(deadline, false).await
+        self.close_preserving_browser_until(deadline, false, None)
+            .await
     }
-    async fn close_preserving_browser_until(
-        &mut self,
-        deadline: std::time::Instant,
-        require_blank: bool,
-    ) -> Result<()> {
-        self.require_close_lease(deadline)?;
+    async fn ensure_preserved_page(&self, deadline: std::time::Instant) -> Result<()> {
         let remaining = || {
             let time = deadline.saturating_duration_since(std::time::Instant::now());
             anyhow::ensure!(!time.is_zero(), "Browser preservation deadline reached");
@@ -464,10 +490,41 @@ impl OwnedTarget {
                 "Browser survivor page is unconfirmed"
             );
         }
-        if require_blank {
-            self.require_unclaimed_blank(deadline).await?;
+        Ok(())
+    }
+    async fn close_preserving_browser_until(
+        &mut self,
+        deadline: std::time::Instant,
+        require_blank: bool,
+        observation_url: Option<&str>,
+    ) -> Result<()> {
+        self.require_close_lease(deadline)?;
+        let last_page = self
+            .last_page
+            .as_ref()
+            .map(|scope| {
+                crate::browser_retirement::last_page_lock_for_home(
+                    &scope.home,
+                    &scope.host,
+                    scope.port,
+                    deadline,
+                )
+            })
+            .transpose()?;
+        let result = async {
+            self.ensure_preserved_page(deadline).await?;
+            if require_blank {
+                self.require_unclaimed_blank(deadline).await?;
+            }
+            if let Some(url) = observation_url {
+                self.require_observation(url, true, deadline, &CancellationToken::new())
+                    .await?;
+            }
+            self.close_verified_until(deadline).await
         }
-        self.close_until(deadline).await?;
+        .await;
+        drop(last_page);
+        result?;
         self.lease
             .confirm_target_absent_before(&self.id, Some(deadline))
     }
@@ -571,6 +628,10 @@ impl OwnedTarget {
             self.require_observation(&url, true, deadline, &CancellationToken::new())
                 .await?;
         }
+        self.close_verified_until(deadline).await
+    }
+    async fn close_verified_until(&mut self, deadline: std::time::Instant) -> Result<()> {
+        self.require_close_lease(deadline)?;
         let remaining = deadline.saturating_duration_since(std::time::Instant::now());
         anyhow::ensure!(!remaining.is_zero(), "Owned target close deadline reached");
         let _ = self
@@ -594,6 +655,9 @@ impl OwnedTarget {
         }
     }
 }
+#[cfg(test)]
+#[path = "browser_target_coverage_tests.rs"]
+mod coverage_tests;
 #[cfg(test)]
 #[path = "browser_target_tests.rs"]
 mod tests;

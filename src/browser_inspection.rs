@@ -20,6 +20,7 @@ use tokio_util::sync::CancellationToken;
 pub struct InspectionOptions {
     pub reference: Option<String>,
     pub recover: bool,
+    /// A harvest closes the conversation tab it reopened once the answer it read is complete.
     pub close_recovered: bool,
     /// Receives the reference progress line before a missing tab is reopened.
     pub progress: Option<fn(&str)>,
@@ -236,6 +237,12 @@ impl InspectionTarget {
         match (result, cleanup) {
             (Ok(snapshot), Ok(())) => Ok(snapshot),
             (Err(error), Ok(())) => Err(error),
+            (Ok(mut snapshot), Err(cleanup)) if snapshot.tab["state"] == "completed" => {
+                snapshot.cleanup_error = Some(crate::browser_retirement::cleanup_error(&format!(
+                    "Recovered observation disposition is unconfirmed: {cleanup:#}"
+                )));
+                Ok(snapshot)
+            }
             (Ok(_), Err(cleanup)) => {
                 Err(cleanup.context("Recovered observation disposition is unconfirmed"))
             }
@@ -244,6 +251,12 @@ impl InspectionTarget {
             ))),
         }
     }
+}
+
+/// A conversation reopened for a harvest is closed only when the caller asked for that and the
+/// harvested `tab` holds a complete answer: an unfinished one stays open for the next read.
+fn closes_reopened(close_recovered: bool, tab: Option<&Value>) -> bool {
+    close_recovered && tab.is_some_and(|tab| tab["state"] == "completed")
 }
 
 pub async fn harvest(
@@ -297,7 +310,11 @@ pub async fn harvest(
             .await
         }
         .await;
-        target.finish(options.close_recovered, snapshot).await
+        let close = closes_reopened(
+            options.close_recovered,
+            snapshot.as_ref().ok().map(|snapshot| &snapshot.tab),
+        );
+        target.finish(close, snapshot).await
     };
     tokio::pin!(operation);
     tokio::select! {biased;
@@ -416,10 +433,7 @@ impl LiveProgress {
             );
             return Ok(None);
         }
-        let hash: String = Sha1::digest(answer(tab).as_bytes())
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect();
+        let hash: String = crate::artifacts::hex(&Sha1::digest(answer(tab).as_bytes()));
         let changed = self.hash.as_ref() != Some(&hash);
         if changed {
             self.hash = Some(hash);
@@ -574,7 +588,7 @@ async fn live_with_timeout(
                     let snippet: String = tab["lastAssistantSnippet"].as_str().unwrap_or_else(|| answer(&tab)).chars().take(160).collect();
                     status(&format!("[{}] state={} stop={} send={} model={} snippet={snippet}",crate::sessions::timestamp(),tab["state"].as_str().unwrap_or("unknown"),if tab["stopExists"]==true{"yes"}else{"no"},if tab["sendExists"]==true{"yes"}else{"no"},tab["currentModelLabel"].as_str().filter(|s|!s.is_empty()).unwrap_or("(unknown)")));
                 }
-                if sample.terminal { return Ok(HarvestSnapshot { endpoint:target.endpoint.clone(), tab, integrity: integrity.context("Final live observation was not persisted")? }); }
+                if sample.terminal { return Ok(HarvestSnapshot { endpoint:target.endpoint.clone(), tab, integrity: integrity.context("Final live observation was not persisted")?, cleanup_error: None }); }
             }
             let delay = match response_deadline {Some(deadline) => Duration::from_secs(2).min(remaining(deadline)?), None => Duration::from_secs(2)};
             tokio::select! {biased;_=cancel.cancelled()=>bail!("Live browser inspection cancelled"),_=tokio::time::sleep(delay)=>{}}
@@ -583,6 +597,12 @@ async fn live_with_timeout(
     target.finish(options.close_recovered, result).await
 }
 
+#[cfg(test)]
+#[path = "browser_inspection_coverage2_tests.rs"]
+mod coverage2_tests;
+#[cfg(test)]
+#[path = "browser_inspection_coverage_tests.rs"]
+mod coverage_tests;
 #[cfg(test)]
 #[path = "browser_inspection_tests.rs"]
 mod tests;

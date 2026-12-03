@@ -257,6 +257,12 @@ fn project_config_cannot_redirect_credentials_routes_or_native_capture() {
         )["browser"]["url"]
             .is_string()
     );
+    // A project may set how long its runs queue for a slot, but not the browser executable.
+    let browser = &config::sanitise_project(
+        &json!({"browser":{"slotWaitMs":60_000,"chromePath":"PUBLIC chrome.exe"}}),
+    )["browser"];
+    assert_eq!(browser["slotWaitMs"], 60_000);
+    assert!(browser.get("chromePath").is_none(), "{browser}");
 }
 /// Another account can write a shared ancestor such as /tmp, so the walk stops at the first
 /// directory this account does not own, and a file another account owns is refused.
@@ -835,6 +841,33 @@ fn the_end_marker_refuses_runs_that_could_not_prove_it() {
     );
     assert!(store.list(true).unwrap().is_empty());
 }
+
+#[test]
+fn browser_preparation_rejects_inconsistent_saved_navigation_and_short_prompts() {
+    let root = tempfile::tempdir().unwrap();
+    let env = Environment::new();
+    let store = alcuin::sessions::SessionStore::new(root.path().join("home"));
+    let input = json!({"prompt":"PUBLIC browser admission","engine":"browser"});
+    for (option, value, reason) in [
+        (
+            "browserResumeConversationUrl",
+            json!("https://chatgpt.com/c/public-fixture"),
+            "Browser follow-up navigation disagrees with its saved configuration",
+        ),
+        (
+            "prompt",
+            json!("   short   "),
+            "Prompt is too short (<10 chars). This was likely accidental; please provide more detail.",
+        ),
+    ] {
+        let mut request = execution::resolve(&input, &json!({}), &env, root.path()).unwrap();
+        request.options[option] = value;
+        let error = alcuin::browser_runner::prepare(&store, &request, root.path()).unwrap_err();
+        assert_eq!(error.to_string(), reason, "{option}");
+        assert!(store.list(true).unwrap().is_empty(), "{option}");
+    }
+}
+
 #[test]
 fn partial_mode_is_saved_with_the_run_options() {
     let root = tempfile::tempdir().unwrap();

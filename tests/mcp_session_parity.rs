@@ -381,18 +381,20 @@ async fn consult_dry_runs_keep_the_fallback_consent() {
     let home = tempfile::tempdir().unwrap();
     let server = server(home.path());
     let cancel = CancellationToken::new();
-    let consult = structured(
-        server
-            .invoke(
-                "consult",
-                json!({"prompt":"PUBLIC consult","engine":"browser","browserFallback":"grok","dryRun":true}),
-                &cancel,
-            )
-            .await
-            .unwrap(),
-    );
-    assert_eq!(consult["resolved"]["browser"]["fallbackProvider"], "grok");
-    conforms(&consult, &output_schema("consult"), "consult");
+    for provider in ["grok", "gemini", "none"] {
+        let consult = structured(
+            server
+                .invoke(
+                    "consult",
+                    json!({"prompt":"PUBLIC consult","engine":"browser","browserFallback":provider,"dryRun":true}),
+                    &cancel,
+                )
+                .await
+                .unwrap(),
+        );
+        assert_eq!(consult["resolved"]["browser"]["fallbackProvider"], provider);
+        conforms(&consult, &output_schema("consult"), "consult");
+    }
 }
 
 #[tokio::test]
@@ -470,6 +472,7 @@ fn cli_status_reports_a_verified_dead_worker_as_failed() {
     let before = fs::read(store.directory(&id).unwrap().join("meta.json")).unwrap();
     let output = std::process::Command::new(env!("CARGO_BIN_EXE_alcuin"))
         .env_clear()
+        .envs(std::env::var_os("LLVM_PROFILE_FILE").map(|value| ("LLVM_PROFILE_FILE", value)))
         .env("ORACLE_DISABLE_NOTIFICATIONS", "1")
         .env("HOME", home.path())
         .env("USERPROFILE", home.path())

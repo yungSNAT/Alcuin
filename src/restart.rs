@@ -53,6 +53,7 @@ const SAVED_OPTIONS: &[&str] = &[
     "geminiAllowModelFallback",
     "outputPath",
     "browserFollowUps",
+    "browserProvider",
     "background",
     "renderPlain",
     "writeOutputPath",
@@ -287,6 +288,9 @@ pub(crate) async fn run(
     .await
 }
 
+#[cfg(test)]
+#[path = "restart_coverage_tests.rs"]
+mod coverage_tests;
 #[cfg(test)]
 #[path = "restart_tests.rs"]
 mod tests;

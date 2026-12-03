@@ -11,15 +11,24 @@ fn manifest(name: &str) -> Value {
     serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap()
 }
 
+/// The plugin installs from this version's release tag, so its skills and server entry match
+/// the released binaries. The marketplace entry carries the version, as the tagged
+/// `plugin.json` has none.
 #[test]
-fn marketplace_lists_the_repository_root_as_the_alcuin_plugin() {
+fn marketplace_installs_the_plugin_from_this_versions_tag() {
     let marketplace = manifest("marketplace.json");
     let plugin = manifest("plugin.json");
     assert_eq!(marketplace["name"], "alcuin");
     let entries = marketplace["plugins"].as_array().unwrap();
     assert_eq!(entries.len(), 1);
     assert_eq!(entries[0]["name"], plugin["name"]);
-    assert_eq!(entries[0]["source"], "./");
+    let version = env!("CARGO_PKG_VERSION");
+    assert_eq!(entries[0]["version"], version);
+    assert_eq!(
+        entries[0]["source"],
+        serde_json::json!({"source":"github","repo":"yungSNAT/Alcuin","ref":format!("v{version}")})
+    );
+    assert!(plugin.get("version").is_none(), "{plugin}");
     let skill = std::fs::read_to_string(
         Path::new(env!("CARGO_MANIFEST_DIR")).join("skills/alcuin/SKILL.md"),
     )
@@ -29,12 +38,37 @@ fn marketplace_lists_the_repository_root_as_the_alcuin_plugin() {
     assert_eq!(lines.next(), Some("name: alcuin"));
 }
 
+/// The plugin's review skill previews and asks before sending, and checks what the answer
+/// cites before reporting it.
+#[test]
+fn plugin_ships_the_review_skill() {
+    let skill = std::fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("skills/alcuin-review/SKILL.md"),
+    )
+    .unwrap();
+    let mut lines = skill.lines();
+    assert_eq!(lines.next(), Some("---"));
+    assert_eq!(lines.next(), Some("name: alcuin-review"));
+    for step in [
+        "alcuin --engine browser --dry-run summary --files-report",
+        "Show the user the provider and the file list, and wait for approval.",
+        "**Leave out secrets.**",
+        "don't send it again",
+        "alcuin ground <id>",
+        "Exit 2 means the check did not run",
+        "Open every cited file and line yourself",
+    ] {
+        assert!(skill.contains(step), "{step}");
+    }
+}
+
 #[tokio::test]
 async fn plugin_server_matches_the_local_browser_claude_config() {
     let home = tempfile::tempdir().unwrap();
     let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_alcuin"));
     command
         .env_clear()
+        .envs(std::env::var_os("LLVM_PROFILE_FILE").map(|value| ("LLVM_PROFILE_FILE", value)))
         .env("HOME", home.path())
         .env("USERPROFILE", home.path())
         .env("ORACLE_DISABLE_NOTIFICATIONS", "1")

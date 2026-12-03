@@ -120,6 +120,7 @@ fn startup_failure_uses_the_reference_prefix_and_exit_code() {
     let home = tempfile::tempdir().unwrap();
     let output = Command::new(env!("CARGO_BIN_EXE_alcuin-mcp"))
         .env_clear()
+        .envs(std::env::var_os("LLVM_PROFILE_FILE").map(|value| ("LLVM_PROFILE_FILE", value)))
         .current_dir(home.path())
         .stdin(Stdio::null())
         .output()
@@ -279,10 +280,21 @@ async fn validation_and_engine_texts_match_the_reference() {
             json!({"prompt":PROMPT,"models":["gpt-6-pro"]}),
             "Unrecognized key(s) in object: 'models'",
         ),
+        // A direct provider is a CLI choice; MCP cannot reach a host that would drop it.
+        (
+            "consult",
+            json!({"prompt":PROMPT,"engine":"browser","browserProvider":"gemini"}),
+            "Unrecognized key(s) in object: 'browserProvider'",
+        ),
         (
             "consult",
             json!({"prompt":PROMPT,"engine":"browser","browserResearchMode":"deep"}),
             "input.browserResearchMode: invalid enum value",
+        ),
+        (
+            "consult",
+            json!({"prompt":PROMPT,"engine":"browser","browserSlotWaitMs":0}),
+            "input.browserSlotWaitMs: must be at least 1",
         ),
         // Deliberately stricter than the reference, which accepts `medium` and other tiers.
         (
@@ -304,7 +316,7 @@ async fn validation_and_engine_texts_match_the_reference() {
 }
 
 #[tokio::test]
-async fn sessions_and_wait_see_only_this_projects_sessions_unless_opted_in() {
+async fn sessions_wait_and_resources_see_only_this_projects_sessions_unless_opted_in() {
     let home = tempfile::tempdir().unwrap();
     let project = home.path().join("PUBLIC-project");
     let elsewhere = home.path().join("PUBLIC-elsewhere");
@@ -351,6 +363,19 @@ async fn sessions_and_wait_see_only_this_projects_sessions_unless_opted_in() {
     call(&scoped, "sessions", json!({"id":inside}))
         .await
         .unwrap();
+    for kind in ["metadata", "log", "request"] {
+        let error = scoped
+            .resource(&format!("oracle-session://{outside}/{kind}"))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("ORACLE_MCP_ALL_SESSIONS=1"),
+            "{kind}: {error}"
+        );
+        scoped
+            .resource(&format!("oracle-session://{inside}/{kind}"))
+            .unwrap();
+    }
     let mut everywhere = server(
         home.path(),
         Environment::from([("ORACLE_MCP_ALL_SESSIONS".into(), "1".into())]),
@@ -361,6 +386,9 @@ async fn sessions_and_wait_see_only_this_projects_sessions_unless_opted_in() {
     assert_eq!(listed(&everywhere).await, both);
     call(&everywhere, "sessions", json!({"id":outside}))
         .await
+        .unwrap();
+    everywhere
+        .resource(&format!("oracle-session://{outside}/metadata"))
         .unwrap();
 }
 
@@ -439,6 +467,25 @@ fn warning_filenames_and_log_tails_follow_the_reference_units() {
         (2000, 4000)
     );
     assert_eq!(log_tail("PUBLIC", 4000), "PUBLIC");
+}
+
+#[test]
+fn a_pro_request_answered_at_extra_high_says_so_in_the_mcp_result() {
+    let mut out = json!({});
+    add_summaries(
+        &mut out,
+        &json!({"browser":{"warnings":[
+            {"code":"browser-pro-unavailable-fallback","severity":"warning","message":"PUBLIC changed text","details":{"requestedLevel":"pro","appliedLevel":"extra-high","extra":"PUBLIC-private"}},
+            {"code":"browser-pro-unavailable-fallback","severity":"info","details":{"requestedLevel":"pro","appliedLevel":"extra-high"}}
+        ]}}),
+    );
+    // Only the fixed wording and levels cross the MCP boundary, once.
+    assert_eq!(
+        out["warnings"],
+        json!([{"code":"browser-pro-unavailable-fallback","severity":"warning",
+            "message":"ChatGPT showed Pro as unavailable on this account, so this answer ran at Extra High, not Pro.",
+            "details":{"requestedLevel":"pro","appliedLevel":"extra-high"}}])
+    );
 }
 
 #[tokio::test]
@@ -621,6 +668,7 @@ fn mcp_child_with(home: &Path, endpoint: &str, extra: &[(&str, &str)]) -> Child 
     let mut command = Command::new(env!("CARGO_BIN_EXE_alcuin-mcp"));
     command
         .env_clear()
+        .envs(std::env::var_os("LLVM_PROFILE_FILE").map(|value| ("LLVM_PROFILE_FILE", value)))
         .env("ORACLE_DISABLE_NOTIFICATIONS", "1")
         .env("ORACLE_HOME_DIR", home)
         .env("USERPROFILE", home)
@@ -730,7 +778,9 @@ fn a_detached_consult_after_a_traced_one_gets_its_own_trace() {
             .unwrap()
             .flatten()
             .map(|entry| entry.file_name().to_string_lossy().into_owned())
-            .filter(|name| name.starts_with("PUBLIC-trace."))
+            // A checkpoint's staging file (`<name>.<pid>.<uuid>.tmp`) can outlive a worker
+            // that exits mid-write; it is not a trace.
+            .filter(|name| name.starts_with("PUBLIC-trace.") && !name.ends_with(".tmp"))
             .collect::<Vec<_>>();
         names.sort();
         names
@@ -962,7 +1012,7 @@ async fn missing_api_keys_use_the_reference_text() {
                 ),
                 ("AZURE_OPENAI_DEPLOYMENT".into(), "PUBLIC".into()),
             ]),
-            "AZURE_OPENAI_API_KEY (or OPENAI_API_KEY)",
+            "AZURE_OPENAI_API_KEY (OPENAI_API_KEY is sent only to Microsoft-run Azure OpenAI hosts)",
         ),
     ] {
         let server = server(home.path(), env);

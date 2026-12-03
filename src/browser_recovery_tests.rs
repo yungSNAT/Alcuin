@@ -260,3 +260,152 @@ async fn verify_reopening_deadlines() {
         }
     }
 }
+#[tokio::test]
+async fn reopening_on_recorded_profile_locks_last_page_when_finishing() {
+    const URL: &str = "https://chatgpt.com/c/public-reopened-recorded";
+    let startup = tempfile::tempdir().unwrap();
+    crate::browser_chrome::TEST_STARTUP_LOCK
+        .scope(startup.path().join("startup.lock"), async {
+            let home = tempfile::tempdir().unwrap();
+            let store = SessionStore::new(home.path().join(".oracle"));
+            let profile_dir = home.path().join("PUBLIC-profile");
+            ProfileRegistry::open(&profile_dir).unwrap();
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let endpoint = AttachmentEndpoint {
+                host: "127.0.0.1".into(),
+                port,
+                browser_ws_endpoint: format!(
+                    "ws://127.0.0.1:{port}/devtools/browser/PUBLIC-reopen"
+                ),
+            };
+            let executable = std::fs::canonicalize(std::env::current_exe().unwrap()).unwrap();
+            let identity = |path: &Path, directory| {
+                crate::native_fs::NativeEntry::open(path, directory)
+                    .unwrap()
+                    .identity
+            };
+            std::fs::write(
+                profile_dir.join("DevToolsActivePort"),
+                format!("{port}\n/devtools/browser/PUBLIC-reopen\n"),
+            )
+            .unwrap();
+            crate::storage::atomic_json(
+                &profile_dir.join("oracle-chrome-native.json"),
+                &json!({
+                    "version":1,
+                    "processIdentity":crate::process::ProcessIdentity::current().unwrap(),
+                    "profileIdentity":identity(&profile_dir, true),
+                    "executable":executable,
+                    "executableIdentity":identity(&executable, false),
+                    "headless":false,
+                    "endpoint":endpoint
+                }),
+            )
+            .unwrap();
+            let metadata = store
+                .create(
+                    json!({"prompt":"PUBLIC reopen recorded","model":"gpt-6-pro"}),
+                    home.path(),
+                    None,
+                )
+                .unwrap();
+            let id = metadata["id"].as_str().unwrap();
+            store
+                .update(id, |_| {
+                    Ok(Some(json!({"mode":"browser","browser":{"config":{
+                        "manualLogin":true,
+                        "manualLoginProfileDir":profile_dir,
+                        "chromePath":executable,
+                        "keepWindowBehind":false,
+                        "inputTimeoutMs":5000
+                    },"runtime":{"tabUrl":URL}}})))
+                })
+                .unwrap();
+            let key = sha256(format!("loopback\n{port}").as_bytes());
+            let lock_path = store
+                .home()
+                .join("target-dispositions")
+                .join(format!("last-page-{key}.lock"));
+            let lock_for_peer = lock_path.clone();
+            let peer = tokio::spawn(async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut socket = accept_async(stream).await.unwrap();
+                let mut navigated = false;
+                let mut closed = false;
+                while let Some(Ok(Message::Text(frame))) = socket.next().await {
+                    let request: Value = serde_json::from_str(&frame).unwrap();
+                    let result = match request["method"].as_str().unwrap() {
+                        "Target.createTarget" => json!({"targetId":"REOPEN-RECORDED"}),
+                        "Target.attachToTarget" => json!({"sessionId":"REOPEN-SESSION"}),
+                        "Page.enable" | "Runtime.enable" => json!({}),
+                        "Page.navigate" => {
+                            navigated = true;
+                            json!({})
+                        }
+                        "Target.getTargetInfo" => json!({"targetInfo":{
+                            "targetId":"REOPEN-RECORDED",
+                            "type":"page",
+                            "url":if navigated { URL } else { "about:blank" }
+                        }}),
+                        "Runtime.evaluate" => {
+                            json!({"result":{"value":{"url":URL,"unclaimed":true}}})
+                        }
+                        "Target.getTargets" => {
+                            assert!(
+                                lock_for_peer.exists(),
+                                "Target.getTargets ran without last-page lock"
+                            );
+                            json!({"targetInfos":if closed {
+                                vec![json!({"targetId":"FOREIGN-PUBLIC","type":"page"})]
+                            } else {
+                                vec![
+                                    json!({"targetId":"REOPEN-RECORDED","type":"page"}),
+                                    json!({"targetId":"FOREIGN-PUBLIC","type":"page"}),
+                                ]
+                            }})
+                        }
+                        "Target.closeTarget" => {
+                            assert!(
+                                lock_for_peer.exists(),
+                                "Target.closeTarget ran without last-page lock"
+                            );
+                            closed = true;
+                            json!({"success":true})
+                        }
+                        other => panic!("Unexpected recorded recovery command {other}"),
+                    };
+                    if socket
+                        .send(Message::Text(
+                            json!({"id":request["id"],"result":result})
+                                .to_string()
+                                .into(),
+                        ))
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+                closed
+            });
+            let resource = reopen(
+                &store,
+                id,
+                None,
+                &Environment::new(),
+                &CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+            resource.finish(true).await.unwrap();
+            assert!(
+                tokio::time::timeout(Duration::from_secs(2), peer)
+                    .await
+                    .unwrap()
+                    .unwrap()
+            );
+            assert!(!lock_path.exists());
+        })
+        .await;
+}

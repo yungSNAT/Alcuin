@@ -14,7 +14,7 @@
 
 ## Claude Desktop
 
-Download [`alcuin.mcpb`](https://github.com/yungSNAT/Alcuin/releases/latest/download/alcuin.mcpb) from the latest release and open it with Claude Desktop, which installs the server as an extension. The bundle holds `alcuin` and `alcuin-mcp` for Windows and Linux (x86_64). To check it first:
+Download [`alcuin.mcpb`](https://github.com/yungSNAT/Alcuin/releases/latest/download/alcuin.mcpb) from the latest release and open it with Claude Desktop, which installs the server as an extension. The bundle holds `alcuin` and `alcuin-mcp` for Windows (x86_64), Linux (x86_64 and aarch64) and macOS (Apple silicon). For another session folder or browser profile, add the `mcpServers` block that `alcuin bridge claude-config --local-browser` prints ([below](#claude-code-and-codex-on-the-browsers-machine)) to your MCP client's configuration (for Claude Desktop on macOS, `claude_desktop_config.json`), with `command` set to the full path of `alcuin-mcp`, since an app started from the desktop may not have your shell's `PATH`. To check the bundle first:
 
 ```sh
 curl -fsSLO https://github.com/yungSNAT/Alcuin/releases/latest/download/alcuin.mcpb
@@ -32,7 +32,7 @@ With `alcuin` and `alcuin-mcp` on your `PATH`, add this repository as a plugin m
 /plugin install alcuin@alcuin
 ```
 
-The plugin runs `alcuin-mcp` with `ORACLE_ENGINE=browser` and the default session folder and browser profile, the same server as `alcuin bridge claude-config --local-browser` prints, and adds the `alcuin` skill. `/mcp` lists it as `plugin:alcuin:alcuin`; if it shows as failed, check first that `alcuin-mcp` is on the `PATH` Claude Code started with. The plugin's files come from this repository's default branch; the binaries are the ones you downloaded. For another session folder or profile, use the entry printed below instead.
+The plugin runs `alcuin-mcp` with `ORACLE_ENGINE=browser` and the default session folder and browser profile, the same server as `alcuin bridge claude-config --local-browser` prints, and adds the `alcuin` and `alcuin-review` skills ([Coding agents](agents.md#add-the-skill)). `/mcp` lists it as `plugin:alcuin:alcuin`; if it shows as failed, check first that `alcuin-mcp` is on the `PATH` Claude Code started with. The plugin's files come from this repository's default branch; the binaries are the ones you downloaded. For another session folder or profile, use the entry printed below instead.
 
 ## Codex in one command
 

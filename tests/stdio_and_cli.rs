@@ -143,7 +143,10 @@ async fn restart_cli_creates_a_fresh_api_run_and_preserves_its_active_source_and
         assert_eq!(original["status"], "pending");
         storage::atomic_json(&store.home().join("config.json"),&json!({"promptSuffix":"PUBLIC must not be added","model":"gpt-5","heartbeatSeconds":1})).unwrap();
         let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_alcuin"));
-        command.env_clear().env("ORACLE_DISABLE_NOTIFICATIONS", "1");
+        command
+            .env_clear()
+            .envs(std::env::var_os("LLVM_PROFILE_FILE").map(|value| ("LLVM_PROFILE_FILE", value)))
+            .env("ORACLE_DISABLE_NOTIFICATIONS", "1");
         if cfg!(windows)
             && let Some(root) = std::env::var_os("SystemRoot")
         {
@@ -155,7 +158,7 @@ async fn restart_cli_creates_a_fresh_api_run_and_preserves_its_active_source_and
                 .env("HOME", home.path())
                 .env("USERPROFILE", home.path())
                 .env("ORACLE_HOME_DIR", store.home())
-                .env("OPENAI_API_KEY", "PUBLIC-synthetic-key")
+                .env("AZURE_OPENAI_API_KEY", "PUBLIC-synthetic-key")
                 .current_dir(home.path())
                 .args(["restart", "one", if wait { "--wait" } else { "--no-wait" }])
                 .kill_on_drop(true)
@@ -246,7 +249,10 @@ async fn native_reply_cli_validates_request_before_endpoint_io_and_requires_both
             fs::create_dir(&profile).unwrap();
         }
         let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_alcuin"));
-        command.env_clear().env("ORACLE_DISABLE_NOTIFICATIONS", "1");
+        command
+            .env_clear()
+            .envs(std::env::var_os("LLVM_PROFILE_FILE").map(|value| ("LLVM_PROFILE_FILE", value)))
+            .env("ORACLE_DISABLE_NOTIFICATIONS", "1");
         if cfg!(windows)
             && let Some(root) = std::env::var_os("SystemRoot")
         {
@@ -309,7 +315,10 @@ async fn attach_running_profile_conflict_refuses_before_session_or_discovery_io(
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_alcuin"));
-        command.env_clear().env("ORACLE_DISABLE_NOTIFICATIONS", "1");
+        command
+            .env_clear()
+            .envs(std::env::var_os("LLVM_PROFILE_FILE").map(|value| ("LLVM_PROFILE_FILE", value)))
+            .env("ORACLE_DISABLE_NOTIFICATIONS", "1");
         if !configured {
             command.arg("--browser-attach-running");
         }
@@ -378,6 +387,7 @@ async fn root_cli_no_detach_preserves_wait_defaults_without_dispatching_backgrou
         let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_alcuin"));
         command
             .env_clear()
+            .envs(std::env::var_os("LLVM_PROFILE_FILE").map(|value| ("LLVM_PROFILE_FILE", value)))
             .env("ORACLE_DISABLE_NOTIFICATIONS", "1")
             .env("HOME", home.path())
             .env("USERPROFILE", home.path())
@@ -465,6 +475,10 @@ async fn local_browser_cli_and_mcp_admit_foreground_and_detached_rust_workers() 
                 let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_alcuin"));
                 command
                     .env_clear()
+                    .envs(
+                        std::env::var_os("LLVM_PROFILE_FILE")
+                            .map(|value| ("LLVM_PROFILE_FILE", value)),
+                    )
                     .env("ORACLE_DISABLE_NOTIFICATIONS", "1")
                     .env("HOME", home.path())
                     .env("USERPROFILE", home.path())
@@ -583,6 +597,7 @@ impl McpChild {
         let mut child = tokio::process::Command::new(program)
             .args(args)
             .env_clear()
+            .envs(std::env::var_os("LLVM_PROFILE_FILE").map(|value| ("LLVM_PROFILE_FILE", value)))
             .env("ORACLE_DISABLE_NOTIFICATIONS", "1")
             .env("HOME", home)
             .env("USERPROFILE", home)
@@ -823,6 +838,7 @@ async fn actual_stdio_wait_cancellation_and_eof_preserve_the_underlying_record()
 fn cli(home: &std::path::Path, args: &[&str]) -> std::process::Output {
     Command::new(env!("CARGO_BIN_EXE_alcuin"))
         .env_clear()
+        .envs(std::env::var_os("LLVM_PROFILE_FILE").map(|value| ("LLVM_PROFILE_FILE", value)))
         .env("ORACLE_DISABLE_NOTIFICATIONS", "1")
         .env("HOME", home)
         .env("USERPROFILE", home)
@@ -842,6 +858,7 @@ fn browser_health_uses_explicit_safe_inputs_and_reports_failed_launch_without_se
     fs::write(home.path().join(".oracle/config.json"),r#"{"browser":{"manualLoginProfileDir":"PUBLIC ignored project profile","remoteChrome":{"host":"example.invalid","port":1},"chatgptUrl":"https://chatgpt.com/c/PUBLIC-ignored","cookieSync":true}}"#).unwrap();
     let output = Command::new(env!("CARGO_BIN_EXE_alcuin"))
         .env_clear()
+        .envs(std::env::var_os("LLVM_PROFILE_FILE").map(|value| ("LLVM_PROFILE_FILE", value)))
         .env("ORACLE_DISABLE_NOTIFICATIONS", "1")
         .env("HOME", home.path())
         .env("USERPROFILE", home.path())
@@ -914,6 +931,7 @@ fn actual_cli_help_version_alias_render_and_stdin_interfaces() {
     assert!(!home.path().join("sessions").exists());
     let mut child = Command::new(env!("CARGO_BIN_EXE_alcuin"))
         .env_clear()
+        .envs(std::env::var_os("LLVM_PROFILE_FILE").map(|value| ("LLVM_PROFILE_FILE", value)))
         .env("ORACLE_DISABLE_NOTIFICATIONS", "1")
         .env("HOME", home.path())
         .env("USERPROFILE", home.path())
@@ -1019,6 +1037,7 @@ async fn actual_cli_session_streams_live_logs_and_finishes_on_the_saved_terminal
         .unwrap();
     let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_alcuin"))
         .env_clear()
+        .envs(std::env::var_os("LLVM_PROFILE_FILE").map(|value| ("LLVM_PROFILE_FILE", value)))
         .env("ORACLE_DISABLE_NOTIFICATIONS", "1")
         .env("HOME", home.path())
         .env("USERPROFILE", home.path())
@@ -1094,6 +1113,7 @@ async fn actual_cli_session_settles_a_dead_legacy_api_worker_without_resending()
         Duration::from_secs(5),
         tokio::process::Command::new(env!("CARGO_BIN_EXE_alcuin"))
             .env_clear()
+            .envs(std::env::var_os("LLVM_PROFILE_FILE").map(|value| ("LLVM_PROFILE_FILE", value)))
             .env("ORACLE_DISABLE_NOTIFICATIONS", "1")
             .env("HOME", home.path())
             .env("USERPROFILE", home.path())
@@ -1145,6 +1165,7 @@ async fn actual_cli_session_sigint_stops_only_the_observer() {
     let before = fs::read(store.directory(id).unwrap().join("meta.json")).unwrap();
     let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_alcuin"))
         .env_clear()
+        .envs(std::env::var_os("LLVM_PROFILE_FILE").map(|value| ("LLVM_PROFILE_FILE", value)))
         .env("ORACLE_DISABLE_NOTIFICATIONS", "1")
         .env("HOME", home.path())
         .env("ORACLE_HOME_DIR", home.path())
@@ -1406,6 +1427,10 @@ fn browser_provider_grok_accepts_only_text_prompts_before_creating_a_session() {
         ("chatgpt", vec!["--file", file.as_str()], true),
         ("grok", vec!["--file", file.as_str()], false),
         ("grok", vec!["--browser-research", "deep"], false),
+        ("gemini", vec![], true),
+        ("gemini", vec!["--file", file.as_str()], false),
+        ("gemini", vec!["--browser-research", "deep"], false),
+        ("Gemini", vec![], false),
         ("Grok", vec![], false),
         ("xai", vec![], false),
     ] {
@@ -1860,6 +1885,9 @@ async fn inspection_cli_settles_absent_completed_target_before_live_or_harvest()
             let mut command = Command::new(env!("CARGO_BIN_EXE_alcuin"));
             command
                 .env_clear()
+                .envs(
+                    std::env::var_os("LLVM_PROFILE_FILE").map(|value| ("LLVM_PROFILE_FILE", value)),
+                )
                 .env("ORACLE_DISABLE_NOTIFICATIONS", "1")
                 .env("HOME", &directory)
                 .env("USERPROFILE", &directory)
@@ -1989,7 +2017,10 @@ async fn runtime_remote_chrome_flag_probes_its_explicit_endpoint_and_clears_stal
             }
         });
         let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_alcuin"));
-        command.env_clear().env("ORACLE_DISABLE_NOTIFICATIONS", "1");
+        command
+            .env_clear()
+            .envs(std::env::var_os("LLVM_PROFILE_FILE").map(|value| ("LLVM_PROFILE_FILE", value)))
+            .env("ORACLE_DISABLE_NOTIFICATIONS", "1");
         if attach {
             command.arg("--browser-attach-running");
         }
@@ -2144,7 +2175,10 @@ async fn background_cli_releases_its_callers_pipes_while_its_worker_runs() {
     let store = SessionStore::new(home.path().join("oracle"));
     store.create(json!({"prompt":"PUBLIC held background request","model":"gpt-6-astra","mode":"api","reasoningMode":"pro","provider":"azure","azure":{"endpoint":format!("http://{address}"),"deployment":"PUBLIC-held-deployment"},"background":false,"waitPreference":true}),home.path(),Some("held")).unwrap();
     let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_alcuin"));
-    command.env_clear().env("ORACLE_DISABLE_NOTIFICATIONS", "1");
+    command
+        .env_clear()
+        .envs(std::env::var_os("LLVM_PROFILE_FILE").map(|value| ("LLVM_PROFILE_FILE", value)))
+        .env("ORACLE_DISABLE_NOTIFICATIONS", "1");
     if cfg!(windows)
         && let Some(root) = std::env::var_os("SystemRoot")
     {
@@ -2158,7 +2192,7 @@ async fn background_cli_releases_its_callers_pipes_while_its_worker_runs() {
             .env("HOME", home.path())
             .env("USERPROFILE", home.path())
             .env("ORACLE_HOME_DIR", store.home())
-            .env("OPENAI_API_KEY", "PUBLIC-synthetic-key")
+            .env("AZURE_OPENAI_API_KEY", "PUBLIC-synthetic-key")
             .current_dir(home.path())
             .args(["restart", "held", "--no-wait"])
             .kill_on_drop(true)
@@ -2211,6 +2245,7 @@ fn azure_api_version_is_accepted_and_route_plans_merge_user_config_by_field() {
     let run = |args: &[&str]| {
         Command::new(env!("CARGO_BIN_EXE_alcuin"))
             .env_clear()
+            .envs(std::env::var_os("LLVM_PROFILE_FILE").map(|value| ("LLVM_PROFILE_FILE", value)))
             .env("ORACLE_DISABLE_NOTIFICATIONS", "1")
             .env("HOME", home.path())
             .env("USERPROFILE", home.path())
@@ -2360,7 +2395,10 @@ async fn api_run(extra: &[&str], usage: Value, detached: bool) -> String {
         request
     });
     let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_alcuin"));
-    command.env_clear().env("ORACLE_DISABLE_NOTIFICATIONS", "1");
+    command
+        .env_clear()
+        .envs(std::env::var_os("LLVM_PROFILE_FILE").map(|value| ("LLVM_PROFILE_FILE", value)))
+        .env("ORACLE_DISABLE_NOTIFICATIONS", "1");
     if cfg!(windows)
         && let Some(root) = std::env::var_os("SystemRoot")
     {
@@ -2849,7 +2887,10 @@ async fn failed_api_runs_log_the_reference_error_line_once() {
             socket.shutdown().await.unwrap();
         });
         let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_alcuin"));
-        command.env_clear().env("ORACLE_DISABLE_NOTIFICATIONS", "1");
+        command
+            .env_clear()
+            .envs(std::env::var_os("LLVM_PROFILE_FILE").map(|value| ("LLVM_PROFILE_FILE", value)))
+            .env("ORACLE_DISABLE_NOTIFICATIONS", "1");
         if cfg!(windows)
             && let Some(root) = std::env::var_os("SystemRoot")
         {
@@ -2913,4 +2954,171 @@ async fn failed_api_runs_log_the_reference_error_line_once() {
             assert_eq!(stdout.lines().last(), Some(line), "{stdout}");
         }
     }
+}
+fn reopen_eval_reply(navigated: bool, request: &Value) -> Value {
+    const URL: &str = "https://chatgpt.com/c/public-conversation";
+    let url = if navigated { URL } else { "about:blank" };
+    if request["params"]["expression"]
+        .as_str()
+        .is_some_and(|s| s.contains("alcuin-dom:observation-handover"))
+    {
+        return json!({"result":{"value":{"url":url,"unclaimed":true}}});
+    }
+    json!({"result":{"value":{
+        "url":URL,"assistantCount":1,"assistantFollowsLatestUser":true,
+        "lastAssistantText":"PUBLIC completed answer","assistantSnapshot":{"text":"PUBLIC completed answer"},
+        "lastUserText":"PUBLIC prompt","lastUserOriginalSourceText":"PUBLIC prompt",
+        "lastUserOriginalSourceMessageId":"PUBLIC-user","promptReady":true,
+        "stopExists":false,"completionVisible":true
+    }}})
+}
+fn reopen_close_fail_reply(
+    request: &Value,
+    created: &std::sync::atomic::AtomicBool,
+    navigated: &std::sync::atomic::AtomicBool,
+    close_calls: &std::sync::atomic::AtomicUsize,
+) -> Value {
+    use std::sync::atomic::Ordering;
+    const URL: &str = "https://chatgpt.com/c/public-conversation";
+    let nav = navigated.load(Ordering::SeqCst);
+    let url = if nav { URL } else { "about:blank" };
+    let result = match request["method"].as_str().unwrap_or("") {
+        "Target.getTargets" => {
+            let mut infos = vec![json!({"targetId":"FOREIGN-PUBLIC","type":"page"})];
+            if created.load(Ordering::SeqCst) {
+                infos.push(json!({"targetId":"REOPEN-PUBLIC","type":"page","url":url}));
+            }
+            json!({"targetInfos":infos})
+        }
+        "Target.createTarget" => {
+            created.store(true, Ordering::SeqCst);
+            json!({"targetId":"REOPEN-PUBLIC"})
+        }
+        "Target.attachToTarget" => json!({"sessionId":"REOPEN-SESSION"}),
+        "Page.navigate" => {
+            navigated.store(true, Ordering::SeqCst);
+            json!({})
+        }
+        "Target.getTargetInfo" => {
+            json!({"targetInfo":{"targetId":"REOPEN-PUBLIC","type":"page","url":url}})
+        }
+        "Runtime.evaluate" => reopen_eval_reply(nav, request),
+        "Target.closeTarget" => {
+            close_calls.fetch_add(1, Ordering::SeqCst);
+            return json!({"id":request["id"],"error":{"message":"PUBLIC close refused"}});
+        }
+        _ => json!({}),
+    };
+    json!({"id":request["id"],"result":result})
+}
+async fn spawn_reopen_close_fail_server() -> (
+    u16,
+    std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    tokio::task::JoinHandle<()>,
+) {
+    use futures_util::{SinkExt, StreamExt};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize},
+    };
+    use tokio_tungstenite::tungstenite::Message;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (created, navigated, close_calls) = (
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(AtomicUsize::new(0)),
+    );
+    let (c, n, cc) = (created.clone(), navigated.clone(), close_calls.clone());
+    let server = tokio::spawn(async move {
+        while let Ok((socket, _)) = listener.accept().await {
+            let (c, n, cc) = (c.clone(), n.clone(), cc.clone());
+            tokio::spawn(async move {
+                let Ok(mut peer) = tokio_tungstenite::accept_async(socket).await else {
+                    return;
+                };
+                while let Some(Ok(Message::Text(frame))) = peer.next().await {
+                    let req: Value = serde_json::from_str(&frame).unwrap();
+                    let reply = reopen_close_fail_reply(&req, &c, &n, &cc);
+                    if peer
+                        .send(Message::Text(reply.to_string().into()))
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+    (port, close_calls, server)
+}
+async fn run_isolated_harvest_cli(
+    directory: &std::path::Path,
+    id: &str,
+    out: &std::path::Path,
+) -> std::process::Output {
+    let (dir, session, out_arg) = (directory.to_owned(), id.to_owned(), out.to_owned());
+    tokio::task::spawn_blocking(move || {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_alcuin"));
+        command
+            .env_clear()
+            .envs(std::env::var_os("LLVM_PROFILE_FILE").map(|v| ("LLVM_PROFILE_FILE", v)))
+            .env("ORACLE_DISABLE_NOTIFICATIONS", "1")
+            .env("HOME", &dir)
+            .env("USERPROFILE", &dir)
+            .env("ORACLE_HOME_DIR", &dir)
+            .env("LOCALAPPDATA", dir.join("AppData/Local"))
+            .current_dir(&dir)
+            .args(["session", &session, "--harvest", "--write-output"])
+            .arg(&out_arg);
+        if let Ok(root) = std::env::var("SystemRoot") {
+            command.env("SystemRoot", root);
+        }
+        command.output().unwrap()
+    })
+    .await
+    .unwrap()
+}
+#[tokio::test]
+async fn inspection_cli_harvest_writes_completed_reopened_answer_and_reports_close_failure() {
+    use std::sync::atomic::Ordering;
+    let home = tempfile::tempdir().unwrap();
+    fs::create_dir_all(home.path().join("AppData/Local")).unwrap();
+    let store = SessionStore::new(home.path());
+    let id = store
+        .create(
+            json!({"prompt":"PUBLIC prompt","model":"gpt-6-pro","engine":"browser"}),
+            home.path(),
+            None,
+        )
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let (port, close_calls, server) = spawn_reopen_close_fail_server().await;
+    let endpoint = format!("ws://127.0.0.1:{port}/devtools/browser/PUBLIC-reopen");
+    let hash = alcuin::browser::prompt_fingerprint("PUBLIC prompt", "PUBLIC-user");
+    store.update(&id, |_| Ok(Some(json!({"status":"running","mode":"browser","browser":{"config":{"inputTimeoutMs":5000},"runtime":{
+        "chromeHost":"127.0.0.1","chromePort":port,"chromeBrowserWSEndpoint":endpoint,
+        "conversationId":"public-conversation","tabUrl":"https://chatgpt.com/c/public-conversation",
+        "submittedPromptHash":hash,"submittedPromptHashFormat":"original-source-v1"}}})))).unwrap();
+    let out_path = home.path().join("PUBLIC-recovered-answer.md");
+    let output = run_isolated_harvest_cli(home.path(), &id, &out_path).await;
+    server.abort();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert_eq!(
+        fs::read_to_string(&out_path).unwrap(),
+        "PUBLIC completed answer"
+    );
+    assert!(
+        stderr.contains("Recovered answer saved; browser cleanup is incomplete:"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("Recovered observation disposition is unconfirmed"),
+        "{stderr}"
+    );
+    assert_eq!(close_calls.load(Ordering::SeqCst), 1);
 }

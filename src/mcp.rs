@@ -245,9 +245,11 @@ impl AlcuinMcp {
                 json!({"entries":[session_entry(&meta)],"total":1,"truncated":false}),
             );
         }
+        let hours = input["hours"].as_f64().unwrap_or(24.0);
+        let include_all = input["includeAll"] == true;
         let entries = self
             .store
-            .list(true)?
+            .list_created_since(true, (!include_all).then_some(hours))?
             .into_iter()
             .filter(|entry| !crate::browser_attempt::internal(entry) && self.in_project(entry))
             .map(|mut entry| {
@@ -257,8 +259,8 @@ impl AlcuinMcp {
             .collect();
         let (entries, total, truncated) = sessions::filter_range(
             entries,
-            input["hours"].as_f64().unwrap_or(24.0),
-            input["includeAll"] == true,
+            hours,
+            include_all,
             input["limit"].as_f64().unwrap_or(100.0).max(0.0) as usize,
         );
         let text = entries
@@ -657,12 +659,20 @@ impl AlcuinMcp {
         let kind = decode_component(kind)?;
         sessions::assert_id(&id)?;
         let text = match kind.as_str() {
-            "metadata" => serde_json::to_string_pretty(&self.store.require(&id)?)?,
-            "log" => self.store.log(&id)?,
-            "request" => match self.store.request(&id)? {
-                Some(value) => serde_json::to_string_pretty(&value)?,
-                None => std::fs::read_to_string(self.store.directory(&id)?.join("request.json"))?,
-            },
+            "metadata" => serde_json::to_string_pretty(&self.project_session(&id)?)?,
+            "log" => {
+                self.project_session(&id)?;
+                self.store.log(&id)?
+            }
+            "request" => {
+                self.project_session(&id)?;
+                match self.store.request(&id)? {
+                    Some(value) => serde_json::to_string_pretty(&value)?,
+                    None => {
+                        std::fs::read_to_string(self.store.directory(&id)?.join("request.json"))?
+                    }
+                }
+            }
             _ => bail!("Unsupported resource kind: {kind}"),
         };
         Ok(json!({"contents":[{"uri":uri,"text":text}]}))
@@ -1036,12 +1046,20 @@ pub fn add_summaries(out: &mut Value, meta: &Value) {
         }
     }
     // Arbitrary warning strings can contain credentials and private paths. Only the
-    // maintained bounded cleanup warning is allowed across this public boundary.
-    let warnings=meta["browser"]["warnings"].as_array().into_iter().flatten().filter_map(|w|{
+    // maintained bounded cleanup warning and the fixed Pro-unavailable warning (once) are
+    // allowed across this public boundary.
+    let saved = meta["browser"]["warnings"].as_array().into_iter().flatten();
+    let fell_back = saved
+        .clone()
+        .any(|w| w["code"] == "browser-pro-unavailable-fallback" && w["severity"] == "warning");
+    let mut warnings=saved.filter_map(|w|{
         if w["code"]!="artifact-staging-cleanup-failed"||w["severity"]!="warning"||!matches!(w["details"]["artifactKind"].as_str(),Some("file"|"image"))||!matches!(w["details"]["origin"].as_str(),Some("local"|"host"|"receiver")){return None;}
         let filename=crate::browser_output::filename(w["details"]["filename"].as_str().filter(|file|!file.is_empty())?);
         Some(json!({"code":"artifact-staging-cleanup-failed","severity":"warning","message":"Artifact publication succeeded and was verified, but staging cleanup failed; residual staging data may remain.","details":{"artifactKind":w["details"]["artifactKind"],"origin":w["details"]["origin"],"filename":filename}}))
     }).collect::<Vec<_>>();
+    if fell_back {
+        warnings.push(crate::browser_log::pro_fallback_warning());
+    }
     if !warnings.is_empty() {
         out["warnings"] = json!(warnings);
     }
@@ -1194,3 +1212,6 @@ mod initialize_tests {
         assert_eq!(info["serverInfo"]["name"], "alcuin-mcp");
     }
 }
+#[cfg(test)]
+#[path = "mcp_coverage_tests.rs"]
+mod coverage_tests;

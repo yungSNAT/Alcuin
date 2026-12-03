@@ -218,31 +218,7 @@ async fn cases(page: &Cdp, file: &std::path::Path) -> Result<()> {
     stale_conversation_cookie_case(page)
         .await
         .context("Stale conversation cookie regression")?;
-    for (changed, consumed) in [(false, false), (false, true), (true, false)] {
-        mount(
-            page,
-            ACTIVE,
-            "/",
-            "()=>{sessionStorage.removeItem('oracle:target-claim');}",
-        )
-        .await?;
-        let mut reservation = RendererReservation::acquire(
-            page.clone(),
-            uuid::Uuid::new_v4().to_string(),
-            SHORT,
-            &CancellationToken::new(),
-        )
-        .await?;
-        browser_dom::native_upload_selection_case(&mut reservation, changed, consumed)
-            .await
-            .context("File selection seal regression")?;
-        page.evaluate(
-            "sessionStorage.removeItem('oracle:target-claim');true",
-            SHORT,
-            &CancellationToken::new(),
-        )
-        .await?;
-    }
+    upload_selection_seal_cases(page).await?;
     attachment_identity_cases(page)
         .await
         .context("Attachment identity regression")?;
@@ -259,6 +235,9 @@ async fn cases(page: &Cdp, file: &std::path::Path) -> Result<()> {
     receipt_privacy_read_cases(page)
         .await
         .context("Receipt privacy read regression")?;
+    live_receipt_privacy_read_cases(page)
+        .await
+        .context("Live receipt privacy read regression")?;
     witness_closure_release_cases(page)
         .await
         .context("Witness closure regression")?;
@@ -271,172 +250,7 @@ async fn cases(page: &Cdp, file: &std::path::Path) -> Result<()> {
         .await
         .context("Quarantine guard disposal regression")?;
     let cancel = CancellationToken::new();
-    mount(page, ACTIVE, "/", "").await?;
-    require(page, SHORT, &cancel).await?;
-    let off = "Header shows Temporary Chat turned off";
-    let landing = "Landing page shows no Temporary Chat control";
-    for (html, reason) in [
-        (
-            ACTIVE.replace("Turn off temporary chat", "Turn on temporary chat"),
-            off,
-        ),
-        (ACTIVE.replace("<header ", "<header hidden "), landing),
-        (
-            ACTIVE.replace("<button aria-label", "<button disabled aria-label"),
-            landing,
-        ),
-        (
-            ACTIVE.replace(
-                "</header>",
-                "<button aria-label='Turn on temporary chat'>Ordinary</button></header>",
-            ),
-            off,
-        ),
-        (
-            ACTIVE.replace(
-                "</header>",
-                "<button aria-label='Turn off temporary chat'>Duplicate</button></header>",
-            ),
-            "Header shows more than one Temporary Chat control",
-        ),
-        (
-            format!("<article data-message-author-role='assistant'>{ACTIVE}</article>"),
-            landing,
-        ),
-        (
-            ACTIVE.replace(
-                "data-app-shell-titlebar='true'",
-                "data-app-shell-titlebar='false'",
-            ),
-            landing,
-        ),
-    ] {
-        mount(page, &html, "/", "").await?;
-        refuses(page, UNKNOWN, reason)
-            .await
-            .with_context(|| format!("Accepted or misnamed unverified fixture: {html}"))?;
-    }
-    mount(page, ACTIVE, "/g/PUBLIC-project", "").await?;
-    refuses(
-        page,
-        UNKNOWN,
-        "Page is neither the landing page nor a conversation",
-    )
-    .await?;
-    let current_view = "(cfg) => { const root={return:null,stateNode:{}}; root.stateNode.current=root; const props={scrollStateConversationId:'PUBLIC-id',isChatConversation:true,isTemporaryChat:true,isWorkConversation:false,isSharedConversation:false}; document.querySelector('#view').__reactFiber$PUBLIC={return:root,memoizedProps:props}; }";
-    for temporary in [false, true] {
-        let setup = current_view
-            .replace(
-                "PUBLIC-id",
-                "local-chatgpt:11111111-2222-4333-8444-555555555555",
-            )
-            .replace(
-                "isTemporaryChat:true",
-                &format!("isTemporaryChat:{temporary}"),
-            );
-        mount(
-            page,
-            ACTIVE,
-            "/c/local-chatgpt%3A11111111-2222-4333-8444-555555555555",
-            &setup,
-        )
-        .await?;
-        let state = page.evaluate(PROBE, SHORT, &cancel).await?;
-        assert_eq!(
-            state["state"],
-            if temporary { json!(null) } else { json!(false) },
-            "Provisional client route authorised privacy"
-        );
-        refuses(
-            page,
-            UNKNOWN,
-            if temporary {
-                "Conversation has only its provisional local route"
-            } else {
-                "Conversation view is not marked Temporary Chat"
-            },
-        )
-        .await?;
-    }
-    mount(page, ACTIVE, "/c/PUBLIC-id", current_view).await?;
-    require(page, SHORT, &cancel).await?;
-    page.evaluate_with_arguments("(cfg)=>{const node=document.querySelector('#view'),old=node.__reactFiber$PUBLIC,root={return:null,stateNode:{}};root.stateNode.current=root;old.return.stateNode.current=root;old.alternate={return:root,memoizedProps:old.memoizedProps};return true;}",&json!([{}]),SHORT,&cancel).await?;
-    require(page, SHORT, &cancel).await?;
-    let not_temporary = "Conversation view is not marked Temporary Chat";
-    let unbound = "Temporary Chat binding not found for the conversation view";
-    for (change, reason) in [
-        (
-            "(cfg)=>{document.querySelector('#view').__reactFiber$PUBLIC.memoizedProps.isTemporaryChat=false;}",
-            not_temporary,
-        ),
-        (
-            "(cfg)=>{document.querySelector('#view').__reactFiber$PUBLIC.memoizedProps.isSharedConversation=true;}",
-            "Conversation view is not confirmed unshared",
-        ),
-        (
-            "(cfg)=>{document.querySelector('#view').__reactFiber$PUBLIC.memoizedProps.isWorkConversation=true;}",
-            "Conversation view is not confirmed outside Work",
-        ),
-        (
-            "(cfg)=>{document.querySelector('#view').__reactFiber$PUBLIC.memoizedProps.scrollStateConversationId='PUBLIC-other';}",
-            unbound,
-        ),
-        (
-            "(cfg)=>{document.querySelector('#view').__reactFiber$PUBLIC.return.stateNode.current={};}",
-            unbound,
-        ),
-        (
-            "(cfg)=>{const n=document.createElement('div');n.textContent='PUBLIC conflicting view';document.querySelector('main').append(n);const f=document.querySelector('#view').__reactFiber$PUBLIC;n.__reactFiber$PUBLIC={return:f.return,memoizedProps:{...f.memoizedProps,isTemporaryChat:false}};}",
-            not_temporary,
-        ),
-    ] {
-        mount(page, ACTIVE, "/c/PUBLIC-id", current_view).await?;
-        page.evaluate_with_arguments(
-            &format!("(cfg)=>{{ ({change})(cfg); return true; }}"),
-            &json!([{}]),
-            SHORT,
-            &cancel,
-        )
-        .await?;
-        refuses(page, SHORT, reason).await.with_context(|| {
-            format!("Accepted or misnamed conflicting or stale React view: {change}")
-        })?;
-    }
-    // From 10 November 2026 ChatGPT keys the view by its local client ID and names the server
-    // ID only in its history; scrollStateConversationId is gone.
-    let history_view = current_view.replace(
-        "scrollStateConversationId:'PUBLIC-id'",
-        "conversationId:'local-chatgpt:11111111-2222-4333-8444-555555555555',history:{serverConversationId:'PUBLIC-id'}",
-    );
-    for (setup, expected, reason) in [
-        (history_view.clone(), json!(true), None),
-        // The 10 November 2026 failure: the view's server ID does not bind it to the route.
-        (
-            history_view.replace(
-                "serverConversationId:'PUBLIC-id'",
-                "serverConversationId:'PUBLIC-other'",
-            ),
-            json!(null),
-            Some(unbound),
-        ),
-        (
-            history_view.replace("isTemporaryChat:true", "isTemporaryChat:false"),
-            json!(false),
-            Some(not_temporary),
-        ),
-    ] {
-        mount(page, ACTIVE, "/c/PUBLIC-id", &setup).await?;
-        let state = page.evaluate(PROBE, SHORT, &cancel).await?;
-        assert_eq!(state["state"], expected, "History-bound view: {setup}");
-        assert_eq!(
-            state["reason"],
-            json!(reason),
-            "History-bound view: {setup}"
-        );
-        if let Some(reason) = reason {
-            refuses(page, UNKNOWN, reason).await?;
-        }
-    }
+    temporary_chat_view_cases(page, &cancel).await?;
     // The guard is installed whilst Temporary Chat is valid, then the mode changes
     // before the native key event. A preflight-only implementation fails this case.
     mount(page, ACTIVE, "/", "(cfg)=>{window.PUBLIC_sends=0;document.querySelector('form').onsubmit=e=>{e.preventDefault();window.PUBLIC_sends++;};}").await?;
@@ -450,7 +264,7 @@ async fn cases(page: &Cdp, file: &std::path::Path) -> Result<()> {
         let cfg = json!({"id":"PUBLIC-file-guard","navigation":nav,"selector":"#PUBLIC-file","names":[file.file_name().unwrap().to_str().unwrap()],"fileBytes":std::fs::metadata(file)?.len()});
         let prepared = reservation
             .evaluate_mutation(
-                include_str!("../browser-scripts/file-input-prepare.js"),
+                browser_script!("file-input-prepare.js"),
                 cfg.clone(),
                 SHORT,
                 &cancel,
@@ -565,7 +379,7 @@ async fn cases(page: &Cdp, file: &std::path::Path) -> Result<()> {
     // only after the privacy mode can change, so a preflight-only guard fails.
     let copy = guard(&format!(
         "(cfg)=>{{window.PUBLIC_copyResult=null;({})(cfg).then(value=>window.PUBLIC_copyResult=value,error=>window.PUBLIC_copyResult={{error:String(error)}});return true;}}",
-        include_str!("../browser-scripts/copy-markdown.js")
+        browser_script!("copy-markdown.js")
     ));
     for changed in [false, true] {
         page.evaluate_with_arguments("(cfg)=>{document.querySelector('[data-turn-key]')?.remove();window.PUBLIC_copyClicks=0;return true;}",&json!([{}]),SHORT,&cancel).await?;
@@ -602,6 +416,294 @@ async fn cases(page: &Cdp, file: &std::path::Path) -> Result<()> {
             assert_eq!(result["success"], true);
         }
     }
+    copy_action_cases(page, &reservation, &copy, &cancel).await?;
+    prompt.arm_send(&mut reservation, SHORT, &cancel).await?;
+    page.evaluate_with_arguments("(cfg)=>{document.querySelector('header button').setAttribute('aria-label','Turn on temporary chat');return true;}", &json!([{}]), SHORT, &cancel).await?;
+    reservation.dispatch_started(SHORT, &cancel).await?;
+    assert!(
+        prompt
+            .send_once(&mut reservation, SHORT, &cancel)
+            .await
+            .is_err()
+    );
+    let sends = page
+        .evaluate_with_arguments("(cfg)=>window.PUBLIC_sends", &json!([{}]), SHORT, &cancel)
+        .await?;
+    assert_eq!(sends, 0, "Mode flip reached the app's submit handler");
+    // Preparation failures still remove only this upload's preflight records and quarantine.
+    failed_preparation_cases(page, file, &cancel).await?;
+    Ok(())
+}
+/// A file selection seal holds whether the selection changed, was consumed, or neither.
+async fn upload_selection_seal_cases(page: &Cdp) -> Result<()> {
+    for (changed, consumed) in [(false, false), (false, true), (true, false)] {
+        mount(
+            page,
+            ACTIVE,
+            "/",
+            "()=>{sessionStorage.removeItem('oracle:target-claim');}",
+        )
+        .await?;
+        let mut reservation = RendererReservation::acquire(
+            page.clone(),
+            uuid::Uuid::new_v4().to_string(),
+            SHORT,
+            &CancellationToken::new(),
+        )
+        .await?;
+        browser_dom::native_upload_selection_case(&mut reservation, changed, consumed)
+            .await
+            .context("File selection seal regression")?;
+        page.evaluate(
+            "sessionStorage.removeItem('oracle:target-claim');true",
+            SHORT,
+            &CancellationToken::new(),
+        )
+        .await?;
+    }
+    Ok(())
+}
+/// A failed upload preparation leaves no guard or evidence and quarantines its renderer.
+async fn failed_preparation_cases(
+    page: &Cdp,
+    file: &std::path::Path,
+    cancel: &CancellationToken,
+) -> Result<()> {
+    for setup in [
+        "document.querySelector('input').remove();",
+        "const form=document.createElement('form');form.innerHTML='<input type=file>';document.body.prepend(form);",
+        "const input=document.querySelector('input');Object.defineProperty(input,'type',{get(){document.querySelector('header button').setAttribute('aria-label','Turn on temporary chat');return 'file';}});",
+    ] {
+        mount(page, ACTIVE, "/", "").await?;
+        page.evaluate_with_arguments(
+            &format!(
+                "(cfg)=>{{sessionStorage.removeItem('oracle:target-claim');{setup}return true;}}"
+            ),
+            &json!([{}]),
+            SHORT,
+            cancel,
+        )
+        .await?;
+        let mut failed = RendererReservation::acquire(
+            page.clone(),
+            uuid::Uuid::new_v4().to_string(),
+            SHORT,
+            cancel,
+        )
+        .await?;
+        let mut upload = browser_dom::UploadFile::open(file)?;
+        let nav = browser_dom::navigation("https://chatgpt.com/")?;
+        assert!(
+            browser_dom::upload(&mut failed, &mut upload, &nav, SHORT, cancel)
+                .await
+                .is_err()
+        );
+        let retained=page.evaluate_with_arguments("(cfg)=>({guards:Object.keys(window.__oracleFileInputGuards??{}).length,evidence:window.__oracleAttachmentEvidence?.size??0,state:JSON.parse(sessionStorage.getItem('oracle:target-claim')).submission.state,files:Array.from(document.querySelectorAll('input[type=file]')).reduce((n,input)=>n+input.files.length,0)})",&json!([{}]),SHORT,cancel).await?;
+        assert_eq!(
+            retained,
+            json!({"guards":0,"evidence":0,"state":"quarantined","files":0})
+        );
+    }
+    Ok(())
+}
+/// The Temporary Chat check refuses every view it cannot prove temporary, and reads a cut-short
+/// re-read as a stalled read.
+async fn temporary_chat_view_cases(page: &Cdp, cancel: &CancellationToken) -> Result<()> {
+    mount(page, ACTIVE, "/", "").await?;
+    require(page, SHORT, cancel).await?;
+    let off = "Header shows Temporary Chat turned off";
+    let landing = "Landing page shows no Temporary Chat control";
+    for (html, reason) in [
+        (
+            ACTIVE.replace("Turn off temporary chat", "Turn on temporary chat"),
+            off,
+        ),
+        (ACTIVE.replace("<header ", "<header hidden "), landing),
+        (
+            ACTIVE.replace("<button aria-label", "<button disabled aria-label"),
+            landing,
+        ),
+        (
+            ACTIVE.replace(
+                "</header>",
+                "<button aria-label='Turn on temporary chat'>Ordinary</button></header>",
+            ),
+            off,
+        ),
+        (
+            ACTIVE.replace(
+                "</header>",
+                "<button aria-label='Turn off temporary chat'>Duplicate</button></header>",
+            ),
+            "Header shows more than one Temporary Chat control",
+        ),
+        (
+            format!("<article data-message-author-role='assistant'>{ACTIVE}</article>"),
+            landing,
+        ),
+        (
+            ACTIVE.replace(
+                "data-app-shell-titlebar='true'",
+                "data-app-shell-titlebar='false'",
+            ),
+            landing,
+        ),
+    ] {
+        mount(page, &html, "/", "").await?;
+        refuses(page, UNKNOWN, reason)
+            .await
+            .with_context(|| format!("Accepted or misnamed unverified fixture: {html}"))?;
+    }
+    mount(page, ACTIVE, "/g/PUBLIC-project", "").await?;
+    refuses(
+        page,
+        UNKNOWN,
+        "Page is neither the landing page nor a conversation",
+    )
+    .await?;
+    let current_view = "(cfg) => { const root={return:null,stateNode:{}}; root.stateNode.current=root; const props={scrollStateConversationId:'PUBLIC-id',isChatConversation:true,isTemporaryChat:true,isWorkConversation:false,isSharedConversation:false}; document.querySelector('#view').__reactFiber$PUBLIC={return:root,memoizedProps:props}; }";
+    for temporary in [false, true] {
+        let setup = current_view
+            .replace(
+                "PUBLIC-id",
+                "local-chatgpt:11111111-2222-4333-8444-555555555555",
+            )
+            .replace(
+                "isTemporaryChat:true",
+                &format!("isTemporaryChat:{temporary}"),
+            );
+        mount(
+            page,
+            ACTIVE,
+            "/c/local-chatgpt%3A11111111-2222-4333-8444-555555555555",
+            &setup,
+        )
+        .await?;
+        let state = page.evaluate(PROBE, SHORT, cancel).await?;
+        assert_eq!(
+            state["state"],
+            if temporary { json!(null) } else { json!(false) },
+            "Provisional client route authorised privacy"
+        );
+        refuses(
+            page,
+            UNKNOWN,
+            if temporary {
+                "Conversation has only its provisional local route"
+            } else {
+                "Conversation view is not marked Temporary Chat"
+            },
+        )
+        .await?;
+    }
+    mount(page, ACTIVE, "/c/PUBLIC-id", current_view).await?;
+    require(page, SHORT, cancel).await?;
+    page.evaluate_with_arguments("(cfg)=>{const node=document.querySelector('#view'),old=node.__reactFiber$PUBLIC,root={return:null,stateNode:{}};root.stateNode.current=root;old.return.stateNode.current=root;old.alternate={return:root,memoizedProps:old.memoizedProps};return true;}",&json!([{}]),SHORT,cancel).await?;
+    require(page, SHORT, cancel).await?;
+    let not_temporary = "Conversation view is not marked Temporary Chat";
+    let unbound = "Temporary Chat binding not found for the conversation view";
+    for (change, reason) in [
+        (
+            "(cfg)=>{document.querySelector('#view').__reactFiber$PUBLIC.memoizedProps.isTemporaryChat=false;}",
+            not_temporary,
+        ),
+        (
+            "(cfg)=>{document.querySelector('#view').__reactFiber$PUBLIC.memoizedProps.isSharedConversation=true;}",
+            "Conversation view is not confirmed unshared",
+        ),
+        (
+            "(cfg)=>{document.querySelector('#view').__reactFiber$PUBLIC.memoizedProps.isWorkConversation=true;}",
+            "Conversation view is not confirmed outside Work",
+        ),
+        (
+            "(cfg)=>{document.querySelector('#view').__reactFiber$PUBLIC.memoizedProps.scrollStateConversationId='PUBLIC-other';}",
+            unbound,
+        ),
+        (
+            "(cfg)=>{document.querySelector('#view').__reactFiber$PUBLIC.return.stateNode.current={};}",
+            unbound,
+        ),
+        (
+            "(cfg)=>{const n=document.createElement('div');n.textContent='PUBLIC conflicting view';document.querySelector('main').append(n);const f=document.querySelector('#view').__reactFiber$PUBLIC;n.__reactFiber$PUBLIC={return:f.return,memoizedProps:{...f.memoizedProps,isTemporaryChat:false}};}",
+            not_temporary,
+        ),
+    ] {
+        mount(page, ACTIVE, "/c/PUBLIC-id", current_view).await?;
+        page.evaluate_with_arguments(
+            &format!("(cfg)=>{{ ({change})(cfg); return true; }}"),
+            &json!([{}]),
+            SHORT,
+            cancel,
+        )
+        .await?;
+        refuses(page, SHORT, reason).await.with_context(|| {
+            format!("Accepted or misnamed conflicting or stale React view: {change}")
+        })?;
+    }
+    // A slow renderer can make the deadline cut the last re-read short. The view stays unbound,
+    // and from 200 ms each read of it holds the renderer until 1.5 s, past require's 600 ms.
+    mount(page, ACTIVE, "/c/PUBLIC-id", current_view).await?;
+    page.evaluate_with_arguments("(cfg)=>{const node=document.querySelector('#view'),fiber=node.__reactFiber$PUBLIC,start=Date.now();fiber.memoizedProps.scrollStateConversationId='PUBLIC-other';delete node.__reactFiber$PUBLIC;Object.defineProperty(node,'__reactFiber$PUBLIC',{configurable:true,enumerable:true,get(){if(Date.now()-start>200)while(Date.now()<start+1500){}return fiber;}});return true;}",&json!([{}]),SHORT,cancel).await?;
+    // It stays a stalled read, which the answer wait rides out.
+    let stalled = require(page, Duration::from_millis(600), cancel)
+        .await
+        .unwrap_err();
+    anyhow::ensure!(
+        stalled
+            .downcast_ref::<crate::cdp::PageReadStalled>()
+            .is_some(),
+        "A deadline-cut re-read is no longer a stalled read: {stalled:#}"
+    );
+    mount(page, ACTIVE, "/c/PUBLIC-id", current_view).await?;
+    page.evaluate_with_arguments("(cfg)=>{const node=document.querySelector('#view'),fiber=node.__reactFiber$PUBLIC,start=Date.now();fiber.memoizedProps.scrollStateConversationId='PUBLIC-other';delete node.__reactFiber$PUBLIC;Object.defineProperty(node,'__reactFiber$PUBLIC',{configurable:true,enumerable:true,get(){if(Date.now()-start>200)while(Date.now()<start+1500){}return fiber;}});return true;}",&json!([{}]),SHORT,cancel).await?;
+    refuses(page, Duration::from_millis(600), unbound)
+        .await
+        .context("Misnamed an unknown view whose last re-read the deadline cut short")?;
+    // From 10 November 2026 ChatGPT keys the view by its local client ID and names the server
+    // ID only in its history; scrollStateConversationId is gone.
+    let history_view = current_view.replace(
+        "scrollStateConversationId:'PUBLIC-id'",
+        "conversationId:'local-chatgpt:11111111-2222-4333-8444-555555555555',history:{serverConversationId:'PUBLIC-id'}",
+    );
+    for (setup, expected, reason) in [
+        (history_view.clone(), json!(true), None),
+        // The 10 November 2026 failure: the view's server ID does not bind it to the route.
+        (
+            history_view.replace(
+                "serverConversationId:'PUBLIC-id'",
+                "serverConversationId:'PUBLIC-other'",
+            ),
+            json!(null),
+            Some(unbound),
+        ),
+        (
+            history_view.replace("isTemporaryChat:true", "isTemporaryChat:false"),
+            json!(false),
+            Some(not_temporary),
+        ),
+    ] {
+        mount(page, ACTIVE, "/c/PUBLIC-id", &setup).await?;
+        let state = page.evaluate(PROBE, SHORT, cancel).await?;
+        assert_eq!(state["state"], expected, "History-bound view: {setup}");
+        assert_eq!(
+            state["reason"],
+            json!(reason),
+            "History-bound view: {setup}"
+        );
+        if let Some(reason) = reason {
+            refuses(page, UNKNOWN, reason).await?;
+        }
+    }
+    Ok(())
+}
+/// A copy action reads only the current message's Markdown, in either DOM order, and a Copy
+/// button still showing 'Copied' ignores clicks until it resets.
+async fn copy_action_cases(
+    page: &Cdp,
+    reservation: &RendererReservation,
+    copy: &str,
+    cancel: &CancellationToken,
+) -> Result<()> {
     // Multiple actions cannot substitute a different message's Markdown, in either DOM order.
     for historical in [false, true] {
         let copy = if historical {
@@ -610,7 +712,7 @@ async fn cases(page: &Cdp, file: &std::path::Path) -> Result<()> {
                 include_str!("../browser-scripts/historical-copy-markdown.js")
             )
         } else {
-            copy.clone()
+            copy.to_owned()
         };
         for (html, expected) in [
             (
@@ -642,7 +744,7 @@ async fn cases(page: &Cdp, file: &std::path::Path) -> Result<()> {
                 true,
             ),
         ] {
-            page.evaluate_with_arguments(r#"(cfg)=>{document.querySelector('[data-turn-key]')?.remove();const turn=document.createElement('article');turn.setAttribute('data-turn-key','PUBLIC-turn');turn.innerHTML=cfg.html;window.PUBLIC_copyClicks=0;for(const button of turn.querySelectorAll('button'))button.onclick=()=>{window.PUBLIC_copyClicks++;if(button.getAttribute('aria-label')==='Copy')button.setAttribute('aria-label','Copied');navigator.clipboard.writeText(button.id==='correct'?'PUBLIC exact answer':'PUBLIC wrong answer');};document.querySelector('main').append(turn);return true;}"#,&json!([{"html":html}]),SHORT,&cancel).await?;
+            page.evaluate_with_arguments(r#"(cfg)=>{document.querySelector('[data-turn-key]')?.remove();const turn=document.createElement('article');turn.setAttribute('data-turn-key','PUBLIC-turn');turn.innerHTML=cfg.html;window.PUBLIC_copyClicks=0;for(const button of turn.querySelectorAll('button'))button.onclick=()=>{window.PUBLIC_copyClicks++;if(button.getAttribute('aria-label')==='Copy')button.setAttribute('aria-label','Copied');navigator.clipboard.writeText(button.id==='correct'?'PUBLIC exact answer':'PUBLIC wrong answer');};document.querySelector('main').append(turn);return true;}"#,&json!([{"html":html}]),SHORT,cancel).await?;
             let mut cfg = json!({"owner":reservation.owner(),"receipt":{"conversation":{"origin":"https://chatgpt.com","conversationId":null}},"meta":{"messageId":"PUBLIC-assistant","turnId":"PUBLIC-turn"},"captureToken":uuid::Uuid::new_v4().to_string(),"timeoutMs":5000,"action":"prepare"});
             if historical {
                 let prepared = page
@@ -650,13 +752,13 @@ async fn cases(page: &Cdp, file: &std::path::Path) -> Result<()> {
                         include_str!("../browser-scripts/historical-copy-markdown.js"),
                         &json!([cfg]),
                         SHORT,
-                        &cancel,
+                        cancel,
                     )
                     .await?;
                 assert_eq!(prepared["prepared"], true);
             }
             cfg["action"] = json!("run");
-            page.evaluate_with_arguments(&copy, &json!([cfg]), SHORT, &cancel)
+            page.evaluate_with_arguments(&copy, &json!([cfg]), SHORT, cancel)
                 .await?;
             let deadline = Instant::now() + SHORT;
             let result = loop {
@@ -665,7 +767,7 @@ async fn cases(page: &Cdp, file: &std::path::Path) -> Result<()> {
                         "(cfg)=>window.PUBLIC_copyResult",
                         &json!([{}]),
                         SHORT,
-                        &cancel,
+                        cancel,
                     )
                     .await?;
                 if !result.is_null() {
@@ -682,7 +784,7 @@ async fn cases(page: &Cdp, file: &std::path::Path) -> Result<()> {
                     "(cfg)=>window.PUBLIC_copyClicks",
                     &json!([{}]),
                     SHORT,
-                    &cancel,
+                    cancel,
                 )
                 .await?;
             assert_eq!(
@@ -697,79 +799,30 @@ async fn cases(page: &Cdp, file: &std::path::Path) -> Result<()> {
             }
         }
     }
-    page.evaluate_with_arguments(r#"(cfg)=>{document.querySelector('[data-turn-key]')?.remove();const turn=document.createElement('article');turn.setAttribute('data-turn-key','PUBLIC-turn');turn.innerHTML='<div data-message-author-role="assistant" data-message-id="PUBLIC-assistant">PUBLIC answer</div>';document.querySelector('main').append(turn);return true;}"#,&json!([{}]),SHORT,&cancel).await?;
+    page.evaluate_with_arguments(r#"(cfg)=>{document.querySelector('[data-turn-key]')?.remove();const turn=document.createElement('article');turn.setAttribute('data-turn-key','PUBLIC-turn');turn.innerHTML='<div data-message-author-role="assistant" data-message-id="PUBLIC-assistant">PUBLIC answer</div>';document.querySelector('main').append(turn);return true;}"#,&json!([{}]),SHORT,cancel).await?;
     let historical = include_str!("../browser-scripts/historical-copy-markdown.js");
     let mut cfg = json!({"receipt":{"conversation":{"origin":"https://chatgpt.com","conversationId":null}},"meta":{"messageId":"PUBLIC-assistant","turnId":"PUBLIC-turn"},"captureToken":uuid::Uuid::new_v4().to_string(),"timeoutMs":300,"action":"prepare"});
     let prepared = page
-        .evaluate_with_arguments(historical, &json!([cfg]), SHORT, &cancel)
+        .evaluate_with_arguments(historical, &json!([cfg]), SHORT, cancel)
         .await?;
     assert_eq!(prepared["prepared"], true);
     cfg["action"] = json!("run");
     let expired = page
-        .evaluate_with_arguments(historical, &json!([cfg]), SHORT, &cancel)
+        .evaluate_with_arguments(historical, &json!([cfg]), SHORT, cancel)
         .await?;
     assert_eq!(expired["status"], "missing-button", "{expired}");
     // A Copy still reading 'Copied' from an earlier capture ignores clicks until it resets.
-    page.evaluate_with_arguments(r#"(cfg)=>{document.querySelector('[data-turn-key]')?.remove();const turn=document.createElement('article');turn.setAttribute('data-turn-key','PUBLIC-turn');turn.innerHTML='<div data-content-search-unit-key="PUBLIC:2:assistant" data-chatgpt-search-message-ids="PUBLIC-assistant">PUBLIC answer</div><div class="turn-action-controls"><button aria-label="Copied"></button></div>';const button=turn.querySelector('button');button.onclick=()=>{if(button.getAttribute('aria-label')==='Copy'){button.setAttribute('aria-label','Copied');navigator.clipboard.writeText('PUBLIC reset answer');}};setTimeout(()=>button.setAttribute('aria-label','Copy'),300);document.querySelector('main').append(turn);return true;}"#,&json!([{}]),SHORT,&cancel).await?;
+    page.evaluate_with_arguments(r#"(cfg)=>{document.querySelector('[data-turn-key]')?.remove();const turn=document.createElement('article');turn.setAttribute('data-turn-key','PUBLIC-turn');turn.innerHTML='<div data-content-search-unit-key="PUBLIC:2:assistant" data-chatgpt-search-message-ids="PUBLIC-assistant">PUBLIC answer</div><div class="turn-action-controls"><button aria-label="Copied"></button></div>';const button=turn.querySelector('button');button.onclick=()=>{if(button.getAttribute('aria-label')==='Copy'){button.setAttribute('aria-label','Copied');navigator.clipboard.writeText('PUBLIC reset answer');}};setTimeout(()=>button.setAttribute('aria-label','Copy'),300);document.querySelector('main').append(turn);return true;}"#,&json!([{}]),SHORT,cancel).await?;
     let mut cfg = json!({"receipt":{"conversation":{"origin":"https://chatgpt.com","conversationId":null}},"meta":{"messageId":"PUBLIC-assistant","turnId":"PUBLIC-turn"},"captureToken":uuid::Uuid::new_v4().to_string(),"timeoutMs":2000,"action":"prepare"});
     let prepared = page
-        .evaluate_with_arguments(historical, &json!([cfg]), SHORT, &cancel)
+        .evaluate_with_arguments(historical, &json!([cfg]), SHORT, cancel)
         .await?;
     assert_eq!(prepared["prepared"], true);
     cfg["action"] = json!("run");
     let reset = page
-        .evaluate_with_arguments(historical, &json!([cfg]), SHORT, &cancel)
+        .evaluate_with_arguments(historical, &json!([cfg]), SHORT, cancel)
         .await?;
     assert_eq!(reset["markdown"], "PUBLIC reset answer", "{reset}");
-    prompt.arm_send(&mut reservation, SHORT, &cancel).await?;
-    page.evaluate_with_arguments("(cfg)=>{document.querySelector('header button').setAttribute('aria-label','Turn on temporary chat');return true;}", &json!([{}]), SHORT, &cancel).await?;
-    reservation.dispatch_started(SHORT, &cancel).await?;
-    assert!(
-        prompt
-            .send_once(&mut reservation, SHORT, &cancel)
-            .await
-            .is_err()
-    );
-    let sends = page
-        .evaluate_with_arguments("(cfg)=>window.PUBLIC_sends", &json!([{}]), SHORT, &cancel)
-        .await?;
-    assert_eq!(sends, 0, "Mode flip reached the app's submit handler");
-    // Preparation failures still remove only this upload's preflight records and quarantine.
-    for setup in [
-        "document.querySelector('input').remove();",
-        "const form=document.createElement('form');form.innerHTML='<input type=file>';document.body.prepend(form);",
-        "const input=document.querySelector('input');Object.defineProperty(input,'type',{get(){document.querySelector('header button').setAttribute('aria-label','Turn on temporary chat');return 'file';}});",
-    ] {
-        mount(page, ACTIVE, "/", "").await?;
-        page.evaluate_with_arguments(
-            &format!(
-                "(cfg)=>{{sessionStorage.removeItem('oracle:target-claim');{setup}return true;}}"
-            ),
-            &json!([{}]),
-            SHORT,
-            &cancel,
-        )
-        .await?;
-        let mut failed = RendererReservation::acquire(
-            page.clone(),
-            uuid::Uuid::new_v4().to_string(),
-            SHORT,
-            &cancel,
-        )
-        .await?;
-        let mut upload = browser_dom::UploadFile::open(file)?;
-        let nav = browser_dom::navigation("https://chatgpt.com/")?;
-        assert!(
-            browser_dom::upload(&mut failed, &mut upload, &nav, SHORT, &cancel)
-                .await
-                .is_err()
-        );
-        let retained=page.evaluate_with_arguments("(cfg)=>({guards:Object.keys(window.__oracleFileInputGuards??{}).length,evidence:window.__oracleAttachmentEvidence?.size??0,state:JSON.parse(sessionStorage.getItem('oracle:target-claim')).submission.state,files:Array.from(document.querySelectorAll('input[type=file]')).reduce((n,input)=>n+input.files.length,0)})",&json!([{}]),SHORT,&cancel).await?;
-        assert_eq!(
-            retained,
-            json!({"guards":0,"evidence":0,"state":"quarantined","files":0})
-        );
-    }
     Ok(())
 }
 
@@ -1264,7 +1317,7 @@ const PRO_PICKER_SETUP: &str = r#"(cfg)=>{
   const open=()=>{
     wrapper=document.createElement('div');
     wrapper.setAttribute('data-radix-popper-content-wrapper','');
-    wrapper.innerHTML=`<style>[role=menu] [role=menuitem],[role=menu] [role=menuitemradio],[role=slider]{display:block;min-width:40px;min-height:10px}</style><div data-side="bottom" data-align="center" role="menu" aria-orientation="vertical" data-state="open" data-radix-menu-content="" dir="ltr" id="PUBLIC-menu" aria-labelledby="PUBLIC-trigger" tabindex="-1" data-orientation="vertical"><div data-reduced-motion="false" data-transitions-ready="true" data-model-picker-view="simple"><div id="PUBLIC-simple" aria-hidden="false" data-active="true"><div><div data-active="true"><div data-explicit-model="false" data-inline-model="false" data-effort-header="true" data-ultra-warning-visible="false"><div role="menuitem" aria-label="Select model" data-interactive="true" data-model-picker-view-toggle="true" tabindex="0" data-orientation="vertical" data-radix-collection-item=""><div data-menu-row-content="true"><span><span><span data-power-disabled="false" data-accent="false" data-effort-only="true" data-maximum="false"></span></span></span></div></div></div></div><div data-active="true"><div><span aria-live="polite" id="PUBLIC-status" role="status"></span><span id="PUBLIC-hint">Use Left and Right arrow keys to adjust power</span><div role="menuitem" aria-describedby="PUBLIC-status PUBLIC-hint" aria-keyshortcuts="ArrowLeft ArrowRight" aria-label="Power" data-reasoning-slider="true" tabindex="-1" data-orientation="vertical" data-radix-collection-item=""><div data-menu-row-content="true"><span><div data-keyboard-focused="false" data-model-picker-power-slider=""><span dir="ltr" data-orientation="horizontal" aria-disabled="false" data-locked="false"><span><span role="slider" aria-valuemin="0" aria-valuemax="${state.max}" aria-orientation="horizontal" data-orientation="horizontal" tabindex="-1" aria-hidden="true" data-radix-collection-item="" aria-valuenow="0"></span></span></span></div></span></div></div></div></div></div></div><div id="PUBLIC-models" aria-hidden="true" data-active="false" inert=""><div><div data-active="false"><div>${radio('GPT-6')}${radio('GPT-5.6 Sol')}${radio('Pro')}</div></div></div></div></div></div>`;
+    wrapper.innerHTML=`<style>[role=menu] [role=menuitem],[role=menu] [role=menuitemradio],[role=slider]{display:block;min-width:40px;min-height:10px}</style><div data-side="bottom" data-align="center" role="menu" aria-orientation="vertical" data-state="open" data-radix-menu-content="" dir="ltr" id="PUBLIC-menu" aria-labelledby="PUBLIC-trigger" tabindex="-1" data-orientation="vertical"><div data-reduced-motion="false" data-transitions-ready="true" data-model-picker-view="simple"><div id="PUBLIC-simple" aria-hidden="false" data-active="true"><div><div data-active="true"><div data-explicit-model="false" data-inline-model="false" data-effort-header="true" data-ultra-warning-visible="false"><div role="menuitem" aria-label="Select model" data-interactive="true" data-model-picker-view-toggle="true" tabindex="0" data-orientation="vertical" data-radix-collection-item=""><div data-menu-row-content="true"><span><span><span data-power-disabled="false" data-accent="false" data-effort-only="true" data-maximum="false"></span></span></span></div></div></div></div><div data-active="true"><div><span aria-live="polite" id="PUBLIC-status" role="status"></span><span id="PUBLIC-hint">Use Left and Right arrow keys to adjust power</span><div role="menuitem" aria-describedby="PUBLIC-status PUBLIC-hint" aria-keyshortcuts="ArrowLeft ArrowRight" aria-label="Power" data-reasoning-slider="true" tabindex="-1" data-orientation="vertical" data-radix-collection-item=""><div data-menu-row-content="true"><span><div data-keyboard-focused="false" data-model-picker-power-slider=""><span dir="ltr" data-orientation="horizontal" aria-disabled="false" data-locked="false"><span><span role="slider" aria-valuemin="0" aria-valuemax="${state.max}" aria-orientation="horizontal" data-orientation="horizontal" tabindex="-1" aria-hidden="true" data-radix-collection-item="" aria-valuenow="0"></span></span></span></div></span></div></div></div></div></div></div><div id="PUBLIC-models" aria-hidden="true" data-active="false" inert=""><div><div data-active="false"><div>${radio('GPT-6')}${radio('GPT-5.6 Sol')}${radio('GPT-6.2 Sol')}${radio('Pro')}</div></div></div></div></div></div>`;
     document.body.append(wrapper);
     trigger.setAttribute('aria-expanded','true');
     trigger.setAttribute('data-state','open');
@@ -1280,7 +1333,7 @@ const PRO_PICKER_SETUP: &str = r#"(cfg)=>{
     });
     wrapper.querySelector('[data-reasoning-slider]').addEventListener('keydown',(event)=>{
       const step={ArrowRight:1,ArrowLeft:-1}[event.key];
-      if(!step||state.model==='GPT-5.6 Sol')return;
+      if(!step||!['GPT-6','Pro'].includes(state.model))return;
       state.level=Math.max(0,Math.min(state.max,state.level+step));
       state.model=state.level===4?'Pro':'GPT-6';
       update();
@@ -1329,6 +1382,16 @@ async fn pro_model_picker_cases(page: &Cdp) -> Result<()> {
         (("GPT-6", 2), 4, "extra-high", "gpt-6-astra", "GPT-6", 3),
         (("Pro", 4), 4, "extra-high", "gpt-6-astra", "GPT-6", 3),
         (("GPT-6", 2), 3, "extra-high", "gpt-6-astra", "GPT-6", 3),
+        // GPT-6.2 Sol (27 November 2026) is another model, never GPT-6: a request leaves it.
+        (("GPT-6.2 Sol", 2), 4, "pro", "gpt-6-pro", "Pro", 4),
+        (
+            ("GPT-6.2 Sol", 2),
+            4,
+            "extra-high",
+            "gpt-6-astra",
+            "GPT-6",
+            3,
+        ),
     ] {
         let mut reservation = picker(json!({"model":start.0,"level":start.1,"max":max})).await?;
         let (_, thinking, chosen) = reservation
@@ -1359,6 +1422,8 @@ async fn pro_model_picker_cases(page: &Cdp) -> Result<()> {
         ("Pro", 4, "extra-high", "selection_unknown"),
         ("Pro", 3, "pro", "selection_unknown"),
         ("GPT-5.6 Sol", 4, "pro", "selection_unknown"),
+        ("GPT-6.2 Sol", 4, "pro", "selection_unknown"),
+        ("GPT-6.2 Sol", 3, "extra-high", "selection_unknown"),
     ] {
         let mut reservation = picker(json!({"model":model,"level":level})).await?;
         let observed = reservation
@@ -1564,7 +1629,7 @@ async fn unrendered_completion_cases(page: &Cdp) -> Result<()> {
 /// later clears the flag.
 async fn answerless_tracker_cases(page: &Cdp) -> Result<()> {
     let cancel = CancellationToken::new();
-    let install = include_str!("../browser-scripts/completion-install.js");
+    let install = browser_script!("completion-install.js");
     let step = async |script: &str| -> Result<Value> {
         page.evaluate(&format!("(() => {{ {script} }})()"), SHORT, &cancel)
             .await
@@ -1648,58 +1713,100 @@ async fn answerless_tracker_cases(page: &Cdp) -> Result<()> {
     Ok(())
 }
 
+/// The failed-turn fixture's conversation view, its user turn, a load-failure notice and
+/// ChatGPT's Regenerate control.
+const FAILED_VIEW: &str = "()=>{const root={return:null,stateNode:{}};root.stateNode.current=root;document.querySelector('#view').__reactFiber$PUBLIC={return:root,memoizedProps:{scrollStateConversationId:'PUBLIC-id',isChatConversation:true,isTemporaryChat:true,isWorkConversation:false,isSharedConversation:false}};}";
+const FAILED_USER: &str = "<article data-turn-key='PUBLIC-user-turn'><div data-message-author-role='user' data-message-id='PUBLIC-user'>PUBLIC prompt</div></article>";
+const FAILED_NOTICE: &str = "This response couldn\u{2019}t load";
+const FAILED_REGENERATE: &str =
+    "<button aria-label='Regenerate response' aria-haspopup='menu'>PUBLIC</button>";
+/// The fixture's assistant turn holding `text`, followed by `controls`.
+fn failed_assistant(text: &str, controls: &str) -> String {
+    format!(
+        "<article data-turn-key='PUBLIC-assistant-turn'><div data-message-author-role='assistant' data-message-id='PUBLIC-assistant'><div class='markdown'>{text}</div></div>{controls}</article>"
+    )
+}
+/// A result read for the fixture's claim that refuses a failed turn.
+fn failed_refusing() -> Value {
+    json!({"owner":{"claimId":"PUBLIC-claim","reservationId":"PUBLIC-reservation"},
+        "receipt":{"messageId":"PUBLIC-user","conversation":{"origin":"https://chatgpt.com","conversationId":"PUBLIC-id"}},
+        "cleanup":true,"native":true})
+}
+/// A result read that reports a failed turn instead of refusing it.
+fn failed_reporting() -> Value {
+    let mut reporting = failed_refusing();
+    reporting["uiErrors"] = json!(true);
+    reporting
+}
+/// Mounts the fixture conversation holding `turns`, with the run's claim saved.
+async fn failed_open(page: &Cdp, turns: &str) -> Result<()> {
+    mount(
+        page,
+        &ACTIVE.replace("</main>", &format!("{turns}</main>")),
+        "/c/PUBLIC-id",
+        FAILED_VIEW,
+    )
+    .await?;
+    page.evaluate_with_arguments(
+        "(cfg)=>{sessionStorage.setItem('oracle:target-claim',JSON.stringify(cfg.claim));return true;}",
+        &json!([{"claim":{"id":"PUBLIC-claim","retiring":false}}]),
+        SHORT,
+        &CancellationToken::new(),
+    )
+    .await?;
+    Ok(())
+}
+/// The live result read of the fixture page.
+async fn failed_live(page: &Cdp, cfg: &Value) -> Result<Value> {
+    page.evaluate_with_arguments(
+        &crate::browser_runner::result_expression(),
+        &json!([cfg]),
+        SHORT,
+        &CancellationToken::new(),
+    )
+    .await
+}
+/// Historical inspection of the fixture page.
+async fn failed_historical(page: &Cdp) -> Result<Value> {
+    page.evaluate_with_arguments(
+        crate::browser_tabs::INSPECT,
+        &json!([{"expectedConversationId":"PUBLIC-id","expectedOrigin":"https://chatgpt.com"}]),
+        SHORT,
+        &CancellationToken::new(),
+    )
+    .await
+}
+/// The page's own retry control: found and hit-tested here, clicked only by Rust.
+async fn failed_retry(page: &Cdp, cfg: &Value) -> Result<Value> {
+    page.evaluate_with_arguments(
+        &crate::browser_runner::turn_retry::expression(),
+        &json!([cfg]),
+        SHORT,
+        &CancellationToken::new(),
+    )
+    .await
+}
 /// A terminal failed turn is refused with or without Retry, by the live read and by historical
 /// inspection, as in the reference's failure proof. Prose that quotes it, active generation and
 /// earlier turns are not failures of the submitted turn.
 async fn failed_turn_cases(page: &Cdp) -> Result<()> {
-    let cancel = CancellationToken::new();
-    let view = "()=>{const root={return:null,stateNode:{}};root.stateNode.current=root;document.querySelector('#view').__reactFiber$PUBLIC={return:root,memoizedProps:{scrollStateConversationId:'PUBLIC-id',isChatConversation:true,isTemporaryChat:true,isWorkConversation:false,isSharedConversation:false}};}";
-    let user = "<article data-turn-key='PUBLIC-user-turn'><div data-message-author-role='user' data-message-id='PUBLIC-user'>PUBLIC prompt</div></article>";
-    let assistant = |text: &str, controls: &str| {
-        format!(
-            "<article data-turn-key='PUBLIC-assistant-turn'><div data-message-author-role='assistant' data-message-id='PUBLIC-assistant'><div class='markdown'>{text}</div></div>{controls}</article>"
-        )
-    };
-    let refusing = json!({"owner":{"claimId":"PUBLIC-claim","reservationId":"PUBLIC-reservation"},
-        "receipt":{"messageId":"PUBLIC-user","conversation":{"origin":"https://chatgpt.com","conversationId":"PUBLIC-id"}},
-        "cleanup":true,"native":true});
-    let mut reporting = refusing.clone();
-    reporting["uiErrors"] = json!(true);
-    let open = async |turns: &str| -> Result<()> {
-        mount(
-            page,
-            &ACTIVE.replace("</main>", &format!("{turns}</main>")),
-            "/c/PUBLIC-id",
-            view,
-        )
-        .await?;
-        page.evaluate_with_arguments(
-            "(cfg)=>{sessionStorage.setItem('oracle:target-claim',JSON.stringify(cfg.claim));return true;}",
-            &json!([{"claim":{"id":"PUBLIC-claim","retiring":false}}]),
-            SHORT,
-            &cancel,
-        )
-        .await?;
-        Ok(())
-    };
-    let live = async |cfg: &Value| {
-        page.evaluate_with_arguments(
-            &crate::browser_runner::result_expression(),
-            &json!([cfg]),
-            SHORT,
-            &cancel,
-        )
-        .await
-    };
-    let historical = async || {
-        page.evaluate_with_arguments(
-            crate::browser_tabs::INSPECT,
-            &json!([{"expectedConversationId":"PUBLIC-id","expectedOrigin":"https://chatgpt.com"}]),
-            SHORT,
-            &cancel,
-        )
-        .await
-    };
+    failed_turn_refusal_cases(page).await?;
+    failed_turn_retry_control_cases(page).await?;
+    failed_turn_banner_cases(page).await
+}
+/// A failed turn is refused by the live read and historical inspection, and its Regenerate
+/// control and Try again item are found.
+async fn failed_turn_refusal_cases(page: &Cdp) -> Result<()> {
+    let user = FAILED_USER;
+    let assistant = failed_assistant;
+    let refusing = failed_refusing();
+    let reporting = failed_reporting();
+    let open = async |turns: &str| failed_open(page, turns).await;
+    let live = async |cfg: &Value| failed_live(page, cfg).await;
+    let historical = async || failed_historical(page).await;
+    let retry = async |cfg: &Value| failed_retry(page, cfg).await;
+    let notice = FAILED_NOTICE;
+    let regenerate = FAILED_REGENERATE;
     for (case, text, controls, refused) in [
         ("without Retry", "Thinking failed", "", true),
         (
@@ -1780,19 +1887,6 @@ async fn failed_turn_cases(page: &Cdp) -> Result<()> {
         inspected["assistantFollowsLatestUser"] == false,
         "Historical inspection, earlier turn: {inspected}"
     );
-    // The page's own retry control: found and hit-tested here, clicked only by Rust.
-    let retry = async |cfg: &Value| {
-        page.evaluate_with_arguments(
-            &crate::browser_runner::turn_retry::expression(),
-            &json!([cfg]),
-            SHORT,
-            &cancel,
-        )
-        .await
-    };
-    let notice = "This response couldn\u{2019}t load";
-    let regenerate =
-        "<button aria-label='Regenerate response' aria-haspopup='menu'>PUBLIC</button>";
     open(&format!("{user}{}", assistant(notice, regenerate))).await?;
     let found = retry(&reporting).await?;
     anyhow::ensure!(
@@ -1813,6 +1907,19 @@ async fn failed_turn_cases(page: &Cdp) -> Result<()> {
             && item["label"] == "Try again \u{2022} 6 Thinking",
         "Try again item: {item}"
     );
+    Ok(())
+}
+/// Retry controls inside a shared turn, beside the notice or behind an activity summary, and
+/// a restarted turn's detection.
+async fn failed_turn_retry_control_cases(page: &Cdp) -> Result<()> {
+    let user = FAILED_USER;
+    let assistant = failed_assistant;
+    let reporting = failed_reporting();
+    let open = async |turns: &str| failed_open(page, turns).await;
+    let live = async |cfg: &Value| failed_live(page, cfg).await;
+    let retry = async |cfg: &Value| failed_retry(page, cfg).await;
+    let notice = FAILED_NOTICE;
+    let regenerate = FAILED_REGENERATE;
     // A turn can hold the user's message too, and nothing before the assistant's may be pressed,
     // wrapped as the user's or not, nor make a good answer look failed.
     let shared = |before: &str, text: &str, after: &str| {
@@ -1922,6 +2029,19 @@ async fn failed_turn_cases(page: &Cdp) -> Result<()> {
     .await?;
     let generating = retry(&waiting).await?;
     anyhow::ensure!(generating["started"] == true, "Stop control: {generating}");
+    Ok(())
+}
+/// ChatGPT's failed-reply banner outside the assistant's turn.
+async fn failed_turn_banner_cases(page: &Cdp) -> Result<()> {
+    let user = FAILED_USER;
+    let cancel = CancellationToken::new();
+    let assistant = failed_assistant;
+    let refusing = failed_refusing();
+    let reporting = failed_reporting();
+    let open = async |turns: &str| failed_open(page, turns).await;
+    let live = async |cfg: &Value| failed_live(page, cfg).await;
+    let retry = async |cfg: &Value| failed_retry(page, cfg).await;
+    let regenerate = FAILED_REGENERATE;
     // ChatGPT's failed reply: its error line and a Retry, outside the assistant's turn, before any
     // assistant message or beside a turn still marked as thinking. Answer text, an earlier turn's
     // failure and the line without a Retry are not the submitted turn's failure. No Retry is offered
@@ -2241,6 +2361,198 @@ async fn ui_warning_code_case(page: &Cdp) -> Result<()> {
             )),
         "Connection warning was not collected: {raw}"
     );
+    blocker_words_cases(page).await
+}
+
+/// Blocker words in the conversation are answer text, never a notice, wherever the page wraps
+/// it; the same words in a notice outside the answer are a blocker, also inside an assistant turn.
+async fn blocker_words_cases(page: &Cdp) -> Result<()> {
+    let run = async |script: &str, turns: &str| -> Result<Value> {
+        let html = ACTIVE.replace("</main>", &format!("{turns}</main>"));
+        mount(page, &html, "/", "").await?;
+        page.evaluate_with_arguments(script, &json!([{}]), SHORT, &CancellationToken::new())
+            .await
+    };
+    let warnings = include_str!("../browser-scripts/ui-warnings.js");
+    let guard = crate::browser_health::GUARD;
+    let words =
+        "The usage_limit field and the captcha step return 429 Too many requests; rate limit them.";
+    let user = format!(
+        "<article data-turn-key='PUBLIC-user-turn'><div data-message-author-role='user' data-message-id='PUBLIC-user'>Explain {words}</div></article>"
+    );
+    let answer = |inner: &str, extra: &str| {
+        format!(
+            "<article data-turn-key='PUBLIC-assistant-turn'><div data-message-author-role='assistant' data-message-id='PUBLIC-assistant'><div class='markdown'><p>{words}</p><div class='banner'>Rate limit reached</div></div>{inner}</div>{extra}</article>"
+        )
+    };
+    let rootless = |inner: &str| {
+        format!("{user}<article><div data-message-author-role='assistant'>{inner}</div></article>")
+    };
+    for (case, turns) in [
+        ("answer", format!("{user}{}", answer("", ""))),
+        (
+            "answer in a live region",
+            format!("<div aria-live='polite'>{user}{}</div>", answer("", "")),
+        ),
+        (
+            "answer with no marked root",
+            format!(
+                "{user}<article><div data-message-author-role='assistant' role='status'>{words}</div></article>"
+            ),
+        ),
+        (
+            "chat title in the sidebar",
+            format!(
+                "<nav><a href='/c/PUBLIC-chat'><div>Fix 429 Too many requests</div></a></nav>{user}{}",
+                answer("", "")
+            ),
+        ),
+        (
+            "dialog inside the answer root",
+            format!(
+                "{user}<article><div data-message-author-role='assistant'><div class='markdown'><p>{words}</p><div role='dialog'>Too many requests</div></div></div></article>"
+            ),
+        ),
+        (
+            "page title beside the answer root",
+            format!("{user}{}", answer("<div>429 Too Many Requests</div>", "")),
+        ),
+        (
+            "hidden notice",
+            format!(
+                "{user}{}<div style='display:none'>You are making requests too quickly.</div>",
+                answer("", "")
+            ),
+        ),
+    ] {
+        let raw = run(warnings, &turns).await?;
+        anyhow::ensure!(
+            raw == json!([]),
+            "Conversation text was read as a notice ({case}): {raw}"
+        );
+        let found = run(guard, &turns).await?;
+        anyhow::ensure!(
+            found["throttled"] == false,
+            "Conversation text was read as throttling ({case}): {found}"
+        );
+    }
+    // The composer holds a draft about the same words, inside a wrapper the warning selectors match.
+    let draft = ACTIVE.replace(
+        "<textarea id='prompt-textarea' name='prompt-textarea'></textarea>",
+        &format!(
+            "<div class='composer-banner'><div id='prompt-textarea' contenteditable='true'><p>{words}</p></div></div>"
+        ),
+    );
+    let cancel = CancellationToken::new();
+    mount(page, &draft, "/", "").await?;
+    let raw = page
+        .evaluate_with_arguments(warnings, &json!([{}]), SHORT, &cancel)
+        .await?;
+    let found = page
+        .evaluate_with_arguments(guard, &json!([{}]), SHORT, &cancel)
+        .await?;
+    anyhow::ensure!(
+        raw == json!([]) && found["throttled"] == false,
+        "A composer draft was read as a notice: {raw} {found}"
+    );
+    let limit = "<div role='alert'>You have reached your usage_limit for GPT-6 Pro.</div>";
+    for (case, turns, kind) in [
+        (
+            "usage limit in the turn",
+            format!("{user}{}", answer("", limit)),
+            "rate_limit",
+        ),
+        (
+            "usage limit beside the answer root",
+            format!("{user}{}", answer(limit, "")),
+            "rate_limit",
+        ),
+        (
+            "usage limit in a message with no answer root",
+            rootless(limit),
+            "rate_limit",
+        ),
+        (
+            "CAPTCHA dialog",
+            format!(
+                "{user}{}",
+                answer(
+                    "",
+                    "<div role='dialog'><div class='markdown'>Complete the CAPTCHA to continue.</div></div>"
+                )
+            ),
+            "auth_or_challenge",
+        ),
+    ] {
+        let raw = run(warnings, &turns).await?;
+        anyhow::ensure!(
+            crate::browser_page::first_ui_warning(&raw).map(|(found, _)| found) == Some(kind),
+            "A real blocker was missed ({case}): {raw}"
+        );
+    }
+    // A notice inside an assistant message before the latest prompt belongs to that earlier turn,
+    // so it never stops or describes the follow-up.
+    let follow_up = "<article><div data-message-author-role='user' data-message-id='PUBLIC-user-2'>Next question</div></article>";
+    for (case, turns) in [
+        (
+            "usage limit beside an earlier answer root",
+            format!("{user}{}{follow_up}", answer(limit, "")),
+        ),
+        (
+            "usage limit in an earlier message with no answer root",
+            format!("{}{follow_up}", rootless(limit)),
+        ),
+        (
+            "usage limit in an earlier turn beside its message",
+            format!("{user}{}{follow_up}", answer("", limit)),
+        ),
+    ] {
+        let raw = run(warnings, &turns).await?;
+        anyhow::ensure!(
+            raw == json!([]),
+            "An earlier turn's notice was read ({case}): {raw}"
+        );
+    }
+    for (case, turns, message) in [
+        (
+            "split notice beside the conversation",
+            format!(
+                "{user}{}<div>You are making requests <b>too quickly</b>.</div>",
+                answer("", "")
+            ),
+            "You are making requests too quickly.",
+        ),
+        (
+            "notice beside the answer root",
+            format!(
+                "{user}{}",
+                answer(
+                    "<div role='alert'>Too many requests. Wait a few minutes.</div>",
+                    ""
+                )
+            ),
+            "Too many requests. Wait a few minutes.",
+        ),
+        (
+            "notice in a message with no answer root",
+            rootless("<div role='alert'>Too many requests. Wait a few minutes.</div>"),
+            "Too many requests. Wait a few minutes.",
+        ),
+        (
+            "dialog",
+            format!(
+                "{user}{}<div role='dialog'>Too many requests</div>",
+                answer("", "")
+            ),
+            "Too many requests",
+        ),
+    ] {
+        let found = run(guard, &turns).await?;
+        anyhow::ensure!(
+            found["throttled"] == true && found["throttleMessage"] == message,
+            "A throttling notice was missed ({case}): {found}"
+        );
+    }
     Ok(())
 }
 
@@ -3030,10 +3342,11 @@ async fn retirement_marker_cases(page: &Cdp) -> Result<()> {
     .await?;
     Ok(())
 }
+/// The message ID of the witness fixtures' submitted turn.
+const MESSAGE: &str = "11111111-2222-4333-8444-555555555555";
 
 async fn witness_cases(page: &Cdp) -> Result<()> {
     let cancel = CancellationToken::new();
-    const MESSAGE: &str = "11111111-2222-4333-8444-555555555555";
     // The trace says whether the fetch below the hook looked like the browser's own: the fixture's
     // stub transport reads as wrapped (checked in the cases below), the untouched fetch as native.
     mount(page, ACTIVE, "/", "").await?;
@@ -3095,368 +3408,395 @@ async fn witness_cases(page: &Cdp) -> Result<()> {
         "literal-link",
         "literal-link-incomplete",
     ] {
-        let checked: Result<()> = async {
-        mount(page, ACTIVE, "/", "").await?;
-        // ChatGPT stores a prompt holding a web address or link syntax as escaped Markdown, the
-        // address made a link (browser_commit.rs). The witness takes only that rewriting of this
-        // prompt as the prompt; another address, a link whose label differs, added text, escapes
-        // with no link, or link syntax left incomplete are not.
-        let (prompt, sent) = match case {
-            "unicode" => ("PUBLIC e\u{301} prompt", None),
-            "autolink" => (
-                "PUBLIC see https://public.example/a_b.",
-                Some(r"PUBLIC see [https://public.example/a\_b](https://public.example/a\_b)\."),
-            ),
-            "autolink-other" => (
-                "PUBLIC see https://public.example/a_b.",
-                Some(r"PUBLIC see [https://other.example/a\_b](https://other.example/a\_b)\."),
-            ),
-            "autolink-mislabelled" => (
-                "PUBLIC see https://public.example/a_b.",
-                Some(r"PUBLIC see [https://public.example/a\_b](https://other.example/a\_b)\."),
-            ),
-            "autolink-extra" => (
-                "PUBLIC see https://public.example/a_b.",
-                Some(r"PUBLIC see [https://public.example/a\_b](https://public.example/a\_b)\. More"),
-            ),
-            "escaped-unlinked" => ("PUBLIC witness prompt.", Some(r"PUBLIC witness prompt\.")),
-            "literal-link" => (
-                "PUBLIC type [label](target).",
-                Some(r"PUBLIC type \[label\]\(target\)\."),
-            ),
-            "literal-link-incomplete" => ("PUBLIC type [label]( now", Some(r"PUBLIC type [label]\( now")),
-            _ => ("PUBLIC witness prompt", None),
+        witness_case(page, case, &cancel)
+            .await
+            .with_context(|| format!("Witness case {case}"))?;
+    }
+    Ok(())
+}
+/// One submission witness case: the witness takes only its own request's prompt and
+/// message, and cleans up after itself.
+async fn witness_case(page: &Cdp, case: &str, cancel: &CancellationToken) -> Result<()> {
+    mount(page, ACTIVE, "/", "").await?;
+    // ChatGPT stores a prompt holding a web address or link syntax as escaped Markdown, the
+    // address made a link (browser_commit.rs). The witness takes only that rewriting of this
+    // prompt as the prompt; another address, a link whose label differs, added text, escapes
+    // with no link, or link syntax left incomplete are not.
+    let (prompt, sent) = match case {
+        "unicode" => ("PUBLIC e\u{301} prompt", None),
+        "autolink" => (
+            "PUBLIC see https://public.example/a_b.",
+            Some(r"PUBLIC see [https://public.example/a\_b](https://public.example/a\_b)\."),
+        ),
+        "autolink-other" => (
+            "PUBLIC see https://public.example/a_b.",
+            Some(r"PUBLIC see [https://other.example/a\_b](https://other.example/a\_b)\."),
+        ),
+        "autolink-mislabelled" => (
+            "PUBLIC see https://public.example/a_b.",
+            Some(r"PUBLIC see [https://public.example/a\_b](https://other.example/a\_b)\."),
+        ),
+        "autolink-extra" => (
+            "PUBLIC see https://public.example/a_b.",
+            Some(r"PUBLIC see [https://public.example/a\_b](https://public.example/a\_b)\. More"),
+        ),
+        "escaped-unlinked" => ("PUBLIC witness prompt.", Some(r"PUBLIC witness prompt\.")),
+        "literal-link" => (
+            "PUBLIC type [label](target).",
+            Some(r"PUBLIC type \[label\]\(target\)\."),
+        ),
+        "literal-link-incomplete" => (
+            "PUBLIC type [label]( now",
+            Some(r"PUBLIC type [label]\( now"),
+        ),
+        _ => ("PUBLIC witness prompt", None),
+    };
+    mount_witness_fixture(page, case, prompt, sent, cancel).await?;
+    let mut reservation =
+        RendererReservation::acquire(page.clone(), "PUBLIC-witness-claim".into(), SHORT, cancel)
+            .await?;
+    let image_names: &[&str] = if case == "multimodal-two-images" {
+        &["PUBLIC.png", "PUBLIC-second.png"]
+    } else if case.starts_with("multimodal-") && case != "multimodal-unexpected-image" {
+        &["PUBLIC.png"]
+    } else {
+        &[]
+    };
+    let expectations = fixture_uploads(page, &reservation, image_names).await?;
+    let (_, nav) = browser_dom::capture_navigation(&reservation, SHORT, cancel).await?;
+    let mut prepared =
+        PreparedPrompt::stage(&mut reservation, prompt, &nav, &expectations, SHORT, cancel).await?;
+    if case.starts_with("search-") && case != "search-unselected" {
+        prepared.expect_web_search();
+    }
+    prepared.arm_send(&mut reservation, SHORT, cancel).await?;
+    // A same-source background call before admission is not creation evidence.
+    page.evaluate_with_arguments("(cfg)=>{window.fetch('/backend-api/f/conversation',{method:'POST',body:JSON.stringify({action:'next',history_and_training_disabled:true,messages:[{id:cfg.id,author:{role:'user'},content:{content_type:'text',parts:[cfg.prompt]}}]})});return window.__oracleSubmissionWitness.read().state;}",&json!([{"id":MESSAGE,"prompt":prompt}]),SHORT,cancel).await?;
+    let pending = page
+        .evaluate_with_arguments(
+            "()=>window.__oracleSubmissionWitness.read()",
+            &json!([]),
+            SHORT,
+            cancel,
+        )
+        .await?;
+    assert_eq!(
+        pending["state"], "pending",
+        "Unadmitted request captured: {case}"
+    );
+    reservation.dispatch_started(SHORT, cancel).await?;
+    prepared.send_once(&mut reservation, SHORT, cancel).await?;
+    prepared.cleanup(&mut reservation, SHORT).await?;
+    if !matches!(case, "immediate" | "unicode" | "probe-conflict") {
+        page.evaluate_with_arguments("(cfg)=>{if(cfg.case==='expired'){window.PUBLIC_realNow=Date.now;Date.now=()=>window.PUBLIC_realNow()+120001;}window.PUBLIC_pending();if(window.PUBLIC_realNow){Date.now=window.PUBLIC_realNow;delete window.PUBLIC_realNow;}return true;}",&json!([{"case":case}]),SHORT,cancel).await?;
+    }
+    if case == "probe-conflict" {
+        // Invalidate the collector while the original-source probe runs. The
+        // receipt must read the final state in this same renderer task.
+        page.evaluate_with_arguments(r#"(cfg)=>{
+            const turn=document.createElement('article');turn.setAttribute('data-turn-key','PUBLIC-user-turn');
+            turn.innerHTML='<div><div data-message-author-role="user" data-message-id="'+cfg.id+'">PUBLIC rendered source</div></div>';
+            const user=turn.querySelector('[data-message-author-role]');
+            user.parentElement.__reactProps$PUBLIC={children:[null,null,{props:{children:[null,{props:{item:{type:'user-message',messageId:cfg.id,message:cfg.prompt}}}]}}]};
+            const original=user.getAttribute;let checked=false;
+            user.getAttribute=function(name){if(!checked&&name==='data-message-id'){checked=true;window.PUBLIC_pending();}return original.call(this,name);};
+            document.querySelector('main').append(turn);return true;
+        }"#,&json!([{"id":MESSAGE,"prompt":prompt}]),SHORT,cancel).await?;
+        let receipt=page.evaluate_with_arguments(&crate::browser_commit::receipt_probe(),
+            &json!([{"owner":reservation.owner(),"ids":[],"prompt":prompt,"intent":prepared.submission_intent(),"saved":null}]),SHORT,cancel).await?;
+        assert_eq!(
+            receipt["probe"]["messages"][0]["matches"], true,
+            "Source fixture was not complete: {receipt}"
+        );
+        assert_eq!(
+            receipt["submission"]["state"], "invalid",
+            "Stale witness survived source inspection: {receipt}"
+        );
+    }
+    let observed=page.evaluate_with_arguments("()=>({state:window.__oracleSubmissionWitness.read?.()??window.__oracleSubmissionWitness.result,calls:window.PUBLIC_fetchCalls,receiver:window.PUBLIC_actualReceiver===window.PUBLIC_fetchReceiver,requestUntouched:window.PUBLIC_request?.bodyUsed===false})",&json!([]),SHORT,cancel).await?;
+    let valid = matches!(
+        case,
+        "immediate"
+            | "delayed"
+            | "replaced-fetch"
+            | "unicode"
+            | "multimodal-image"
+            | "multimodal-reordered"
+            | "multimodal-two-images"
+            | "search-inline"
+            | "search-suffix"
+            | "autolink"
+            | "literal-link"
+    );
+    if case == "privacy" || case == "privacy-view" {
+        assert_eq!(
+            observed["state"]["failureDetail"],
+            if case == "privacy" {
+                "history-disabled-not-true"
+            } else {
+                "temporary-refused"
+            }
+        );
+    }
+    // A message whose text differs from the prompt is told apart from one with a bad ID.
+    if case == "identity" || case == "source" || !valid && sent.is_some() {
+        assert_eq!(
+            observed["state"]["failureDetail"],
+            if case == "identity" {
+                "unqualified-identity"
+            } else {
+                "unqualified-content"
+            },
+            "{case}: {observed}"
+        );
+    }
+    anyhow::ensure!(
+        (observed["state"]["state"] == "captured") == valid,
+        "{case}: {observed}"
+    );
+    // The stream-end trace takes a Resource Timing entry only for the request the witness
+    // matched: same endpoint, started within that fetch call. A later same-endpoint request
+    // that finishes first, or another path, leaves it pending; a second entry inside the call
+    // makes it unavailable. It keeps exactly a version, the witness ID, a state and whole ms.
+    if valid {
+        stream_end_trace_cases(page, case, cancel).await?;
+    }
+    if matches!(case, "search-inline" | "search-suffix") {
+        // The committed user turn stores the pill token where the witness saw it; only a
+        // verified Web search intent lets the original-source probe accept it.
+        let source = if case == "search-inline" {
+            format!("@Web search {prompt}")
+        } else {
+            format!("{prompt}@Web search")
         };
         page.evaluate_with_arguments(r#"(cfg)=>{
-            sessionStorage.removeItem('oracle:target-claim');
-            window.PUBLIC_nativeFetch ??= window.fetch;
-            window.PUBLIC_fetchCalls=0;
-            window.PUBLIC_observers=[];
-            window.PerformanceObserver=class{constructor(callback){this.callback=callback;this.resource=false;window.PUBLIC_observers.push(this);}observe(options){this.resource=options?.type==='resource';}disconnect(){this.resource=false;}};
-            window.PUBLIC_fetchReceiver={public:true};
-            window.PUBLIC_transport=function(){window.PUBLIC_fetchStart=performance.now();window.PUBLIC_fetchCalls++;window.PUBLIC_actualReceiver=this;window.PUBLIC_actualInput=arguments[0];return Promise.resolve(new Response('PUBLIC response'));};
-            window.fetch=window.PUBLIC_transport;
-            document.querySelector('form').onsubmit=e=>{
-                e.preventDefault();
-                const payload={action:'next',history_and_training_disabled:cfg.case!=='privacy',messages:[{id:cfg.case==='identity'?'PUBLIC unqualified':cfg.messageId,author:{role:'user'},content:{content_type:'text',parts:[cfg.sent??(cfg.case==='source'?'PUBLIC wrong source':cfg.case==='unicode'?cfg.prompt.normalize('NFC'):cfg.prompt)]}}]};
-                if(cfg.case.startsWith('multimodal-')){
-                    const image={content_type:'image_asset_pointer',asset_pointer:'file-service://PUBLIC-image',width:1,height:1,size_bytes:68};
-                    let parts=[image,cfg.prompt];
-                    if(cfg.case==='multimodal-reordered')parts=[cfg.prompt,image];
-                    if(cfg.case==='multimodal-two-images'||cfg.case==='multimodal-excess-image')parts=[image,{...image,asset_pointer:'file-service://PUBLIC-second'},cfg.prompt];
-                    if(cfg.case==='multimodal-missing-text')parts=[image];
-                    if(cfg.case==='multimodal-duplicate-text')parts.push(cfg.prompt);
-                    if(cfg.case==='multimodal-unknown-part')parts.unshift({content_type:'audio_asset_pointer',asset_pointer:'PUBLIC-audio'});
-                    if(cfg.case==='multimodal-unknown-field')image.unqualified='PUBLIC';
-                    if(cfg.case==='multimodal-empty-pointer')image.asset_pointer='';
-                    if(cfg.case==='multimodal-invalid-width')image.width=0;
-                    if(cfg.case==='multimodal-invalid-height')image.height=0.5;
-                    if(cfg.case==='multimodal-invalid-size')image.size_bytes='68';
-                    if(cfg.case==='multimodal-no-image')parts=[cfg.prompt];
-                    if(cfg.case==='multimodal-wrong-source')parts=[image,'PUBLIC wrong source'];
-                    payload.messages[0].content={content_type:'multimodal_text',parts};
-                }
-                if(cfg.case.startsWith('search-')){
-                    payload.messages[0].content.parts=[cfg.case==='search-plain'?cfg.prompt:cfg.case==='search-suffix'?cfg.prompt+'@Web search':cfg.case==='search-suffix-spaced'?cfg.prompt+' @Web search':'@Web search '+cfg.prompt];
-                    if(cfg.case!=='search-unhinted'){payload.system_hints=['search'];payload.messages[0].metadata={system_hints:['search']};}
-                }
-                window.PUBLIC_pending=()=>{
-                    if(cfg.case==='privacy-view')document.querySelector('header button').setAttribute('aria-label','Turn on temporary chat');
-                    const body=JSON.stringify(payload);
-                    if(cfg.case==='request-body'){
-                        const request=new Request('https://chatgpt.com/backend-api/f/conversation',{method:'POST',body});
-                        window.PUBLIC_request=request;
-                        window.fetch.call(window.PUBLIC_fetchReceiver,request);
-                    }else{
-                        const endpoint=cfg.case==='query-endpoint'?'/backend-api/f/conversation?unqualified=1':cfg.case==='credential-endpoint'?'https://PUBLIC@chatgpt.com/backend-api/f/conversation':'/backend-api/f/conversation';
-                        window.fetch.call(window.PUBLIC_fetchReceiver,endpoint,{method:'POST',body});
-                        if(cfg.case==='duplicate')window.fetch('/backend-api/f/conversation',{method:'POST',body});
-                    }
-                };
-                if(cfg.case==='immediate'||cfg.case==='unicode'||cfg.case==='probe-conflict')window.PUBLIC_pending();
-            };
-            return true;
-        }"#,&json!([{"case":case,"prompt":prompt,"sent":sent,"messageId":MESSAGE}]),SHORT,&cancel).await?;
-        let mut reservation = RendererReservation::acquire(
-            page.clone(),
-            "PUBLIC-witness-claim".into(),
-            SHORT,
-            &cancel,
-        )
-        .await?;
-        let image_names: &[&str] = if case == "multimodal-two-images" {
-            &["PUBLIC.png", "PUBLIC-second.png"]
-        } else if case.starts_with("multimodal-") && case != "multimodal-unexpected-image" {
-            &["PUBLIC.png"]
-        } else {
-            &[]
-        };
-        let expectations = fixture_uploads(page, &reservation, image_names).await?;
-        let (_, nav) = browser_dom::capture_navigation(&reservation, SHORT, &cancel).await?;
-        let mut prepared = PreparedPrompt::stage(
-            &mut reservation,
-            prompt,
-            &nav,
-            &expectations,
-            SHORT,
-            &cancel,
-        )
-        .await?;
-        if case.starts_with("search-") && case != "search-unselected" {
-            prepared.expect_web_search();
+            const turn=document.createElement('article');turn.setAttribute('data-turn-key','PUBLIC-user-turn');
+            turn.innerHTML='<div><div data-message-author-role="user" data-message-id="'+cfg.id+'">PUBLIC rendered source</div></div>';
+            turn.querySelector('[data-message-author-role]').parentElement.__reactProps$PUBLIC={children:[null,null,{props:{children:[null,{props:{item:{type:'user-message',messageId:cfg.id,message:cfg.source}}}]}}]};
+            document.querySelector('main').append(turn);return true;
+        }"#,&json!([{"id":MESSAGE,"source":source}]),SHORT,cancel).await?;
+        for web_search in [true, false] {
+            let mut intent = json!(prepared.submission_intent());
+            intent["webSearch"] = json!(web_search);
+            let receipt=page.evaluate_with_arguments(&crate::browser_commit::receipt_probe(),
+                &json!([{"owner":reservation.owner(),"ids":[],"prompt":prompt,"intent":intent,"saved":null}]),SHORT,cancel).await?;
+            anyhow::ensure!(
+                receipt["probe"]["messages"][0]["matches"] == web_search,
+                "{case} source with Web search {web_search}: {receipt}"
+            );
         }
-        prepared.arm_send(&mut reservation, SHORT, &cancel).await?;
-        // A same-source background call before admission is not creation evidence.
-        page.evaluate_with_arguments("(cfg)=>{window.fetch('/backend-api/f/conversation',{method:'POST',body:JSON.stringify({action:'next',history_and_training_disabled:true,messages:[{id:cfg.id,author:{role:'user'},content:{content_type:'text',parts:[cfg.prompt]}}]})});return window.__oracleSubmissionWitness.read().state;}",&json!([{"id":MESSAGE,"prompt":prompt}]),SHORT,&cancel).await?;
-        let pending = page
+    }
+    if case == "immediate" {
+        // On 7 November 2026 ChatGPT put a sibling before the message element, moving the
+        // item from child 1 to child 2. Two children that carry an item stay ambiguous. The
+        // children's length is page data: one far past the bound, or one a getter misreports to
+        // hide a second item, is ambiguous too, and neither may stall the walk. No item is
+        // reported apart from a stored text that differs, so a page change does not read as a
+        // prompt mismatch.
+        for (layout, complete, invalid, unavailable) in [
+            ("sibling", true, false, false),
+            ("two-items", false, true, false),
+            ("getter-length", false, true, false),
+            ("huge-length", false, true, false),
+            ("no-item", false, false, true),
+            ("other-text", false, false, false),
+        ] {
+            page.evaluate_with_arguments(r#"(cfg)=>{
+                document.querySelector('[data-turn-key="PUBLIC-user-turn"]')?.remove();
+                const turn=document.createElement('article');turn.setAttribute('data-turn-key','PUBLIC-user-turn');
+                turn.innerHTML='<div><div data-message-author-role="user" data-message-id="'+cfg.id+'">PUBLIC rendered source</div></div>';
+                const message={props:{item:{type:'user-message',messageId:cfg.id,message:cfg.prompt}}};
+                const sibling={props:{conversationId:'PUBLIC-conversation',messageIds:[cfg.id]}};
+                const children=cfg.layout==='sibling'?[undefined,sibling,message,sibling,null]:
+                    cfg.layout==='two-items'?[undefined,message,message]:
+                    cfg.layout==='huge-length'?Object.assign([undefined,sibling,message],{length:2**32-1}):
+                    cfg.layout==='no-item'?[undefined,sibling,null]:
+                    cfg.layout==='other-text'?[undefined,{props:{item:{...message.props.item,message:'PUBLIC other prompt'}}}]:
+                    new Proxy([undefined,message,sibling,message],{get:(target,key)=>key==='length'?2:target[key]});
+                turn.querySelector('[data-message-author-role]').parentElement.__reactProps$PUBLIC={children:[null,null,{props:{children}}]};
+                document.querySelector('main').append(turn);return true;
+            }"#,&json!([{"id":MESSAGE,"prompt":prompt,"layout":layout}]),SHORT,cancel).await?;
+            let receipt=page.evaluate_with_arguments(&crate::browser_commit::receipt_probe(),
+                &json!([{"owner":reservation.owner(),"ids":[],"prompt":prompt,"intent":prepared.submission_intent(),"saved":null}]),SHORT,cancel).await?;
+            anyhow::ensure!(
+                receipt["probe"]["messages"][0]["matches"] == complete
+                    && receipt["probe"]["invalid"] == invalid
+                    && receipt["probe"]["messages"][0]["sourceUnavailable"]
+                        == if unavailable {
+                            json!(true)
+                        } else {
+                            json!(null)
+                        },
+                "{layout} layout: {receipt}"
+            );
+        }
+    }
+    assert_eq!(
+        observed["calls"],
+        if matches!(case, "duplicate" | "probe-conflict") {
+            3
+        } else {
+            2
+        },
+        "Transport changed: {case}"
+    );
+    if !matches!(case, "duplicate" | "probe-conflict") {
+        assert_eq!(observed["receiver"], true, "Fetch receiver changed: {case}");
+    }
+    if case == "request-body" {
+        assert_eq!(observed["requestUntouched"], true);
+    }
+    if valid {
+        assert_eq!(observed["state"]["witness"]["messageId"], MESSAGE);
+        assert_eq!(
+            observed["state"]["witness"]["owner"],
+            json!(reservation.owner())
+        );
+        assert!(observed["state"]["witness"].get("prompt").is_none());
+        prepared.cleanup_witness(&reservation, true, SHORT).await?;
+        let retained = page
             .evaluate_with_arguments(
-                "()=>window.__oracleSubmissionWitness.read()",
+                "()=>({detached:typeof window.__oracleSubmissionWitness.read==='undefined'&&typeof window.__oracleSubmissionWitness.stop==='undefined'&&typeof window.__oracleSubmissionWitness.cleanup==='undefined',...window.__oracleSubmissionWitness.result})",
                 &json!([]),
                 SHORT,
-                &cancel,
+                cancel,
             )
             .await?;
         assert_eq!(
-            pending["state"], "pending",
-            "Unadmitted request captured: {case}"
+            retained["detached"], true,
+            "Collector closures were retained"
         );
-        reservation.dispatch_started(SHORT, &cancel).await?;
-        prepared.send_once(&mut reservation, SHORT, &cancel).await?;
-        prepared.cleanup(&mut reservation, SHORT).await?;
-        if !matches!(case, "immediate" | "unicode" | "probe-conflict") {
-            page.evaluate_with_arguments("(cfg)=>{if(cfg.case==='expired'){window.PUBLIC_realNow=Date.now;Date.now=()=>window.PUBLIC_realNow()+120001;}window.PUBLIC_pending();if(window.PUBLIC_realNow){Date.now=window.PUBLIC_realNow;delete window.PUBLIC_realNow;}return true;}",&json!([{"case":case}]),SHORT,&cancel).await?;
-        }
-        if case == "probe-conflict" {
-            // Invalidate the collector while the original-source probe runs. The
-            // receipt must read the final state in this same renderer task.
-            page.evaluate_with_arguments(r#"(cfg)=>{
-                const turn=document.createElement('article');turn.setAttribute('data-turn-key','PUBLIC-user-turn');
-                turn.innerHTML='<div><div data-message-author-role="user" data-message-id="'+cfg.id+'">PUBLIC rendered source</div></div>';
-                const user=turn.querySelector('[data-message-author-role]');
-                user.parentElement.__reactProps$PUBLIC={children:[null,null,{props:{children:[null,{props:{item:{type:'user-message',messageId:cfg.id,message:cfg.prompt}}}]}}]};
-                const original=user.getAttribute;let checked=false;
-                user.getAttribute=function(name){if(!checked&&name==='data-message-id'){checked=true;window.PUBLIC_pending();}return original.call(this,name);};
-                document.querySelector('main').append(turn);return true;
-            }"#,&json!([{"id":MESSAGE,"prompt":prompt}]),SHORT,&cancel).await?;
-            let receipt=page.evaluate_with_arguments(&crate::browser_commit::receipt_probe(),
-                &json!([{"owner":reservation.owner(),"ids":[],"prompt":prompt,"intent":prepared.submission_intent(),"saved":null}]),SHORT,&cancel).await?;
-            assert_eq!(
-                receipt["probe"]["messages"][0]["matches"], true,
-                "Source fixture was not complete: {receipt}"
-            );
-            assert_eq!(
-                receipt["submission"]["state"], "invalid",
-                "Stale witness survived source inspection: {receipt}"
-            );
-        }
-            let observed=page.evaluate_with_arguments("()=>({state:window.__oracleSubmissionWitness.read?.()??window.__oracleSubmissionWitness.result,calls:window.PUBLIC_fetchCalls,receiver:window.PUBLIC_actualReceiver===window.PUBLIC_fetchReceiver,requestUntouched:window.PUBLIC_request?.bodyUsed===false})",&json!([]),SHORT,&cancel).await?;
-        let valid = matches!(
-            case,
-            "immediate"
-                | "delayed"
-                | "replaced-fetch"
-                | "unicode"
-                | "multimodal-image"
-                | "multimodal-reordered"
-                | "multimodal-two-images"
-                | "search-inline"
-                | "search-suffix"
-                | "autolink"
-                | "literal-link"
-        );
-        if case == "privacy" || case == "privacy-view" {
-            assert_eq!(
-                observed["state"]["failureDetail"],
-                if case == "privacy" {
-                    "history-disabled-not-true"
-                } else {
-                    "temporary-refused"
-                }
-            );
-        }
-        // A message whose text differs from the prompt is told apart from one with a bad ID.
-        if case == "identity" || case == "source" || !valid && sent.is_some() {
-            assert_eq!(
-                observed["state"]["failureDetail"],
-                if case == "identity" {
-                    "unqualified-identity"
-                } else {
-                    "unqualified-content"
-                },
-                "{case}: {observed}"
-            );
-        }
-        anyhow::ensure!(
-            (observed["state"]["state"] == "captured") == valid,
-            "{case}: {observed}"
-        );
-        // The stream-end trace takes a Resource Timing entry only for the request the witness
-        // matched: same endpoint, started within that fetch call. A later same-endpoint request
-        // that finishes first, or another path, leaves it pending; a second entry inside the call
-        // makes it unavailable. It keeps exactly a version, the witness ID, a state and whole ms.
-        if valid {
-            let feed = |path: &'static str, own: bool, ms: u64| {
-                let args = json!([{"path":path,"own":own,"ms":ms}]);
-                let cancel = &cancel;
-                async move {
-                    page.evaluate_with_arguments("(cfg)=>{const url='https://chatgpt.com/backend-api/f/'+cfg.path;const start=cfg.own?window.PUBLIC_fetchStart:performance.now();const list={getEntries:()=>[{initiatorType:'fetch',name:url,startTime:start,responseEnd:start+cfg.ms}]};for(const observer of window.PUBLIC_observers.filter(item=>item.resource))observer.callback(list);const r=window.__oracleStreamEnd;return r&&r.witnessId===window.__oracleSubmissionWitness?.witnessId?{keys:Object.keys(r).sort(),frozen:Object.isFrozen(r),record:r,text:JSON.stringify(r)}:null;}", &args, SHORT, cancel)
-                        .await
-                }
-            };
-            for (path, own) in [("conversation", false), ("other", true)] {
-                let trace = feed(path, own, 5).await?;
-                anyhow::ensure!(
-                    trace["record"]["state"] == "pending" && trace["record"]["ms"].is_null(),
-                    "{case} stream-end trace took a foreign entry ({path}, own {own}): {trace}"
-                );
-            }
-            let trace = feed("conversation", true, 1234).await?;
-            anyhow::ensure!(
-                trace["keys"] == json!(["fetch", "ms", "state", "version", "witnessId"])
-                    && trace["record"]["fetch"] == "wrapped"
-                    && trace["frozen"] == true
-                    && trace["record"]["version"] == 1
-                    && trace["record"]["state"] == "ended"
-                    && trace["record"]["ms"] == 1234,
-                "{case} stream-end trace: {trace}"
-            );
-            let text = trace["text"].as_str().unwrap_or_default();
-            anyhow::ensure!(
-                // The fixture's prompt and response body both carry the PUBLIC marker.
-                !text.contains("PUBLIC"),
-                "{case} stream-end trace kept content: {text}"
-            );
-            // The runner's read returns this record only for its own witness.
-            let witness = trace["record"]["witnessId"].clone();
-            for (id, expected) in [
-                (witness, json!({"state":"ended","ms":1234,"fetch":"wrapped"})),
-                (json!("PUBLIC-other-witness"), Value::Null),
-            ] {
-                let read = page.evaluate_with_arguments(crate::browser_runner::STREAM_END,&json!([{"witnessId":id}]),SHORT,&cancel).await?;
-                anyhow::ensure!(read == expected, "{case} stream-end read: {read}");
-            }
-            let trace = feed("conversation", true, 9).await?;
-            anyhow::ensure!(
-                trace["record"]["state"] == "unavailable" && trace["record"]["ms"].is_null(),
-                "{case} stream-end trace kept an ambiguous entry: {trace}"
-            );
-        }
-        if matches!(case, "search-inline" | "search-suffix") {
-            // The committed user turn stores the pill token where the witness saw it; only a
-            // verified Web search intent lets the original-source probe accept it.
-            let source = if case == "search-inline" {
-                format!("@Web search {prompt}")
-            } else {
-                format!("{prompt}@Web search")
-            };
-            page.evaluate_with_arguments(r#"(cfg)=>{
-                const turn=document.createElement('article');turn.setAttribute('data-turn-key','PUBLIC-user-turn');
-                turn.innerHTML='<div><div data-message-author-role="user" data-message-id="'+cfg.id+'">PUBLIC rendered source</div></div>';
-                turn.querySelector('[data-message-author-role]').parentElement.__reactProps$PUBLIC={children:[null,null,{props:{children:[null,{props:{item:{type:'user-message',messageId:cfg.id,message:cfg.source}}}]}}]};
-                document.querySelector('main').append(turn);return true;
-            }"#,&json!([{"id":MESSAGE,"source":source}]),SHORT,&cancel).await?;
-            for web_search in [true, false] {
-                let mut intent = json!(prepared.submission_intent());
-                intent["webSearch"] = json!(web_search);
-                let receipt=page.evaluate_with_arguments(&crate::browser_commit::receipt_probe(),
-                    &json!([{"owner":reservation.owner(),"ids":[],"prompt":prompt,"intent":intent,"saved":null}]),SHORT,&cancel).await?;
-                anyhow::ensure!(
-                    receipt["probe"]["messages"][0]["matches"] == web_search,
-                    "{case} source with Web search {web_search}: {receipt}"
-                );
-            }
-        }
-        if case == "immediate" {
-            // On 7 November 2026 ChatGPT put a sibling before the message element, moving the
-            // item from child 1 to child 2. Two children that carry an item stay ambiguous. The
-            // children's length is page data: one far past the bound, or one a getter misreports to
-            // hide a second item, is ambiguous too, and neither may stall the walk. No item is
-            // reported apart from a stored text that differs, so a page change does not read as a
-            // prompt mismatch.
-            for (layout, complete, invalid, unavailable) in [
-                ("sibling", true, false, false),
-                ("two-items", false, true, false),
-                ("getter-length", false, true, false),
-                ("huge-length", false, true, false),
-                ("no-item", false, false, true),
-                ("other-text", false, false, false),
-            ] {
-                page.evaluate_with_arguments(r#"(cfg)=>{
-                    document.querySelector('[data-turn-key="PUBLIC-user-turn"]')?.remove();
-                    const turn=document.createElement('article');turn.setAttribute('data-turn-key','PUBLIC-user-turn');
-                    turn.innerHTML='<div><div data-message-author-role="user" data-message-id="'+cfg.id+'">PUBLIC rendered source</div></div>';
-                    const message={props:{item:{type:'user-message',messageId:cfg.id,message:cfg.prompt}}};
-                    const sibling={props:{conversationId:'PUBLIC-conversation',messageIds:[cfg.id]}};
-                    const children=cfg.layout==='sibling'?[undefined,sibling,message,sibling,null]:
-                        cfg.layout==='two-items'?[undefined,message,message]:
-                        cfg.layout==='huge-length'?Object.assign([undefined,sibling,message],{length:2**32-1}):
-                        cfg.layout==='no-item'?[undefined,sibling,null]:
-                        cfg.layout==='other-text'?[undefined,{props:{item:{...message.props.item,message:'PUBLIC other prompt'}}}]:
-                        new Proxy([undefined,message,sibling,message],{get:(target,key)=>key==='length'?2:target[key]});
-                    turn.querySelector('[data-message-author-role]').parentElement.__reactProps$PUBLIC={children:[null,null,{props:{children}}]};
-                    document.querySelector('main').append(turn);return true;
-                }"#,&json!([{"id":MESSAGE,"prompt":prompt,"layout":layout}]),SHORT,&cancel).await?;
-                let receipt=page.evaluate_with_arguments(&crate::browser_commit::receipt_probe(),
-                    &json!([{"owner":reservation.owner(),"ids":[],"prompt":prompt,"intent":prepared.submission_intent(),"saved":null}]),SHORT,&cancel).await?;
-                anyhow::ensure!(
-                    receipt["probe"]["messages"][0]["matches"] == complete
-                        && receipt["probe"]["invalid"] == invalid
-                        && receipt["probe"]["messages"][0]["sourceUnavailable"]
-                            == if unavailable { json!(true) } else { json!(null) },
-                    "{layout} layout: {receipt}"
-                );
-            }
-        }
         assert_eq!(
-            observed["calls"],
-            if matches!(case, "duplicate" | "probe-conflict") {
-                3
-            } else {
-                2
-            },
-            "Transport changed: {case}"
+            retained["witness"], observed["state"]["witness"],
+            "Lost settled recovery witness"
         );
-        if !matches!(case, "duplicate" | "probe-conflict") {
-            assert_eq!(observed["receiver"], true, "Fetch receiver changed: {case}");
-        }
-        if case == "request-body" {
-            assert_eq!(observed["requestUntouched"], true);
-        }
-        if valid {
-            assert_eq!(observed["state"]["witness"]["messageId"], MESSAGE);
-            assert_eq!(
-                observed["state"]["witness"]["owner"],
-                json!(reservation.owner())
-            );
-            assert!(observed["state"]["witness"].get("prompt").is_none());
-            prepared.cleanup_witness(&reservation, true, SHORT).await?;
-            let retained = page
-                .evaluate_with_arguments(
-                    "()=>({detached:typeof window.__oracleSubmissionWitness.read==='undefined'&&typeof window.__oracleSubmissionWitness.stop==='undefined'&&typeof window.__oracleSubmissionWitness.cleanup==='undefined',...window.__oracleSubmissionWitness.result})",
-                    &json!([]),
-                    SHORT,
-                    &cancel,
-                )
-                .await?;
-            assert_eq!(
-                retained["detached"], true,
-                "Collector closures were retained"
-            );
-            assert_eq!(
-                retained["witness"], observed["state"]["witness"],
-                "Lost settled recovery witness"
-            );
-        }
-        if case == "replaced-fetch" {
-            page.evaluate_with_arguments("()=>{window.PUBLIC_foreignFetch=()=>Promise.resolve(new Response());window.fetch=window.PUBLIC_foreignFetch;return true;}",&json!([]),SHORT,&cancel).await?;
-        }
-        prepared.cleanup_witness(&reservation, false, SHORT).await?;
-        let cleaned=page.evaluate_with_arguments("(cfg)=>{const result={absent:!window.__oracleSubmissionWitness,restored:window.fetch===(cfg.case==='replaced-fetch'?window.PUBLIC_foreignFetch:window.PUBLIC_transport)};window.fetch=window.PUBLIC_nativeFetch;sessionStorage.removeItem('oracle:target-claim');delete window.PUBLIC_request;return result;}",&json!([{"case":case}]),SHORT,&cancel).await?;
-        assert_eq!(cleaned, json!({"absent":true,"restored":true}), "{case}");
-        Ok(())
-        }.await;
-        checked.with_context(|| format!("Witness case {case}"))?;
     }
+    if case == "replaced-fetch" {
+        page.evaluate_with_arguments("()=>{window.PUBLIC_foreignFetch=()=>Promise.resolve(new Response());window.fetch=window.PUBLIC_foreignFetch;return true;}",&json!([]),SHORT,cancel).await?;
+    }
+    prepared.cleanup_witness(&reservation, false, SHORT).await?;
+    let cleaned=page.evaluate_with_arguments("(cfg)=>{const result={absent:!window.__oracleSubmissionWitness,restored:window.fetch===(cfg.case==='replaced-fetch'?window.PUBLIC_foreignFetch:window.PUBLIC_transport)};window.fetch=window.PUBLIC_nativeFetch;sessionStorage.removeItem('oracle:target-claim');delete window.PUBLIC_request;return result;}",&json!([{"case":case}]),SHORT,cancel).await?;
+    assert_eq!(cleaned, json!({"absent":true,"restored":true}), "{case}");
+    Ok(())
+}
+/// Mounts the witness fixture page for `case`, its request stub answering with `sent` or
+/// `prompt`.
+async fn mount_witness_fixture(
+    page: &Cdp,
+    case: &str,
+    prompt: &str,
+    sent: Option<&str>,
+    cancel: &CancellationToken,
+) -> Result<()> {
+    page.evaluate_with_arguments(r#"(cfg)=>{
+        sessionStorage.removeItem('oracle:target-claim');
+        window.PUBLIC_nativeFetch ??= window.fetch;
+        window.PUBLIC_fetchCalls=0;
+        window.PUBLIC_observers=[];
+        window.PerformanceObserver=class{constructor(callback){this.callback=callback;this.resource=false;window.PUBLIC_observers.push(this);}observe(options){this.resource=options?.type==='resource';}disconnect(){this.resource=false;}};
+        window.PUBLIC_fetchReceiver={public:true};
+        window.PUBLIC_transport=function(){window.PUBLIC_fetchStart=performance.now();window.PUBLIC_fetchCalls++;window.PUBLIC_actualReceiver=this;window.PUBLIC_actualInput=arguments[0];return Promise.resolve(new Response('PUBLIC response'));};
+        window.fetch=window.PUBLIC_transport;
+        document.querySelector('form').onsubmit=e=>{
+            e.preventDefault();
+            const payload={action:'next',history_and_training_disabled:cfg.case!=='privacy',messages:[{id:cfg.case==='identity'?'PUBLIC unqualified':cfg.messageId,author:{role:'user'},content:{content_type:'text',parts:[cfg.sent??(cfg.case==='source'?'PUBLIC wrong source':cfg.case==='unicode'?cfg.prompt.normalize('NFC'):cfg.prompt)]}}]};
+            if(cfg.case.startsWith('multimodal-')){
+                const image={content_type:'image_asset_pointer',asset_pointer:'file-service://PUBLIC-image',width:1,height:1,size_bytes:68};
+                let parts=[image,cfg.prompt];
+                if(cfg.case==='multimodal-reordered')parts=[cfg.prompt,image];
+                if(cfg.case==='multimodal-two-images'||cfg.case==='multimodal-excess-image')parts=[image,{...image,asset_pointer:'file-service://PUBLIC-second'},cfg.prompt];
+                if(cfg.case==='multimodal-missing-text')parts=[image];
+                if(cfg.case==='multimodal-duplicate-text')parts.push(cfg.prompt);
+                if(cfg.case==='multimodal-unknown-part')parts.unshift({content_type:'audio_asset_pointer',asset_pointer:'PUBLIC-audio'});
+                if(cfg.case==='multimodal-unknown-field')image.unqualified='PUBLIC';
+                if(cfg.case==='multimodal-empty-pointer')image.asset_pointer='';
+                if(cfg.case==='multimodal-invalid-width')image.width=0;
+                if(cfg.case==='multimodal-invalid-height')image.height=0.5;
+                if(cfg.case==='multimodal-invalid-size')image.size_bytes='68';
+                if(cfg.case==='multimodal-no-image')parts=[cfg.prompt];
+                if(cfg.case==='multimodal-wrong-source')parts=[image,'PUBLIC wrong source'];
+                payload.messages[0].content={content_type:'multimodal_text',parts};
+            }
+            if(cfg.case.startsWith('search-')){
+                payload.messages[0].content.parts=[cfg.case==='search-plain'?cfg.prompt:cfg.case==='search-suffix'?cfg.prompt+'@Web search':cfg.case==='search-suffix-spaced'?cfg.prompt+' @Web search':'@Web search '+cfg.prompt];
+                if(cfg.case!=='search-unhinted'){payload.system_hints=['search'];payload.messages[0].metadata={system_hints:['search']};}
+            }
+            window.PUBLIC_pending=()=>{
+                if(cfg.case==='privacy-view')document.querySelector('header button').setAttribute('aria-label','Turn on temporary chat');
+                const body=JSON.stringify(payload);
+                if(cfg.case==='request-body'){
+                    const request=new Request('https://chatgpt.com/backend-api/f/conversation',{method:'POST',body});
+                    window.PUBLIC_request=request;
+                    window.fetch.call(window.PUBLIC_fetchReceiver,request);
+                }else{
+                    const endpoint=cfg.case==='query-endpoint'?'/backend-api/f/conversation?unqualified=1':cfg.case==='credential-endpoint'?'https://PUBLIC@chatgpt.com/backend-api/f/conversation':'/backend-api/f/conversation';
+                    window.fetch.call(window.PUBLIC_fetchReceiver,endpoint,{method:'POST',body});
+                    if(cfg.case==='duplicate')window.fetch('/backend-api/f/conversation',{method:'POST',body});
+                }
+            };
+            if(cfg.case==='immediate'||cfg.case==='unicode'||cfg.case==='probe-conflict')window.PUBLIC_pending();
+        };
+        return true;
+    }"#,&json!([{"case":case,"prompt":prompt,"sent":sent,"messageId":MESSAGE}]),SHORT,cancel).await?;
+    Ok(())
+}
+/// The stream-end trace takes a Resource Timing entry only for the request the witness
+/// matched.
+async fn stream_end_trace_cases(page: &Cdp, case: &str, cancel: &CancellationToken) -> Result<()> {
+    let feed = |path: &'static str, own: bool, ms: u64| {
+        let args = json!([{"path":path,"own":own,"ms":ms}]);
+        async move {
+            page.evaluate_with_arguments("(cfg)=>{const url='https://chatgpt.com/backend-api/f/'+cfg.path;const start=cfg.own?window.PUBLIC_fetchStart:performance.now();const list={getEntries:()=>[{initiatorType:'fetch',name:url,startTime:start,responseEnd:start+cfg.ms}]};for(const observer of window.PUBLIC_observers.filter(item=>item.resource))observer.callback(list);const r=window.__oracleStreamEnd;return r&&r.witnessId===window.__oracleSubmissionWitness?.witnessId?{keys:Object.keys(r).sort(),frozen:Object.isFrozen(r),record:r,text:JSON.stringify(r)}:null;}", &args, SHORT, cancel)
+                .await
+        }
+    };
+    for (path, own) in [("conversation", false), ("other", true)] {
+        let trace = feed(path, own, 5).await?;
+        anyhow::ensure!(
+            trace["record"]["state"] == "pending" && trace["record"]["ms"].is_null(),
+            "{case} stream-end trace took a foreign entry ({path}, own {own}): {trace}"
+        );
+    }
+    let trace = feed("conversation", true, 1234).await?;
+    anyhow::ensure!(
+        trace["keys"] == json!(["fetch", "ms", "state", "version", "witnessId"])
+            && trace["record"]["fetch"] == "wrapped"
+            && trace["frozen"] == true
+            && trace["record"]["version"] == 1
+            && trace["record"]["state"] == "ended"
+            && trace["record"]["ms"] == 1234,
+        "{case} stream-end trace: {trace}"
+    );
+    let text = trace["text"].as_str().unwrap_or_default();
+    anyhow::ensure!(
+        // The fixture's prompt and response body both carry the PUBLIC marker.
+        !text.contains("PUBLIC"),
+        "{case} stream-end trace kept content: {text}"
+    );
+    // The runner's read returns this record only for its own witness.
+    let witness = trace["record"]["witnessId"].clone();
+    for (id, expected) in [
+        (
+            witness,
+            json!({"state":"ended","ms":1234,"fetch":"wrapped"}),
+        ),
+        (json!("PUBLIC-other-witness"), Value::Null),
+    ] {
+        let read = page
+            .evaluate_with_arguments(
+                crate::browser_runner::STREAM_END,
+                &json!([{"witnessId":id}]),
+                SHORT,
+                cancel,
+            )
+            .await?;
+        anyhow::ensure!(read == expected, "{case} stream-end read: {read}");
+    }
+    let trace = feed("conversation", true, 9).await?;
+    anyhow::ensure!(
+        trace["record"]["state"] == "unavailable" && trace["record"]["ms"].is_null(),
+        "{case} stream-end trace kept an ambiguous entry: {trace}"
+    );
     Ok(())
 }
 
@@ -3537,6 +3877,44 @@ async fn receipt_privacy_read_cases(page: &Cdp) -> Result<()> {
         "Retained witness was not read: {receipt}"
     );
     assert_eq!(walks, 2, "Receipt probe walked main {walks} times");
+    Ok(())
+}
+
+/// A receipt read of a live witness hands it the Temporary Chat state the read already checked,
+/// so the witness runs no predicate of its own. The witness's stub predicate says false, so had
+/// it run, the witness would refuse the Temporary Chat view the read verified.
+async fn live_receipt_privacy_read_cases(page: &Cdp) -> Result<()> {
+    let cancel = CancellationToken::new();
+    let view = "()=>{const root={return:null,stateNode:{}};root.stateNode.current=root;document.querySelector('#view').__reactFiber$PUBLIC={return:root,memoizedProps:{scrollStateConversationId:'PUBLIC-id',isChatConversation:true,isTemporaryChat:true,isWorkConversation:false,isSharedConversation:false}};}";
+    mount(page, ACTIVE, "/c/PUBLIC-id", view).await?;
+    let owner = json!({"claimId":"PUBLIC-claim","reservationId":"PUBLIC-reservation"});
+    let intent = json!({"witnessId":"PUBLIC-witness","dispatchGuardId":"PUBLIC-guard","promptSha256":"PUBLIC-sha"});
+    let install = format!(
+        r#"(cfg)=>{{
+        sessionStorage.setItem('oracle:target-claim',JSON.stringify({{id:cfg.owner.claimId,retiring:false,
+            submission:{{id:cfg.owner.reservationId,state:'quarantined',dispatch:'acknowledged'}}}}));
+        window.PUBLIC_witnessReads=0;
+        ({collector})({{owner:cfg.owner,prompt:'PUBLIC prompt',witnessId:cfg.intent.witnessId,dispatchGuardId:cfg.intent.dispatchGuardId,
+            promptSha256:cfg.intent.promptSha256,expectations:[]}},{{admitted:true}},()=>{{}},()=>{{window.PUBLIC_witnessReads++;return false;}});
+        return true;
+    }}"#,
+        collector = crate::browser_dom::WITNESS
+    );
+    page.evaluate_with_arguments(
+        &install,
+        &json!([{"owner":owner,"intent":intent}]),
+        SHORT,
+        &cancel,
+    )
+    .await?;
+    let receipt=page.evaluate_with_arguments(&crate::browser_commit::receipt_probe(),
+        &json!([{"owner":owner,"ids":[],"prompt":"PUBLIC prompt","intent":intent,"saved":null}]),SHORT,&cancel).await?;
+    let reads=page.evaluate_with_arguments("()=>{const reads=window.PUBLIC_witnessReads;window.__oracleSubmissionWitness.cleanup();delete window.PUBLIC_witnessReads;sessionStorage.removeItem('oracle:target-claim');return reads;}",&json!([]),SHORT,&cancel).await?;
+    assert_eq!(
+        reads, 0,
+        "The live witness ran its own predicate {reads} times"
+    );
+    assert_eq!(receipt["submission"]["state"], "pending", "{receipt}");
     Ok(())
 }
 
@@ -3912,6 +4290,10 @@ async fn native_temporary_chat_predicate_and_retained_send_guard() -> Result<()>
     let result = async {
         crate::browser_runner::native_grok_runner_cases(&chrome.browser,&chrome.endpoint)
             .await.context("Native Grok owned runner lifecycle")?;
+        crate::browser_runner::native_gemini_runner_cases(&chrome.browser,&chrome.endpoint)
+            .await.context("Native Gemini owned runner lifecycle")?;
+        crate::browser_runner::gemini_recover_tests::native_cases(&chrome.browser,&chrome.endpoint)
+            .await.context("Native Gemini recovery")?;
         let rows=chrome.browser.call("Target.getTargets",json!({}),SHORT,&cancel).await?;
         let id=rows["targetInfos"].as_array().context("No targets")?.iter().find(|row|row["type"]=="page").and_then(|row|row["targetId"].as_str()).context("No startup page")?;
         let attached=chrome.browser.call("Target.attachToTarget",json!({"targetId":id,"flatten":true}),SHORT,&cancel).await?;
@@ -3929,7 +4311,7 @@ async fn native_temporary_chat_predicate_and_retained_send_guard() -> Result<()>
             Ok::<_,anyhow::Error>(())
         });
         let checked=std::panic::AssertUnwindSafe(async {
-            for url in ["https://PUBLIC.invalid/","https://grok.com/","https://chatgpt.com/?temporary-chat=true"] {
+            for url in ["https://PUBLIC.invalid/","https://grok.com/","https://gemini.google.com/app","https://chatgpt.com/?temporary-chat=true"] {
             let origin=reqwest::Url::parse(url)?.origin().ascii_serialization();
             page.call("Page.navigate",json!({"url":url}),SHORT,&cancel).await?;
             let deadline=tokio::time::Instant::now()+SHORT;
@@ -3940,11 +4322,15 @@ async fn native_temporary_chat_predicate_and_retained_send_guard() -> Result<()>
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
             if origin!="https://chatgpt.com" {
-                mount(&page,ACTIVE,"/","").await?;
+                let path=reqwest::Url::parse(url)?.path().to_owned();
+                mount(&page,ACTIVE,&path,"").await?;
                 refuses(&page,SHORT,"Page is not on chatgpt.com").await.context("Non-ChatGPT origin proved Temporary Chat")?;
             }
             if origin=="https://grok.com" {
                 crate::browser_grok::tests::native_cases(&page, &chrome.endpoint).await.context("Native Grok Private/witness regression")?;
+            }
+            if origin=="https://gemini.google.com" {
+                crate::browser_gemini::native_case(&page).await.context("Native Gemini Temporary Chat fixture")?;
             }
             }
             let file=temp.path().join("PUBLIC-context.txt");

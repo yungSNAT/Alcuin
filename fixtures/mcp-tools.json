@@ -78,9 +78,10 @@
             ]
           },
           "browserFallback": {
-            "description": "Explicit consent to consult grok.com once in a separate Private profile after ChatGPT fails and its bounded read-only recovery expires; the original ChatGPT request is retained for recovery.",
+            "description": "Explicit consent to consult a browser fallback once after ChatGPT fails and its bounded read-only recovery expires. Gemini requires Temporary Chat, Gemini 4 Neon and High thinking in a separate sign-in profile. The original ChatGPT request is retained for recovery.",
             "type": "string",
             "enum": [
+              "gemini",
               "grok",
               "none"
             ]
@@ -124,6 +125,11 @@
           "browserEndMarker": {
             "type": "boolean",
             "description": "Ask for a line unique to this run at the end of the answer. An answer without it is saved as partial, with response.status incomplete. One turn and a local browser only."
+          },
+          "browserSlotWaitMs": {
+            "description": "Browser-only: the longest the run may queue for a free ChatGPT browser slot, in milliseconds (default 7200000, 2 hours). The answer timeout counts only from the send.",
+            "type": "integer",
+            "minimum": 1
           },
           "waitForCompletion": {
             "description": "When false, start the Alcuin run in a detached worker and return its sessionId immediately. Use the wait tool to block for completion without agent-side polling. Defaults to true for compatibility.",
@@ -236,6 +242,7 @@
                   "fallbackProvider": {
                     "type": "string",
                     "enum": [
+                      "gemini",
                       "grok",
                       "none"
                     ]

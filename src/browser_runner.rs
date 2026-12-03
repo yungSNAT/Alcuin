@@ -29,9 +29,20 @@ use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
+#[cfg(test)]
+pub(crate) mod alternate_support_tests;
+mod gemini;
+#[cfg(test)]
+pub(crate) mod gemini_recover_tests;
 mod grok;
 #[cfg(test)]
+mod switch_tests;
+#[cfg(test)]
+pub(crate) use gemini::tests::native_cases as native_gemini_runner_cases;
+#[cfg(test)]
 pub(crate) use grok::tests::native_cases as native_grok_runner_cases;
+mod deliveries;
+use deliveries::{collect_deliveries, turn_image_deliveries};
 mod read_recovery;
 mod recovery_capture;
 pub(crate) mod transcript;
@@ -281,7 +292,7 @@ fn prepare_with_base(
         // A run whose worker and controller are verifiably dead no longer counts as running.
         // Summaries skip finished sessions' model runs, which status and options do not need.
         let signature = crate::execution::run_signature(&request.options);
-        for current in store.list(true)? {
+        for current in store.list_same_run(&request.options)? {
             if matches!(current["status"].as_str(), Some("pending" | "running"))
                 && crate::execution::run_signature(&current["options"]) == signature
                 && !store.verified_dead_run(&current)
@@ -812,6 +823,15 @@ thread_local! {
     pub(crate) static TEST_BEFORE_IDLE_RECEIPT: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::Cell::new(None) };
 }
+#[cfg(test)]
+type ScriptedAttempt = Box<dyn FnOnce(&SessionStore, &str) -> Result<Value>>;
+#[cfg(test)]
+thread_local! {
+    /// This thread's next prepared attempts, in order: each ends as its script returns, after
+    /// the attempt's provider checks and before any browser work.
+    static TEST_SCRIPTED_ATTEMPTS: std::cell::RefCell<std::collections::VecDeque<ScriptedAttempt>> =
+        const { std::cell::RefCell::new(std::collections::VecDeque::new()) };
+}
 /// One attempt with no grace wait, for paths that must not delay a run or its
 /// failure receipt. Returns the processes still exiting when closing had begun.
 pub(crate) async fn settle_saved_idle_now(
@@ -964,6 +984,17 @@ fn recovery_identity(metadata: &Value) -> Value {
         for key in [
             "provider",
             "grokCommitReceipt",
+            "effectiveModel",
+            "modelSelection",
+            "thinkingSelection",
+        ] {
+            identity[key] = metadata["browser"]["runtime"][key].clone();
+        }
+    }
+    if metadata["browser"]["runtime"]["provider"] == "gemini" {
+        for key in [
+            "provider",
+            "geminiCommitReceipt",
             "effectiveModel",
             "modelSelection",
             "thinkingSelection",
@@ -1528,7 +1559,7 @@ fn flush_notes(store: &SessionStore, id: &str, reservation: &mut RendererReserva
 #[derive(Clone, Debug)]
 pub struct RunnerLimits {
     pub command: Duration,
-    /// Slot admission waits the run's `timeoutMs` (reference `acquireBrowserTabLease`).
+    /// Slot admission waits `slotWaitMs` (`--browser-slot-wait`), not the answer timeout.
     pub admission: Duration,
     /// Profile locks (bring-up, automation) wait `profileLockTimeoutMs`.
     pub profile_lock: Duration,
@@ -1578,6 +1609,16 @@ pub(crate) fn answer_timeout(config: &Value) -> Duration {
         }
     }))
 }
+/// How long a run may queue for a browser slot: `slotWaitMs`, 2 hours by default. It is
+/// separate from `timeoutMs`, which counts only from the send.
+pub(crate) fn slot_wait(config: &Value) -> Duration {
+    Duration::from_millis(
+        config["slotWaitMs"]
+            .as_u64()
+            .unwrap_or(DEFAULT_SLOT_WAIT_MS),
+    )
+}
+pub(crate) const DEFAULT_SLOT_WAIT_MS: u64 = 7_200_000;
 pub(crate) type CaptureHook = Arc<dyn Fn(Value) -> Result<()> + Send + Sync>;
 enum CaptureBoundary {
     Direct,
@@ -1643,13 +1684,20 @@ pub(crate) async fn run_native_with_capture(
     ))
     .await
 }
-/// What a failed first attempt leaves behind. Recovery-free attempts (no dispatch record, no tab,
-/// no fresh profile) cannot have sent, so the consult wrapper may send the packet by another route.
+/// What a failed first attempt leaves behind. One that failed before its dispatch started cannot
+/// have sent, whatever tab or profile it left to clean, so the consult wrapper may send the packet
+/// by another route.
 fn attempt_failure(store: &SessionStore, parent: &str, child: &str) -> String {
-    // Only proof about this child counts: needs_recovery is also false with no active attempt.
+    // Only proof about this child counts: it must be the parent's active attempt. The started
+    // record precedes the single physical Send, as for the fresh-tab retry's own check.
     let unsent = store.require(parent).is_ok_and(|parent| {
-        parent["browser"]["consultation"]["active"]["childId"] == child
-            && !crate::browser_attempt::needs_recovery(store, &parent)
+        let active = &parent["browser"]["consultation"]["active"];
+        active["childId"] == child
+            && store.require(child).is_ok_and(|meta| {
+                meta["browser"]["attempt"] == *active
+                    && matches!(meta["status"].as_str(), Some("error" | "cancelled"))
+                    && crate::browser_attempt::unsent_grok(&parent, &meta)
+            })
     });
     if !unsent {
         format!(
@@ -1681,15 +1729,16 @@ async fn run_native_consultation(
     {
         store.append_log(id, initial["model"].as_str(), &header)?;
     }
-    let grok_direct = initial["options"]["browserProvider"] == "grok";
+    use crate::browser_attempt::Provider;
+    let direct = Provider::alternate(&initial["options"]["browserProvider"]);
     // A user-selected existing target keeps its existing borrowed-target contract.
     if initial["browser"]["config"]["browserTabRef"]
         .as_str()
         .is_some_and(|reference| !policy::trim(reference).is_empty())
     {
         anyhow::ensure!(
-            !grok_direct,
-            "--browser-provider grok cannot use a borrowed ChatGPT tab"
+            direct.is_none(),
+            "An alternate provider cannot use a borrowed ChatGPT tab"
         );
         return Box::pin(run_native_prepared(
             store,
@@ -1705,9 +1754,9 @@ async fn run_native_consultation(
     let witness = ExecutionWitness::capture(store, id, identity)?;
     let result=async {
         let mut parent=crate::browser_attempt::Parent::begin(store,id,identity,cancel)?;
-        let first=if grok_direct {
-            anyhow::ensure!(capture.is_none() && bootstrap.is_none(),"--browser-provider grok runs locally and cannot use ChatGPT cookie bootstrap or a remote capture");
-            parent.reserve_first_grok(environment,cancel)?
+        let first=if let Some(provider) = direct {
+            anyhow::ensure!(capture.is_none() && bootstrap.is_none(),"Alternate providers run locally without ChatGPT cookie bootstrap or remote capture");
+            parent.reserve_first_alternate(provider,environment,cancel)?
         } else {
             parent.reserve_first(cancel)?
         };
@@ -1736,38 +1785,43 @@ async fn run_native_consultation(
                     retry
                 } else {
                 let switched=if capture.is_none() {
-                    parent.switch_to_grok(&first,&error,environment,cancel)
-                        .with_context(||format!("{retained} ({error:#}); the Grok provider switch did not start"))?
+                    parent.switch_provider(&first,&error,environment,cancel)
+                        .with_context(||format!("{retained} ({error:#}); the provider switch did not start"))?
                 } else {
                     None
                 };
-                let Some(grok)=switched else {
+                let Some(alternate)=switched else {
                     return Err(error.context(retained));
                 };
-                eprintln!("[browser] ChatGPT attempt {} failed after bounded original-target recovery; consulting grok.com once in its separate Private profile. The ChatGPT records are retained; a later cleanup closes its tab.",first.child_id);
-                let ran=match start_owner(store,&grok.child_id,identity) {
-                    Ok(_) => Box::pin(run_native_prepared(store,&grok.child_id,environment,identity,cancel,CaptureBoundary::ParentAttempt,None)).await,
+                let provider = alternate.provider.id();
+                eprintln!("[browser] ChatGPT attempt {} failed after bounded original-target recovery; consulting {provider} once in its separate profile.",first.child_id);
+                let ran=match start_owner(store,&alternate.child_id,identity) {
+                    Ok(_) => Box::pin(run_native_prepared(store,&alternate.child_id,environment,identity,cancel,CaptureBoundary::ParentAttempt,None)).await,
                     Err(failed) => Err(failed),
                 };
                 if let Err(failed)=ran {
-                    // Only a Grok attempt that never sent hands the consultation back to ChatGPT.
-                    return Err(match parent.revert_unsent_switch("grok-not-sent") {
-                        Ok(()) => anyhow::anyhow!("ChatGPT failed and Grok did not submit (the prompt may remain in its composer): {failed:#}. Recover ChatGPT attempt {} ({error:#}) read-only through this consultation; Grok attempt {} is retained as evidence",first.child_id,grok.child_id),
-                        Err(sent) => anyhow::anyhow!("ChatGPT failed and the Grok website fallback could not finish: {failed:#}. Grok attempt {} may have received the prompt ({sent:#}); it and ChatGPT attempt {} ({error:#}) are retained",grok.child_id,first.child_id),
+                    return Err(match parent.revert_unsent_switch(&format!("{provider}-not-sent")) {
+                        Ok(()) => anyhow::anyhow!("ChatGPT failed and {provider} did not submit (the prompt may remain in its composer): {failed:#}. Recover ChatGPT attempt {} ({error:#}) read-only through this consultation; {provider} attempt {} is retained",first.child_id,alternate.child_id),
+                        Err(sent) => anyhow::anyhow!("ChatGPT failed and the {provider} fallback could not finish: {failed:#}. {provider} attempt {} may have received the prompt ({sent:#}); it and ChatGPT attempt {} ({error:#}) are retained",alternate.child_id,first.child_id),
                     });
                 }
-                grok
+                alternate
                 }
             }
         };
         parent.adopt(&attempt.child_id,cancel)?;
         if attempt.provider==crate::browser_attempt::Provider::Grok {
             let mode=store.require(&attempt.child_id)?["browser"]["runtime"]["modelSelection"]["selectedMode"].as_str().unwrap_or("unknown").to_owned();
-            if grok_direct {
+            if direct.is_some() {
                 eprintln!("[browser] Answer adopted from Grok {mode} (verified Private Chat), consulted directly; ChatGPT was not opened.");
             } else {
                 eprintln!("[browser] Answer adopted from Grok {mode} (verified Private Chat) after the provider switch; ChatGPT attempt {} keeps its records; a later cleanup closes its tab.",first_child);
             }
+        }
+        if attempt.provider == Provider::Gemini {
+            let line = "[browser] Answer adopted from Gemini 4 Neon with High thinking (verified Temporary Chat and picker settings).";
+            eprintln!("{line}");
+            store.append_log(id, initial["model"].as_str(), &format!("{line}\n"))?;
         }
         if let Some(hook)=capture {
             parent.issue_capture(&hook,cancel)?;
@@ -1820,13 +1874,17 @@ async fn run_native_prepared(
         let meta = store.require(id)?;
         crate::browser_attempt::require_if_child(store,id,cancel)?;
         let config = &meta["browser"]["config"];
-        let grok=meta["browser"]["attempt"]["provider"] == "grok";
-        if grok {
+        let alternate=crate::browser_attempt::Provider::alternate(&meta["browser"]["attempt"]["provider"]);
+        if let Some(provider) = alternate {
             let link=crate::browser_attempt::require_child(store,id,cancel)?;
-            anyhow::ensure!(link.provider == crate::browser_attempt::Provider::Grok && bootstrap.is_none(), "Grok cannot inherit ChatGPT cookie bootstrap");
+            anyhow::ensure!(link.provider == provider && bootstrap.is_none(), "An alternate provider cannot inherit ChatGPT cookie bootstrap");
             crate::browser_grok::require_text_request(&request(store,id)?,&meta["options"])?;
             crate::browser_grok::require_distinct(config,&store.require(&link.parent_id)?["browser"]["config"],environment,
                 Path::new(meta["cwd"].as_str().context("Grok working directory is unavailable")?))?;
+        }
+        #[cfg(test)]
+        if let Some(script) = TEST_SCRIPTED_ATTEMPTS.with_borrow_mut(std::collections::VecDeque::pop_front) {
+            return script(store, id);
         }
         anyhow::ensure!(
             match bootstrap {
@@ -1887,7 +1945,7 @@ async fn run_native_prepared(
             stable_ms,
             ..RunnerLimits::from_config(config)
         };
-        let configured = if grok {
+        let configured = if alternate.is_some() {
             crate::browser_chrome::ChromeConnection::configured_grok(config,environment,cwd,limits.command,cancel).await?
         } else {
             crate::browser_chrome::ChromeConnection::configured(config,environment,cwd,limits.command,cancel).await?
@@ -2028,7 +2086,7 @@ impl RunnerLimits {
         let command = Duration::from_millis(config["inputTimeoutMs"].as_u64().unwrap_or(60_000));
         Self {
             command,
-            admission: answer_timeout(config),
+            admission: slot_wait(config),
             profile_lock: Duration::from_millis(
                 config["profileLockTimeoutMs"].as_u64().unwrap_or(300_000),
             ),
@@ -2043,7 +2101,7 @@ impl Default for RunnerLimits {
     fn default() -> Self {
         Self {
             command: Duration::from_secs(60),
-            admission: Duration::from_secs(1_200),
+            admission: Duration::from_millis(DEFAULT_SLOT_WAIT_MS),
             profile_lock: Duration::from_secs(300),
             commit: Duration::from_secs(60),
             answer: Duration::from_secs(1_200),
@@ -2335,7 +2393,7 @@ async fn execute_with_boundary(
         }
         return result;
     }
-    let acquisition = TargetAcquisition::default();
+    let acquisition = TargetAcquisition::for_browser(store.home(), &endpoint.host, endpoint.port);
     let mut target = match acquisition
         .acquire(browser, lease.clone(), cancel, limits.command)
         .await
@@ -2781,14 +2839,20 @@ async fn run_owned(
     {
         eprintln!("Chrome focus emulation is unavailable: {error}");
     }
-    let grok = store.require(id)?["browser"]["attempt"]["provider"] == "grok";
-    let _dialogs = if grok {
+    use crate::browser_attempt::Provider;
+    let alternate = Provider::alternate(&store.require(id)?["browser"]["attempt"]["provider"]);
+    let grok = alternate == Some(Provider::Grok);
+    let gemini = alternate == Some(Provider::Gemini);
+    let _dialogs = if alternate.is_some() {
         None
     } else {
         Some(dismiss_dialogs(store, id, target.page(), limits, cancel).await?)
     };
     let mut applied_cookies = 0;
-    let (url, expected_navigation) = if grok {
+    let (url, expected_navigation) = if gemini {
+        anyhow::ensure!(bootstrap.is_none(), "Gemini cannot receive ChatGPT cookies");
+        (crate::browser_gemini::URL.to_owned(), Value::Null)
+    } else if grok {
         anyhow::ensure!(bootstrap.is_none(), "Grok cannot receive ChatGPT cookies");
         ("https://grok.com/".to_owned(), Value::Null)
     } else {
@@ -2808,53 +2872,7 @@ async fn run_owned(
                 {
                     return Err(error);
                 }
-                let cleanup = async {
-                    let current = store.require(id)?;
-                    witness.require(&current)?;
-                    anyhow::ensure!(
-                        current["status"] == "running"
-                            && current.get("dispatch").is_none()
-                            && current["browser"]["runtime"]["ownedRecoveryTarget"]["creator"]
-                                == creator
-                            && journal.read(&creator["allocationId"])?["creator"] == creator,
-                        "Pre-navigation creator or session changed"
-                    );
-                    runtime_patch(store, id, witness, json!({"preNavigationCleanupPending":true}))?;
-                    journal.record_disposition(
-                        &creator,
-                        "unknown",
-                        "settled-pre-dispatch-close-pending",
-                    )?;
-                    let retiring = &mut *target;
-                    let expected_creator = &creator;
-                    let disposed = journal.retire_settled_before_dispatch(&creator, |deadline| async move {
-                        let current = store.require(id)?;
-                        witness.require(&current)?;
-                        anyhow::ensure!(current["status"] == "running" && current.get("dispatch").is_none()
-                            && current["browser"]["runtime"]["ownedRecoveryTarget"]["creator"] == *expected_creator,
-                            "Pre-navigation owner changed before retirement");
-                        retiring.retire_unclaimed_blank(deadline.saturating_duration_since(std::time::Instant::now()).min(Duration::from_secs(1))).await?;
-                        Ok(("confirmed-absent".into(),"unused-authentication-target".into()))
-                    }).await?;
-                    anyhow::ensure!(disposed["decision"] == "retired" && disposed["absence"] == "confirmed-absent",
-                        "Pre-navigation target absence remains unconfirmed");
-                    runtime_patch(
-                        store,
-                        id,
-                        witness,
-                        json!({"preNavigationCleanupPending":false,"targetDispositionPending":false,"targetRetiredAt":timestamp()}),
-                    )?;
-                    Ok::<_, anyhow::Error>(())
-                }
-                .await;
-                if let Err(cleanup) = cleanup {
-                    let _ = runtime_patch(
-                        store,
-                        id,
-                        witness,
-                        json!({"preNavigationCleanupWarning":cleanup.to_string()}),
-                    );
-                }
+                retire_pre_navigation(store, id, witness, &journal, &creator, target).await;
                 return Err(error);
             }
         };
@@ -2870,7 +2888,11 @@ async fn run_owned(
     if let Some(startup) = startup {
         startup.release()?;
     }
-    let mut reservation = if grok {
+    let mut reservation = if gemini {
+        gemini::navigate(target.page(), limits, cancel).await?;
+        RendererReservation::acquire_gemini(target.page().clone(), claim_id, limits.command, cancel)
+            .await?
+    } else if grok {
         grok::navigate(target.page(), limits, cancel).await?;
         RendererReservation::acquire_initial_grok(
             target.page().clone(),
@@ -2918,7 +2940,7 @@ async fn run_owned(
         } else {
             Selection::Choose
         };
-        if !grok {
+        if alternate.is_none() {
             let hint = crate::browser_page::LoginHint {
                 applied_cookies,
                 remote: config["remoteChrome"].is_object(),
@@ -2936,7 +2958,9 @@ async fn run_owned(
             )
             .await?;
         }
-        let delivered = if grok {
+        let delivered = if gemini {
+            Box::pin(gemini::deliver(store,id,witness,&committed,target,endpoint,&mut reservation,bringup,deferred_reconciliation,limits,cancel)).await?
+        } else if grok {
             Box::pin(grok::deliver(store,id,witness,&committed,target,endpoint,&creator,&mut reservation,bringup,deferred_reconciliation,limits,cancel)).await?
         } else {
             Box::pin(deliver(store, id, witness, &mut committed, target, endpoint, TargetAuthority::Created(Some(&creator)), selection, &config, &mut reservation, bringup, deferred_reconciliation, limits, cancel)).await?
@@ -2989,83 +3013,22 @@ async fn run_owned(
         Ok::<_, anyhow::Error>(())
     }.await;
     if let Err(error) = outcome {
-        let quarantined = reservation
-            .quarantine(crate::browser_renderer::CONTROL_ACK_TIMEOUT)
-            .await;
-        if quarantined.is_ok()
-            && reservation.settled_before_dispatch()
-            && (!cancel.is_cancelled()
-                || config["closeOwnedTabOnCancel"]
-                    .as_bool()
-                    .unwrap_or(config["keepBrowser"] != true))
-        {
-            let cleanup = async {
-                if let Err(first) =
-                    retire_pre_dispatch(store, witness, target, &reservation, &journal, &creator)
-                        .await
-                {
-                    // Retry only whilst the original worker still proves its not-started
-                    // reservation. The saved marker survives a refused or unacknowledged close.
-                    require_pre_dispatch_authority(
-                        store,
-                        witness,
-                        target,
-                        &reservation,
-                        &journal,
-                        &creator,
-                        std::time::Instant::now() + Duration::from_secs(1),
-                    )?;
-                    retire_pre_dispatch(store, witness, target, &reservation, &journal, &creator)
-                        .await
-                        .with_context(|| {
-                            format!("Pre-dispatch cleanup retry failed after {first}")
-                        })?;
-                }
-                runtime_patch(
-                    store,
-                    id,
-                    witness,
-                    json!({"targetDispositionPending":false,"targetRetiredAt":timestamp()}),
-                )?;
-                retire_inputs(store, id, &committed)?;
-                Ok::<_, anyhow::Error>(())
-            }
-            .await;
-            if let Err(cleanup) = cleanup {
-                // Cleanup cannot replace the consultation's original error.
-                let _ = runtime_patch(
-                    store,
-                    id,
-                    witness,
-                    json!({"preDispatchCleanupWarning":cleanup.to_string()}),
-                );
-            }
-        } else if quarantined.is_ok()
-            && cancel.is_cancelled()
-            && !reservation.settled_before_dispatch()
-            && !grok
-            && !capture.deferred()
-            && let Err(cleanup) = retire_cancelled_send(
-                store,
-                id,
-                witness,
-                target,
-                &reservation,
-                &journal,
-                &creator,
-                cancelled_send_settle(),
-                limits.command,
-            )
-            .await
-        {
-            eprintln!("[browser] {cleanup}; retaining its target and lease.");
-            let _ = runtime_patch(
-                store,
-                id,
-                witness,
-                json!({"cancelledSendCleanupWarning":cleanup.to_string()}),
-            );
-        }
+        settle_failed_owned_run(
+            store,
+            id,
+            witness,
+            target,
+            &mut reservation,
+            &journal,
+            &creator,
+            &committed,
+            &config,
+            alternate.is_some(),
+            capture,
+            limits,
+            cancel,
+        )
+        .await;
         return Err(error);
     }
     if capture.deferred() {
@@ -3112,69 +3075,246 @@ async fn run_owned(
         Ok::<_, anyhow::Error>(())
     }.await;
     if let Err(first_error) = cleanup {
-        // One retry finishes transient close/acknowledgement failures whilst this worker is live.
-        // Only a durable completed commitment can enter this route; it never replays submission.
-        let retry_deadline = std::time::Instant::now() + Duration::from_secs(8);
-        let retry = tokio::time::timeout(Duration::from_secs(8), async {
-            let current = store.require(id)?;
-            witness.require(&current)?;
-            anyhow::ensure!(
-                crate::sessions::answered(&current["status"])
-                    && current["dispatch"]["state"] == "completed",
-                "Completed cleanup retry lost its terminal session"
-            );
-            let record = journal.read(&creator["allocationId"])?;
-            journal.verify(&record)?;
-            let marker = journal.retirement_id(&creator, &record["commit"])?;
-            if record["disposition"]["decision"] != "retired"
-                && !target
-                    .observe_absence_until(std::time::Instant::now() + Duration::from_secs(1))
-                    .await?
-            {
-                anyhow::ensure!(
-                    crate::browser_retirement::pending_marker(
-                        target.page(),
-                        &current["browser"]["runtime"]["submissionOwner"],
-                        &marker,
-                        std::time::Instant::now() + Duration::from_secs(1)
-                    )
-                    .await?
-                    .is_some(),
-                    "Automatic cleanup retry requires the original retirement marker"
-                );
-            }
-            let disposed = crate::browser_retirement::retire_committed(
-                store,
-                &journal,
-                target.browser(),
-                endpoint,
-                &creator,
-            )
-            .await?;
-            anyhow::ensure!(
-                disposed["decision"] == "retired" && disposed["absence"] == "confirmed-absent",
-                "Owned tab cleanup retry remains pending: {}",
-                disposed["reason"]
-            );
-            settle_completed_retirement(store, &journal, &creator, &disposed, retry_deadline)?;
-            Ok::<_, anyhow::Error>(())
-        })
-        .await
-        .context("Owned tab cleanup retry deadline reached")
-        .and_then(|result| result);
-        if let Err(retry_error) = retry
-            && let Err(persist_error) = store.update_until(
-                id,
-                std::time::Instant::now() + Duration::from_secs(1),
-                |current| {
-                    if witness.require(current).is_err() { return Ok(None); }
-                    Ok(Some(json!({"recoveryRequired":true,"cleanupWarning":format!("{first_error}; retry: {retry_error}")})))
-                },
-            ) {
-            eprintln!("Answer saved. Owned tab cleanup status could not be persisted: {persist_error:#}; cleanup: {first_error:#}; retry: {retry_error:#}");
-        }
+        retry_completed_cleanup(
+            store,
+            id,
+            witness,
+            target,
+            &journal,
+            &creator,
+            endpoint,
+            &first_error,
+        )
+        .await;
     }
     store.require(id)
+}
+/// Retires a new tab whose cookie bootstrap failed before navigation. A cleanup failure is
+/// saved as a warning; the caller returns the bootstrap error either way.
+async fn retire_pre_navigation(
+    store: &SessionStore,
+    id: &str,
+    witness: &ExecutionWitness,
+    journal: &TargetJournal,
+    creator: &Value,
+    target: &mut OwnedTarget,
+) {
+    let cleanup = async {
+        let current = store.require(id)?;
+        witness.require(&current)?;
+        anyhow::ensure!(
+            current["status"] == "running"
+                && current.get("dispatch").is_none()
+                && current["browser"]["runtime"]["ownedRecoveryTarget"]["creator"]
+                    == *creator
+                && journal.read(&creator["allocationId"])?["creator"] == *creator,
+            "Pre-navigation creator or session changed"
+        );
+        runtime_patch(store, id, witness, json!({"preNavigationCleanupPending":true}))?;
+        journal.record_disposition(
+            creator,
+            "unknown",
+            "settled-pre-dispatch-close-pending",
+        )?;
+        let retiring = &mut *target;
+        let expected_creator = creator;
+        let disposed = journal.retire_settled_before_dispatch(creator, |deadline| async move {
+            let current = store.require(id)?;
+            witness.require(&current)?;
+            anyhow::ensure!(current["status"] == "running" && current.get("dispatch").is_none()
+                && current["browser"]["runtime"]["ownedRecoveryTarget"]["creator"] == *expected_creator,
+                "Pre-navigation owner changed before retirement");
+            retiring.retire_unclaimed_blank(deadline.saturating_duration_since(std::time::Instant::now()).min(Duration::from_secs(1))).await?;
+            Ok(("confirmed-absent".into(),"unused-authentication-target".into()))
+        }).await?;
+        anyhow::ensure!(disposed["decision"] == "retired" && disposed["absence"] == "confirmed-absent",
+            "Pre-navigation target absence remains unconfirmed");
+        runtime_patch(
+            store,
+            id,
+            witness,
+            json!({"preNavigationCleanupPending":false,"targetDispositionPending":false,"targetRetiredAt":timestamp()}),
+        )?;
+        Ok::<_, anyhow::Error>(())
+    }
+    .await;
+    if let Err(cleanup) = cleanup {
+        let _ = runtime_patch(
+            store,
+            id,
+            witness,
+            json!({"preNavigationCleanupWarning":cleanup.to_string()}),
+        );
+    }
+}
+#[allow(clippy::too_many_arguments)] // Each witness and the exact target authority stay explicit.
+/// After a failed owned run, quarantines its renderer, then retires a tab that never dispatched
+/// or a cancelled send's tab. Cleanup failures are saved as warnings; the caller returns the
+/// run's error either way.
+async fn settle_failed_owned_run(
+    store: &SessionStore,
+    id: &str,
+    witness: &ExecutionWitness,
+    target: &mut OwnedTarget,
+    reservation: &mut RendererReservation,
+    journal: &TargetJournal,
+    creator: &Value,
+    committed: &BrowserRequest,
+    config: &Value,
+    alternate: bool,
+    capture: &CaptureBoundary,
+    limits: &RunnerLimits,
+    cancel: &CancellationToken,
+) {
+    let quarantined = reservation
+        .quarantine(crate::browser_renderer::CONTROL_ACK_TIMEOUT)
+        .await;
+    if quarantined.is_ok()
+        && reservation.settled_before_dispatch()
+        && (!cancel.is_cancelled()
+            || config["closeOwnedTabOnCancel"]
+                .as_bool()
+                .unwrap_or(config["keepBrowser"] != true))
+    {
+        let cleanup = async {
+            if let Err(first) =
+                retire_pre_dispatch(store, witness, target, reservation, journal, creator).await
+            {
+                // Retry only whilst the original worker still proves its not-started
+                // reservation. The saved marker survives a refused or unacknowledged close.
+                require_pre_dispatch_authority(
+                    store,
+                    witness,
+                    target,
+                    reservation,
+                    journal,
+                    creator,
+                    std::time::Instant::now() + Duration::from_secs(1),
+                )?;
+                retire_pre_dispatch(store, witness, target, reservation, journal, creator)
+                    .await
+                    .with_context(|| format!("Pre-dispatch cleanup retry failed after {first}"))?;
+            }
+            runtime_patch(
+                store,
+                id,
+                witness,
+                json!({"targetDispositionPending":false,"targetRetiredAt":timestamp()}),
+            )?;
+            retire_inputs(store, id, committed)?;
+            Ok::<_, anyhow::Error>(())
+        }
+        .await;
+        if let Err(cleanup) = cleanup {
+            // Cleanup cannot replace the consultation's original error.
+            let _ = runtime_patch(
+                store,
+                id,
+                witness,
+                json!({"preDispatchCleanupWarning":cleanup.to_string()}),
+            );
+        }
+    } else if quarantined.is_ok()
+        && cancel.is_cancelled()
+        && !reservation.settled_before_dispatch()
+        && !alternate
+        && !capture.deferred()
+        && let Err(cleanup) = retire_cancelled_send(
+            store,
+            id,
+            witness,
+            target,
+            reservation,
+            journal,
+            creator,
+            cancelled_send_settle(),
+            limits.command,
+        )
+        .await
+    {
+        eprintln!("[browser] {cleanup}; retaining its target and lease.");
+        let _ = runtime_patch(
+            store,
+            id,
+            witness,
+            json!({"cancelledSendCleanupWarning":cleanup.to_string()}),
+        );
+    }
+}
+#[allow(clippy::too_many_arguments)] // Each witness and the exact target authority stay explicit.
+/// Retries a completed run's failed tab cleanup once, within 8 s. A failed retry leaves the
+/// session marked for recovery, or reports that the mark could not be saved.
+async fn retry_completed_cleanup(
+    store: &SessionStore,
+    id: &str,
+    witness: &ExecutionWitness,
+    target: &mut OwnedTarget,
+    journal: &TargetJournal,
+    creator: &Value,
+    endpoint: &AttachmentEndpoint,
+    first_error: &anyhow::Error,
+) {
+    // One retry finishes transient close/acknowledgement failures whilst this worker is live.
+    // Only a durable completed commitment can enter this route; it never replays submission.
+    let retry_deadline = std::time::Instant::now() + Duration::from_secs(8);
+    let retry = tokio::time::timeout(Duration::from_secs(8), async {
+        let current = store.require(id)?;
+        witness.require(&current)?;
+        anyhow::ensure!(
+            crate::sessions::answered(&current["status"])
+                && current["dispatch"]["state"] == "completed",
+            "Completed cleanup retry lost its terminal session"
+        );
+        let record = journal.read(&creator["allocationId"])?;
+        journal.verify(&record)?;
+        let marker = journal.retirement_id(creator, &record["commit"])?;
+        if record["disposition"]["decision"] != "retired"
+            && !target
+                .observe_absence_until(std::time::Instant::now() + Duration::from_secs(1))
+                .await?
+        {
+            anyhow::ensure!(
+                crate::browser_retirement::pending_marker(
+                    target.page(),
+                    &current["browser"]["runtime"]["submissionOwner"],
+                    &marker,
+                    std::time::Instant::now() + Duration::from_secs(1)
+                )
+                .await?
+                .is_some(),
+                "Automatic cleanup retry requires the original retirement marker"
+            );
+        }
+        let disposed = crate::browser_retirement::retire_committed(
+            store,
+            journal,
+            target.browser(),
+            endpoint,
+            creator,
+        )
+        .await?;
+        anyhow::ensure!(
+            disposed["decision"] == "retired" && disposed["absence"] == "confirmed-absent",
+            "Owned tab cleanup retry remains pending: {}",
+            disposed["reason"]
+        );
+        settle_completed_retirement(store, journal, creator, &disposed, retry_deadline)?;
+        Ok::<_, anyhow::Error>(())
+    })
+    .await
+    .context("Owned tab cleanup retry deadline reached")
+    .and_then(|result| result);
+    if let Err(retry_error) = retry
+        && let Err(persist_error) = store.update_until(
+            id,
+            std::time::Instant::now() + Duration::from_secs(1),
+            |current| {
+                if witness.require(current).is_err() { return Ok(None); }
+                Ok(Some(json!({"recoveryRequired":true,"cleanupWarning":format!("{first_error}; retry: {retry_error}")})))
+            },
+        ) {
+        eprintln!("Answer saved. Owned tab cleanup status could not be persisted: {persist_error:#}; cleanup: {first_error:#}; retry: {retry_error:#}");
+    }
 }
 /// Whether a run selects its model and thinking effort or only verifies the current ones.
 #[derive(Clone, Copy)]
@@ -3247,49 +3387,17 @@ async fn deliver(
         json!({"temporaryChat":{"verified":true,"source":"chatgpt-live-ui","capturedAt":timestamp()}}),
     )?;
     crate::perf::phase("mode-selection", None);
-    let selected = match (selection, authority) {
-        (Selection::Choose, _) => {
-            reservation
-                .select_pair(
-                    config["modelStrategy"].as_str().unwrap_or("select"),
-                    config["desiredModel"].as_str().unwrap_or("GPT-6"),
-                    config["thinkingTime"].as_str().unwrap_or("pro"),
-                    limits.command,
-                    cancel,
-                )
-                .await
-        }
-        // A borrowed tab is verified against Alcuin's Pro default unless a saved effort exists.
-        (Selection::Verify, TargetAuthority::Borrowed) => {
-            reservation
-                .verify_pair(
-                    config["desiredModel"]
-                        .as_str()
-                        .context("Borrowed browser run has no saved model")?,
-                    config["thinkingTime"].as_str().unwrap_or("pro"),
-                    limits.command,
-                    cancel,
-                )
-                .await
-        }
-        (Selection::Verify, _) => {
-            reservation
-                .verify_pair(
-                    config["desiredModel"]
-                        .as_str()
-                        .context("Browser follow-up has no saved model")?,
-                    config["thinkingTime"]
-                        .as_str()
-                        .context("Browser follow-up has no saved thinking effort")?,
-                    limits.command,
-                    cancel,
-                )
-                .await
-        }
-    };
-    flush_notes(store, id, reservation);
-    let (model, thinking, effective) = selected?;
-    reservation.seal_selection();
+    let (model, thinking, effective) = choose_pair(
+        store,
+        id,
+        reservation,
+        selection,
+        authority,
+        config,
+        limits,
+        cancel,
+    )
+    .await?;
     let selected_level = match thinking.requested_level {
         policy::ThinkingTime::Pro => "pro",
         policy::ThinkingTime::ExtraHigh => "extra-high",
@@ -3314,99 +3422,20 @@ async fn deliver(
     if deferred_reconciliation {
         crate::browser_retirement::reconcile(store, target.browser(), endpoint).await?;
     }
-    let automation = automation_lock(target, config, limits, cancel).await?;
-    crate::perf::phase("upload", None);
-    if !committed.upload_paths.is_empty() {
-        crate::perf::detail("attachment-transfer", Some(crate::perf::current_turn()));
-    }
-    let expectations = upload_inputs(
+    let (automation, mut prepared) = prepare_first_turn(
         store,
         id,
         witness,
+        target,
         reservation,
         committed,
         &nav,
-        attachment_budget(config, limits, committed.upload_paths.len()),
-        remote_host(endpoint),
+        config,
+        endpoint,
+        limits,
         cancel,
     )
     .await?;
-    crate::perf::detail("composer-population", Some(crate::perf::current_turn()));
-    let mut prepared = match PreparedPrompt::stage(
-        reservation,
-        &committed.prompt,
-        &nav,
-        &expectations,
-        limits.command,
-        cancel,
-    )
-    .await
-    {
-        Ok(prepared) => prepared,
-        Err(error)
-            if error
-                .downcast_ref::<browser_dom::PromptTooLarge>()
-                .is_some()
-                && committed.fallback.is_some()
-                && !committed.fallback_used =>
-        {
-            let observed = error
-                .downcast_ref::<browser_dom::PromptTooLarge>()
-                .context("Missing positive truncation evidence")?;
-            anyhow::ensure!(
-                !cancel.is_cancelled()
-                    && reservation.state() == crate::browser_renderer::DispatchState::NotStarted,
-                "Fallback refused after cancellation or dispatch"
-            );
-            reservation.assert_active(limits.command, cancel).await?;
-            automation_log(
-                store,
-                id,
-                "[browser] Inline prompt too large; retrying with file uploads.",
-            )?;
-            if !committed.upload_paths.is_empty() {
-                let uploads = store.require(id)?["browser"]["runtime"]["uploads"]
-                    .as_array()
-                    .cloned()
-                    .context("Original raw uploads have no renderer receipts")?;
-                anyhow::ensure!(
-                    uploads.len() == committed.upload_paths.len(),
-                    "Original upload receipt count changed before fallback"
-                );
-                browser_dom::reset_uploads(reservation, &uploads, &nav, limits.command, cancel)
-                    .await?;
-                runtime_patch(
-                    store,
-                    id,
-                    witness,
-                    json!({"uploads":[],"priorUploads":uploads,"fallbackUploadsCleared":true}),
-                )?;
-            }
-            materialize_fallback(store, id, witness, committed, observed, cancel)?;
-            let expectations = upload_inputs(
-                store,
-                id,
-                witness,
-                reservation,
-                committed,
-                &nav,
-                attachment_budget(config, limits, committed.upload_paths.len()),
-                remote_host(endpoint),
-                cancel,
-            )
-            .await?;
-            PreparedPrompt::stage(
-                reservation,
-                &committed.prompt,
-                &nav,
-                &expectations,
-                limits.command,
-                cancel,
-            )
-            .await?
-        }
-        Err(error) => return Err(error),
-    };
     crate::perf::phase("generation", None);
     let (mut receipt, mut outcome_witness) = Box::pin(send_owned_turn(
         store,
@@ -3492,47 +3521,19 @@ async fn deliver(
             cancel,
         ))
         .await?;
-        reservation
-            .release_clean(crate::browser_renderer::CONTROL_ACK_TIMEOUT)
-            .await?;
-        let turn_lock = profile_lock(
-            &target
-                .lease()
-                .profile()
-                .path()
-                .join("oracle-browser-bringup.lock"),
-            limits.profile_lock,
-            cancel,
-        )
-        .await?;
-        *reservation = RendererReservation::acquire(
-            target.page().clone(),
-            reservation.owner().claim_id.clone(),
-            limits.command,
-            cancel,
-        )
-        .await?;
-        runtime_patch(
+        let (turn_lock, nav) = resume_turn(
             store,
             id,
             witness,
-            json!({"submissionOwner":reservation.owner()}),
-        )?;
-        crate::perf::phase("mode-selection", Some(turn));
-        // The previous answer's view can still be remounting. Wait read-only for the live
-        // predicate before the turn's first guarded step; only `true` lets the turn continue.
-        crate::browser_privacy::require(reservation.page(), limits.command, cancel).await?;
-        let (_, nav) = browser_dom::capture_navigation(reservation, limits.command, cancel).await?;
-        anyhow::ensure!(
-            nav["conversationId"] == receipt.conversation.conversation_id,
-            "Sequential browser navigation changed"
-        );
-        let verified = reservation
-            .verify_pair("Latest", selected_level, limits.command, cancel)
-            .await;
-        flush_notes(store, id, reservation);
-        verified?;
-        reservation.seal_selection();
+            target,
+            reservation,
+            &receipt,
+            selected_level,
+            turn,
+            limits,
+            cancel,
+        )
+        .await?;
         let automation = automation_lock(target, config, limits, cancel).await?;
         crate::perf::phase("upload", None);
         crate::perf::detail("composer-population", Some(turn));
@@ -3633,6 +3634,233 @@ async fn deliver(
         text: text_with_images,
         outcome: outcome_witness,
     })
+}
+#[allow(clippy::too_many_arguments)] // Each witness and the exact target authority stay explicit.
+/// Selects the run's model and thinking effort, or verifies the current pair, and seals the
+/// selection.
+async fn choose_pair(
+    store: &SessionStore,
+    id: &str,
+    reservation: &mut RendererReservation,
+    selection: Selection,
+    authority: TargetAuthority<'_>,
+    config: &Value,
+    limits: &RunnerLimits,
+    cancel: &CancellationToken,
+) -> Result<(policy::ModelEvidence, policy::ThinkingEvidence, String)> {
+    let selected = match (selection, authority) {
+        (Selection::Choose, _) => {
+            reservation
+                .select_pair(
+                    config["modelStrategy"].as_str().unwrap_or("select"),
+                    config["desiredModel"].as_str().unwrap_or("GPT-6"),
+                    config["thinkingTime"].as_str().unwrap_or("pro"),
+                    limits.command,
+                    cancel,
+                )
+                .await
+        }
+        // A borrowed tab is verified against Alcuin's Pro default unless a saved effort exists.
+        (Selection::Verify, TargetAuthority::Borrowed) => {
+            reservation
+                .verify_pair(
+                    config["desiredModel"]
+                        .as_str()
+                        .context("Borrowed browser run has no saved model")?,
+                    config["thinkingTime"].as_str().unwrap_or("pro"),
+                    limits.command,
+                    cancel,
+                )
+                .await
+        }
+        (Selection::Verify, _) => {
+            reservation
+                .verify_pair(
+                    config["desiredModel"]
+                        .as_str()
+                        .context("Browser follow-up has no saved model")?,
+                    config["thinkingTime"]
+                        .as_str()
+                        .context("Browser follow-up has no saved thinking effort")?,
+                    limits.command,
+                    cancel,
+                )
+                .await
+        }
+    };
+    flush_notes(store, id, reservation);
+    let (model, thinking, effective) = selected?;
+    reservation.seal_selection();
+    Ok((model, thinking, effective))
+}
+#[allow(clippy::too_many_arguments)] // Each witness and the exact target authority stay explicit.
+/// Uploads the first turn's files and stages its prompt, falling back to file uploads once
+/// when the inline prompt is too large. Returns the automation lock and the staged prompt.
+async fn prepare_first_turn(
+    store: &SessionStore,
+    id: &str,
+    witness: &ExecutionWitness,
+    target: &OwnedTarget,
+    reservation: &mut RendererReservation,
+    committed: &mut BrowserRequest,
+    nav: &Value,
+    config: &Value,
+    endpoint: &AttachmentEndpoint,
+    limits: &RunnerLimits,
+    cancel: &CancellationToken,
+) -> Result<(Option<DirectoryLock>, PreparedPrompt)> {
+    let automation = automation_lock(target, config, limits, cancel).await?;
+    crate::perf::phase("upload", None);
+    if !committed.upload_paths.is_empty() {
+        crate::perf::detail("attachment-transfer", Some(crate::perf::current_turn()));
+    }
+    let expectations = upload_inputs(
+        store,
+        id,
+        witness,
+        reservation,
+        committed,
+        nav,
+        attachment_budget(config, limits, committed.upload_paths.len()),
+        remote_host(endpoint),
+        cancel,
+    )
+    .await?;
+    crate::perf::detail("composer-population", Some(crate::perf::current_turn()));
+    let prepared = match PreparedPrompt::stage(
+        reservation,
+        &committed.prompt,
+        nav,
+        &expectations,
+        limits.command,
+        cancel,
+    )
+    .await
+    {
+        Ok(prepared) => prepared,
+        Err(error)
+            if error
+                .downcast_ref::<browser_dom::PromptTooLarge>()
+                .is_some()
+                && committed.fallback.is_some()
+                && !committed.fallback_used =>
+        {
+            let observed = error
+                .downcast_ref::<browser_dom::PromptTooLarge>()
+                .context("Missing positive truncation evidence")?;
+            anyhow::ensure!(
+                !cancel.is_cancelled()
+                    && reservation.state() == crate::browser_renderer::DispatchState::NotStarted,
+                "Fallback refused after cancellation or dispatch"
+            );
+            reservation.assert_active(limits.command, cancel).await?;
+            automation_log(
+                store,
+                id,
+                "[browser] Inline prompt too large; retrying with file uploads.",
+            )?;
+            if !committed.upload_paths.is_empty() {
+                let uploads = store.require(id)?["browser"]["runtime"]["uploads"]
+                    .as_array()
+                    .cloned()
+                    .context("Original raw uploads have no renderer receipts")?;
+                anyhow::ensure!(
+                    uploads.len() == committed.upload_paths.len(),
+                    "Original upload receipt count changed before fallback"
+                );
+                browser_dom::reset_uploads(reservation, &uploads, nav, limits.command, cancel)
+                    .await?;
+                runtime_patch(
+                    store,
+                    id,
+                    witness,
+                    json!({"uploads":[],"priorUploads":uploads,"fallbackUploadsCleared":true}),
+                )?;
+            }
+            materialize_fallback(store, id, witness, committed, observed, cancel)?;
+            let expectations = upload_inputs(
+                store,
+                id,
+                witness,
+                reservation,
+                committed,
+                nav,
+                attachment_budget(config, limits, committed.upload_paths.len()),
+                remote_host(endpoint),
+                cancel,
+            )
+            .await?;
+            PreparedPrompt::stage(
+                reservation,
+                &committed.prompt,
+                nav,
+                &expectations,
+                limits.command,
+                cancel,
+            )
+            .await?
+        }
+        Err(error) => return Err(error),
+    };
+    Ok((automation, prepared))
+}
+#[allow(clippy::too_many_arguments)] // Each witness and the exact target authority stay explicit.
+/// Claims the renderer again for a follow-up turn under the profile's bring-up lock and
+/// verifies its conversation and model pair. Returns the lock and the turn's navigation.
+async fn resume_turn(
+    store: &SessionStore,
+    id: &str,
+    witness: &ExecutionWitness,
+    target: &OwnedTarget,
+    reservation: &mut RendererReservation,
+    receipt: &CommitReceipt,
+    selected_level: &str,
+    turn: u64,
+    limits: &RunnerLimits,
+    cancel: &CancellationToken,
+) -> Result<(DirectoryLock, Value)> {
+    reservation
+        .release_clean(crate::browser_renderer::CONTROL_ACK_TIMEOUT)
+        .await?;
+    let turn_lock = profile_lock(
+        &target
+            .lease()
+            .profile()
+            .path()
+            .join("oracle-browser-bringup.lock"),
+        limits.profile_lock,
+        cancel,
+    )
+    .await?;
+    *reservation = RendererReservation::acquire(
+        target.page().clone(),
+        reservation.owner().claim_id.clone(),
+        limits.command,
+        cancel,
+    )
+    .await?;
+    runtime_patch(
+        store,
+        id,
+        witness,
+        json!({"submissionOwner":reservation.owner()}),
+    )?;
+    crate::perf::phase("mode-selection", Some(turn));
+    // The previous answer's view can still be remounting. Wait read-only for the live
+    // predicate before the turn's first guarded step; only `true` lets the turn continue.
+    crate::browser_privacy::require(reservation.page(), limits.command, cancel).await?;
+    let (_, nav) = browser_dom::capture_navigation(reservation, limits.command, cancel).await?;
+    anyhow::ensure!(
+        nav["conversationId"] == receipt.conversation.conversation_id,
+        "Sequential browser navigation changed"
+    );
+    let verified = reservation
+        .verify_pair("Latest", selected_level, limits.command, cancel)
+        .await;
+    flush_notes(store, id, reservation);
+    verified?;
+    reservation.seal_selection();
+    Ok((turn_lock, nav))
 }
 /// A manual-login profile serialises each turn's upload and send window across runs
 /// (reference `acquireProfileRunLock`, `oracle-automation.lock`, `profileLockTimeoutMs`).
@@ -4204,10 +4432,7 @@ pub(crate) fn settle_completed_retirement(
             && disposed["absence"] == "confirmed-absent",
         "Completed cleanup has no exact durable absence receipt"
     );
-    if !matches!(
-        record["commit"]["kind"].as_str(),
-        Some("session" | "research-report" | "grok-session")
-    ) {
+    if !crate::browser_disposition::retirable_kind(record["commit"]["kind"].as_str()) {
         return Ok(());
     }
     journal.verify(&record)?;
@@ -4527,6 +4752,14 @@ fn commit_fallback(
                 .collect::<Vec<_>>()
         ),
     );
+    // An older request's raw media is its staged upload, which `staged` replaces: keep it
+    // as the fallback's raw source so the run's cleanup still deletes it.
+    if let Some(fallback) = next.fallback.as_mut()
+        && fallback.remote_source.is_none()
+        && fallback.raw_source.is_none()
+    {
+        fallback.raw_source = request.staged_uploads.clone();
+    }
     next.staged_uploads = Some(staged);
     next.fallback_used = true;
     let attempt =
@@ -4656,7 +4889,7 @@ async fn capture_markdown(
     let copied = reservation
         .page()
         .evaluate_with_arguments(
-            &crate::browser_privacy::guard(include_str!("../browser-scripts/copy-markdown.js")),
+            &crate::browser_privacy::guard(browser_script!("copy-markdown.js")),
             &json!([{"owner":reservation.owner(),"meta":meta,"receipt":receipt}]),
             limits.command,
             cancel,
@@ -4778,19 +5011,21 @@ async fn wait_original_answer(
         authority,
         reservation,
     )?;
-    let bounded = recovery.limits(limits);
     let initial = recovery
-        .answer_within(wait_answer(
-            store,
-            id,
-            reservation,
-            receipt,
-            selection,
-            &bounded,
-            false,
-            Some(witness),
-            cancel,
-        ))
+        .answer_within(limits, |bounded| async move {
+            wait_answer(
+                store,
+                id,
+                reservation,
+                receipt,
+                selection,
+                &bounded,
+                false,
+                Some(witness),
+                cancel,
+            )
+            .await
+        })
         .await;
     let observed = recovery
         .observe(initial, &context, limits, cancel, |bounded| async move {
@@ -4894,6 +5129,34 @@ async fn wait_original_answer(
 /// How many terminal stability windows a 'Response complete' announcement with no answer unit
 /// must last before the wait fails (2 minutes at the default 1.2 s).
 const ANSWERLESS_WINDOWS: u32 = 100;
+/// How many terminal stability windows a usage-limit or challenge notice must stay up on an idle
+/// page with no answer before it ends the wait (30 seconds at the default 1.2 s): an answer can
+/// still arrive after the stop button goes, as `ANSWERLESS_WINDOWS` allows for.
+const BLOCKER_WINDOWS: u32 = 25;
+/// The usage-limit and challenge watch for `consultation`'s answer wait, reported under `session`.
+/// A consultation naming a fallback provider has none, so the fallback can still take the turn
+/// after the answer deadline and its recovery. That test is wider than the switch's: a switch
+/// also needs consent from the request or personal config and a first text-only turn with no
+/// attached files, artifacts, native capture or resumed conversation (`switch_eligible`). Such a
+/// run with a fallback that cannot switch waits out the answer deadline on the notice, as every
+/// run did before this watch.
+fn blocker_watch(
+    consultation: &Value,
+    session: &str,
+    limits: &RunnerLimits,
+    recovery: bool,
+) -> Option<crate::browser_page::BlockerWatch> {
+    let config = &consultation["browser"]["config"];
+    crate::browser_attempt::Provider::alternate(&config["fallbackProvider"])
+        .is_none()
+        .then(|| crate::browser_page::BlockerWatch {
+            session: session.to_owned(),
+            headless: config["headless"] == true,
+            recovery,
+            window: Duration::from_millis(limits.stable_ms) * BLOCKER_WINDOWS,
+            since: None,
+        })
+}
 /// How many command budgets the answer wait rides out page reads that give no result (10 minutes
 /// at the default 60 s). ChatGPT keeps generating meanwhile, and giving up loses the answer.
 const PAGE_STALL_COMMANDS: u32 = 10;
@@ -4976,6 +5239,7 @@ async fn wait_answer(
         .as_str()
         .unwrap_or(id)
         .to_owned();
+    let mut watch = blocker_watch(&store.require(&progress)?, &progress, limits, recovery);
     let mut research_observed = false;
     let mut plan_seen = metadata["browser"]["runtime"]["researchPlan"].clone();
     // Reference monitorDeepResearch progress lines for a new research turn.
@@ -4992,6 +5256,9 @@ async fn wait_answer(
         )?;
     }
     loop {
+        // A notice counts only across polls that reach the notice check, never across a stall:
+        // this poll's window start is restored only just before that check.
+        let since = watch.as_mut().and_then(|watch| watch.since.take());
         anyhow::ensure!(
             !cancel.is_cancelled(),
             "Browser operation cancelled; recovery retained"
@@ -5138,22 +5405,24 @@ async fn wait_answer(
                 None => failed,
             });
         }
-        // With no answer yet, ChatGPT's connection notice means none is coming.
+        if let Some(watch) = watch.as_mut() {
+            watch.since = since;
+        }
+        // With no answer yet, ChatGPT's connection notice, or a usage-limit or challenge notice
+        // that stays up on an idle page, means none is coming. A turn ChatGPT is working on, or
+        // whose answer is being written, is never stopped by a notice.
         if !deep
-            && observed["pending"] == true
-            && let Some(warning) = crate::browser_page::connection_warning(
+            && let Some(stop) = crate::browser_page::answer_stop(
                 reservation.page(),
-                "the assistant",
+                &observed,
+                watch.as_mut(),
                 limits.command,
                 cancel,
                 &|line| page_log(store, id, line),
             )
             .await
         {
-            return Err(
-                anyhow::Error::from(crate::browser_provider::Failure::GenerationFailed)
-                    .context(warning),
-            );
+            return Err(stop);
         }
         if let Some(line) = monitor.line(started.elapsed().as_millis() as u64, &observed) {
             let log = store.require(&progress)?;
@@ -5694,612 +5963,6 @@ pub fn captured(store: &SessionStore, id: &str) -> Result<Vec<u8>> {
     .context("No positively accepted owned capture")?;
     artifacts::verify_capture(store, &receipt)
 }
-#[allow(clippy::too_many_arguments)] // Publication binds the same native and renderer witnesses as answer capture.
-async fn collect_deliveries(
-    store: &SessionStore,
-    id: &str,
-    witness: &ExecutionWitness,
-    outcome: &OutcomeWitness,
-    target: &OwnedTarget,
-    endpoint: &AttachmentEndpoint,
-    reservation: &RendererReservation,
-    observed: &Value,
-    limits: &RunnerLimits,
-    recovery: bool,
-    cancel: &CancellationToken,
-) -> Result<Vec<Value>> {
-    let metadata = store.require(id)?;
-    outcome.require(&metadata, witness, None, cancel)?;
-    let requested = crate::browser_images::requested_destination(&metadata["options"])?.is_some();
-    let followups = crate::browser_turns::prompts(&metadata["options"])?;
-    let optional_images = !followups.is_empty()
-        && (crate::browser_turns::index(&metadata)? < followups.len()
-            || !prior_turn_images(store, &metadata)?.is_empty());
-    let from_current_response = |artifact: &Value| {
-        artifact["kind"] == "image"
-            && artifact["origin"]["targetId"] == target.id()
-            && artifact["origin"]["assistantMessageId"] == observed["lastAssistantMessageId"]
-            && artifact["origin"]["assistantTurnId"] == observed["lastAssistantTurnId"]
-    };
-    anyhow::ensure!(
-        !recovery
-            || metadata["browser"]["runtime"]["downloadContextSettled"] == true
-            || metadata["browser"]["runtime"]["downloadContextSettled"].is_null()
-                && metadata["browser"]["runtime"]["downloadStage"].is_null(),
-        "Native download ownership is unsettled; preserve the target and staging for explicit reconciliation without replaying a click"
-    );
-    let mut direct_failed = false;
-    let saved_buttons = metadata["artifacts"].as_array().is_some_and(|artifacts| {
-        artifacts
-            .iter()
-            .any(|artifact| from_current_response(artifact) && artifact["imageButton"] == true)
-    });
-    if !requested
-        || !saved_buttons
-            && ["images", "files"].iter().any(|field| {
-                observed[*field]
-                    .as_array()
-                    .is_some_and(|items| !items.is_empty())
-            })
-    {
-        let saved = collect_delivery_inventory(
-            store,
-            id,
-            witness,
-            outcome,
-            target,
-            endpoint,
-            reservation,
-            observed,
-            limits,
-            recovery,
-            false,
-            cancel,
-        )
-        .await?;
-        if !requested || saved.iter().any(&from_current_response) {
-            return Ok(saved);
-        }
-        direct_failed = observed["images"]
-            .as_array()
-            .is_some_and(|images| !images.is_empty());
-    }
-    let receipt: CommitReceipt =
-        serde_json::from_value(metadata["browser"]["runtime"]["userCommitReceipt"].clone())?;
-    let mut latest = observed.clone();
-    let deadline = Instant::now()
-        + limits
-            .answer
-            .clamp(Duration::from_secs(15), Duration::from_secs(900));
-    // Reference checkBlockingUiWarning in pollGeneratedImageOrTextAssistantResponse.
-    let blocking = || async move {
-        if recovery {
-            return Ok(());
-        }
-        match crate::browser_page::ui_warning(
-            reservation.page(),
-            "generated image artifacts",
-            limits.command,
-            cancel,
-            &|line| page_log(store, id, line),
-        )
-        .await
-        {
-            Some(warning) => Err(anyhow::anyhow!(warning)),
-            None => Ok(()),
-        }
-    };
-    for attempt in 0..2 {
-        blocking().await?;
-        outcome.require(&store.require(id)?, witness, None, cancel)?;
-        let buttons = reservation.page().evaluate_with_arguments(
-            &image_button_expression(),
-            &json!([{"owner":reservation.owner(),"receipt":receipt,"recovery":recovery,"buttonReceiptId":Uuid::new_v4(),"expectedMessageId":observed["lastAssistantMessageId"],"expectedTurnId":observed["lastAssistantTurnId"]}]),
-            limits.command,cancel,
-        ).await?;
-        anyhow::ensure!(
-            buttons.is_array(),
-            "Owned image button inventory is unavailable"
-        );
-        let current = store.require(id)?;
-        outcome.require(&current, witness, None, cancel)?;
-        let mut image_buttons = vec![];
-        for button in buttons.as_array().unwrap() {
-            if let Some(file) = current["artifacts"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .find(|file| matches_saved_file(file, button, target.id(), observed))
-                && crate::browser_download::image_type(&crate::browser_output::saved_file_bytes(
-                    file, cancel,
-                )?)
-                .is_none()
-            {
-                continue;
-            }
-            image_buttons.push(button.clone());
-        }
-        let had_buttons = !image_buttons.is_empty();
-        let mut button_observation = latest.clone();
-        button_observation["images"] = json!(image_buttons);
-        button_observation["files"] = json!([]);
-        let saved = collect_delivery_inventory(
-            store,
-            id,
-            witness,
-            outcome,
-            target,
-            endpoint,
-            reservation,
-            &button_observation,
-            limits,
-            recovery,
-            true,
-            cancel,
-        )
-        .await?;
-        if saved.iter().any(&from_current_response) {
-            return Ok(saved);
-        }
-        if optional_images && !direct_failed {
-            anyhow::ensure!(
-                !had_buttons,
-                "Required browser image delivery is incomplete; preserve the conversation and captured images for recovery."
-            );
-            return Ok(saved);
-        }
-        if attempt == 1 || direct_failed {
-            break;
-        }
-        while Instant::now() < deadline {
-            pause(Duration::from_millis(1500), cancel).await?;
-            blocking().await?;
-            latest = reservation
-                .page()
-                .evaluate_with_arguments(
-                    &result_expression(),
-                    &json!([{"owner":reservation.owner(),"receipt":receipt,"recovery":recovery}]),
-                    limits.command,
-                    cancel,
-                )
-                .await?;
-            anyhow::ensure!(
-                latest["pending"] != true
-                    && latest["lastUserMessageId"] == observed["lastUserMessageId"]
-                    && latest["lastAssistantMessageId"] == observed["lastAssistantMessageId"]
-                    && latest["lastAssistantTurnId"] == observed["lastAssistantTurnId"],
-                "Required image polling changed the owned assistant response"
-            );
-            let current = store.require(id)?;
-            outcome.require(&current, witness, None, cancel)?;
-            browser::require_original_source_pair(&current, &latest)?;
-            if latest["images"]
-                .as_array()
-                .is_some_and(|images| !images.is_empty())
-                && latest["completionVisible"] == true
-                && latest["stopExists"] == false
-                && latest["strongThinkingActive"] == false
-            {
-                let saved = collect_delivery_inventory(
-                    store,
-                    id,
-                    witness,
-                    outcome,
-                    target,
-                    endpoint,
-                    reservation,
-                    &latest,
-                    limits,
-                    recovery,
-                    false,
-                    cancel,
-                )
-                .await?;
-                if saved.iter().any(|artifact| artifact["kind"] == "image") {
-                    return Ok(saved);
-                }
-                direct_failed = true;
-                break;
-            }
-        }
-    }
-    if direct_failed {
-        bail!(
-            "Required browser image delivery is incomplete; preserve the conversation and captured images for recovery."
-        );
-    }
-    let text = latest["text"]
-        .as_str()
-        .filter(|text| !policy::trim(text).is_empty())
-        .unwrap_or("(empty response)");
-    bail!("No images generated. Response text:\n{text}")
-}
-fn prior_turn_images(store: &SessionStore, metadata: &Value) -> Result<Vec<Value>> {
-    if crate::browser_turns::prompts(&metadata["options"])?.is_empty() {
-        return Ok(vec![]);
-    }
-    Ok(
-        turn_image_deliveries(store, metadata, crate::browser_turns::index(metadata)?)?
-            .into_iter()
-            .flat_map(|delivery| delivery.saved_images().to_vec())
-            .collect(),
-    )
-}
-fn turn_image_deliveries(
-    store: &SessionStore,
-    metadata: &Value,
-    count: usize,
-) -> Result<Vec<ImageDelivery>> {
-    let index = crate::browser_turns::index(metadata)?;
-    let turns = crate::browser_turns::saved(metadata)?;
-    anyhow::ensure!(
-        turns.len() >= index && turns.len() <= index + 1 && count <= turns.len(),
-        "Sequential artifact progress changed"
-    );
-    let cwd = Path::new(
-        metadata["cwd"]
-            .as_str()
-            .context("Sequential artifacts have no saved working directory")?,
-    );
-    let directory = store
-        .directory(
-            metadata["id"]
-                .as_str()
-                .context("Sequential artifacts have no session")?,
-        )?
-        .join("artifacts");
-    let mut deliveries = vec![];
-    let mut previous_count = 0;
-    for (i, turn) in turns.iter().take(count).enumerate() {
-        crate::browser_turns::verify_turn(store, metadata, turn, i)?;
-        let origin = json!({"targetId":metadata["browser"]["runtime"]["chromeTargetId"],"assistantMessageId":turn["assistantMessageId"],"assistantTurnId":turn["assistantTurnId"]});
-        let receipts = metadata["artifacts"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter(|row| {
-                row["kind"] == "image"
-                    && row["origin"]["targetId"] == origin["targetId"]
-                    && row["origin"]["assistantMessageId"] == origin["assistantMessageId"]
-                    && row["origin"]["assistantTurnId"] == origin["assistantTurnId"]
-            })
-            .cloned()
-            .collect::<Vec<_>>();
-        let buttons = receipts
-            .first()
-            .is_some_and(|receipt| receipt["imageButton"] == true);
-        let mut delivery = ImageDelivery::after_previous(
-            &metadata["options"],
-            cwd,
-            &directory,
-            if buttons {
-                &[]
-            } else {
-                turn["images"]
-                    .as_array()
-                    .context("Prior image inventory changed")?
-            },
-            previous_count,
-        )?;
-        delivery.restore_saved(&receipts, &origin, buttons)?;
-        if !delivery.generated.is_empty() || delivery.has_saved_images() {
-            delivery.require_complete(&receipts)?;
-        }
-        previous_count = previous_count
-            .checked_add(receipts.len())
-            .context("Image index overflow")?;
-        deliveries.push(delivery);
-    }
-    Ok(deliveries)
-}
-fn save_image_delivery(
-    store: &SessionStore,
-    id: &str,
-    witness: &ExecutionWitness,
-    outcome: &OutcomeWitness,
-    delivery: &ImageDelivery,
-    observed: &Value,
-    cancel: &CancellationToken,
-) -> Result<()> {
-    let summary = delivery.summary(
-        observed["text"]
-            .as_str()
-            .context("Owned image answer text is unavailable")?,
-    );
-    let mut before_delivery = None;
-    let images = if summary["buttonDownloads"] == true {
-        json!([])
-    } else {
-        json!(delivery.generated)
-    };
-    let after_delivery = outcome.update(store,id,witness,cancel,|current| {
-        let mut changes = json!({"imageDelivery":summary});
-        let accepted = &current["browser"]["runtime"]["acceptedObservation"];
-        if accepted.is_object() && summary["buttonDownloads"] != true {
-            browser::require_original_source_pair(current, observed)?;
-            let provider_text = observed.get("providerText").unwrap_or(&observed["text"]);
-            anyhow::ensure!(accepted["lastUserMessageId"]==observed["lastUserMessageId"]
-                && accepted["lastAssistantMessageId"]==observed["lastAssistantMessageId"]
-                && accepted["lastAssistantTurnId"]==observed["lastAssistantTurnId"]
-                && accepted.get("providerText").unwrap_or(&accepted["text"])==provider_text
-                && observed["completionVisible"]==true && observed["stopExists"]==false
-                && observed["strongThinkingActive"]==false,
-                "Accepted response changed during artifact delivery");
-            let mut refreshed = merge_object(accepted, observed);
-            refreshed["providerText"] = provider_text.clone();
-            refreshed["images"] = json!(delivery.generated);
-            refreshed["text"] = json!(browser::normalise_image_answer(provider_text.as_str().context("Delivered response has no provider text")?,delivery.generated.len()));
-            changes["acceptedObservation"] = refreshed;
-        }
-        if !crate::browser_turns::prompts(&current["options"])?.is_empty() {
-            let index = crate::browser_turns::index(current)?;
-            let mut turns = crate::browser_turns::saved(current)?.to_vec();
-            let row = turns.get_mut(index).context("Delivered image turn has no saved capture")?;
-            crate::browser_turns::verify_turn(store,current,row,index)?;
-            anyhow::ensure!(row["assistantMessageId"]==observed["lastAssistantMessageId"]&&row["assistantTurnId"]==observed["lastAssistantTurnId"],"Delivered image response changed");
-            row["images"] = images.clone();
-            changes["completedBrowserTurns"] = json!(turns);
-            before_delivery = Some(current.clone());
-        }
-        Ok(Some(json!({"browser":merge_object(&current["browser"],&json!({"runtime":merge_object(&current["browser"]["runtime"],&changes)}))})))
-    })?;
-    if let Some(before) = before_delivery {
-        witness.seal_recovered_delivery(&before, &after_delivery, &images)?;
-    }
-    Ok(())
-}
-#[allow(clippy::too_many_arguments)] // Every publication is tied to the native and renderer witnesses.
-async fn collect_delivery_inventory(
-    store: &SessionStore,
-    id: &str,
-    witness: &ExecutionWitness,
-    outcome: &OutcomeWitness,
-    target: &OwnedTarget,
-    endpoint: &AttachmentEndpoint,
-    reservation: &RendererReservation,
-    observed: &Value,
-    limits: &RunnerLimits,
-    recovery: bool,
-    buttons: bool,
-    cancel: &CancellationToken,
-) -> Result<Vec<Value>> {
-    let committed = request(store, id)?;
-    let metadata = store.require(id)?;
-    outcome.require(&metadata, witness, None, cancel)?;
-    anyhow::ensure!(
-        sha256(&serde_json::to_vec(&metadata["options"])?) == committed.options_sha256,
-        "Browser committed options changed before artifact publication"
-    );
-    let directory = store.directory(id)?.join("artifacts");
-    let cwd = Path::new(
-        metadata["cwd"]
-            .as_str()
-            .context("Image delivery has no saved working directory")?,
-    );
-    let prior_images = prior_turn_images(store, &metadata)?;
-    let mut image_delivery = ImageDelivery::after_previous(
-        &metadata["options"],
-        cwd,
-        &directory,
-        if buttons {
-            &[]
-        } else {
-            observed["images"]
-                .as_array()
-                .context("Owned image inventory is unavailable")?
-                .as_slice()
-        },
-        prior_images.len(),
-    )?;
-    let previous = metadata["artifacts"]
-        .as_array()
-        .cloned()
-        .unwrap_or_default();
-    let current_previous = previous
-        .iter()
-        .filter(|row| !prior_images.contains(row))
-        .cloned()
-        .collect::<Vec<_>>();
-    image_delivery.restore_saved(&current_previous,&json!({"targetId":target.id(),"assistantMessageId":observed["lastAssistantMessageId"],"assistantTurnId":observed["lastAssistantTurnId"]}),buttons)?;
-    let mut candidates = vec![];
-    let mut identities = std::collections::BTreeSet::new();
-    for (kind, field) in [("image", "images"), ("file", "files")] {
-        let inventory = if kind == "image" && !buttons {
-            &image_delivery.generated
-        } else {
-            observed[field]
-                .as_array()
-                .context("Owned artifact inventory is unavailable")?
-        };
-        for candidate in inventory {
-            if kind == "file"
-                && let Some(saved) = previous
-                    .iter()
-                    .find(|saved| matches_saved_file(saved, candidate, target.id(), observed))
-            {
-                crate::browser_output::saved_file_bytes(saved, cancel)?;
-                continue;
-            }
-            if kind == "image"
-                && image_delivery.saved_images().iter().any(|saved| {
-                    if buttons {
-                        saved["candidateId"] == candidate["candidateId"]
-                            && saved["filename"] == candidate["filename"]
-                    } else {
-                        saved["fileId"] == candidate["fileId"]
-                    }
-                })
-            {
-                continue;
-            }
-            let raw = candidate["url"]
-                .as_str()
-                .context("Owned artifact has no provider identity")?;
-            let key = if raw == "browser-download" {
-                format!(
-                    "control:{}",
-                    candidate["candidateId"]
-                        .as_str()
-                        .context("Download control has no stable candidate identity")?
-                )
-            } else {
-                browser_download::download_url(raw)?.to_string()
-            };
-            if identities.insert(key) {
-                candidates.push((kind, candidate.clone()));
-            }
-        }
-    }
-    // A remote browser would write into its own host's filesystem. Requested images still fail
-    // through require_complete; file candidates stay unsaved, as the reference reports.
-    if remote_host(endpoint) && !candidates.is_empty() {
-        let files = candidates
-            .iter()
-            .filter(|(kind, _)| *kind == "file")
-            .count();
-        if files > 0 {
-            automation_log(
-                store,
-                id,
-                &format!(
-                    "[browser] WARNING: {files} downloadable candidate(s) existed, but no local browser-host artifact was saved; bridge artifact-ready will not be emitted until ChatGPT file capture succeeds."
-                ),
-            )?;
-        }
-        candidates.clear();
-    }
-    if candidates.is_empty() {
-        if !image_delivery.generated.is_empty() || image_delivery.has_saved_images() {
-            image_delivery.require_complete(&previous)?;
-        }
-        if image_delivery.has_saved_images() {
-            save_image_delivery(
-                store,
-                id,
-                witness,
-                outcome,
-                &image_delivery,
-                observed,
-                cancel,
-            )?;
-        }
-        return Ok(previous);
-    }
-    outcome.require(&store.require(id)?, witness, None, cancel)?;
-    let home = store
-        .home()
-        .parent()
-        .context("Native download ownership home is unavailable")?;
-    outcome.runtime(
-        store,
-        id,
-        witness,
-        cancel,
-        json!({"downloadContextSettled":false}),
-    )?;
-    let mut owner =
-        DownloadOwner::begin(target, endpoint, home, &directory, limits.command, cancel).await?;
-    outcome.runtime(
-        store,
-        id,
-        witness,
-        cancel,
-        json!({"downloadStage":owner.stage_path()}),
-    )?;
-    let receipt: CommitReceipt = serde_json::from_value(
-        store.require(id)?["browser"]["runtime"]["userCommitReceipt"].clone(),
-    )?;
-    let function = download_click_expression();
-    let saved=async {
-        let mut saved=previous;
-        let mut settled_image_failure=false;
-        for (kind,candidate) in candidates {
-            outcome.require(&store.require(id)?,witness,None,cancel)?;
-            let raw=candidate["url"].as_str().unwrap();
-            let url=if raw=="browser-download" {Value::Null}else{json!(browser_download::download_url(raw)?.as_str())};
-            let cfg=json!({"owner":reservation.owner(),"receipt":receipt,"recovery":recovery,"candidate":candidate,"kind":kind,"imageButton":buttons,"downloadUrl":url,"expectedMessageId":observed["lastAssistantMessageId"],"expectedTurnId":observed["lastAssistantTurnId"]});
-            let (bytes,row)=owner.capture(reservation.page(),&function,cfg,limits.command,cancel).await?;
-            outcome.require(&store.require(id)?,witness,None,cancel)?;
-            let current=reservation.page().evaluate_with_arguments(&result_expression(),&json!([{"owner":reservation.owner(),"receipt":receipt,"recovery":recovery}]),limits.command,cancel).await?;
-            anyhow::ensure!(current["lastAssistantMessageId"]==observed["lastAssistantMessageId"]&&current["lastAssistantTurnId"]==observed["lastAssistantTurnId"]&&current["completionVisible"]==true&&current["stopExists"]==false&&current["strongThinkingActive"]==false,"Result identity or completion changed before artifact publication; staging retained");
-            let current_meta=store.require(id)?;
-            outcome.require(&current_meta,witness,None,cancel)?;
-            browser::require_original_source_pair(&current_meta,&current)?;
-            if kind=="image" && browser_download::image_type(&bytes).is_none() {
-                owner.discard_non_image(row["guid"].as_str().context("Owned download GUID missing")?,&bytes)?;
-                if !buttons {settled_image_failure=true;saved.push(json!({"kind":"warning","code":"image-download-failed","message":"Generated image download returned no verified image signature","fallbackAllowed":true}));outcome.update(store,id,witness,cancel,|current|Ok(Some(json!({"artifacts":sessions::merge_artifacts(&current["artifacts"],&json!(saved),&metadata["artifacts"])}))))?;break;}
-                continue;
-            }
-            let suggested=row["suggestedFilename"].as_str().unwrap_or("download.bin");
-            let name=candidate["filename"].as_str().filter(|s|!s.is_empty()).unwrap_or(suggested);
-            let origin=json!({"mode":"local","targetId":target.id(),"frameId":row["frameId"],"downloadGuid":row["guid"],"assistantMessageId":observed["lastAssistantMessageId"],"assistantTurnId":observed["lastAssistantTurnId"]});
-            let mut image_candidate=candidate.clone();image_candidate["origin"]=origin.clone();
-            if buttons {image_candidate["alt"]=candidate["label"].clone();}
-            let mut publication=None;
-            let mut automatic_save_error=None;
-            outcome.update(store,id,witness,cancel,|current| {
-                let result=if kind=="image" {image_delivery.publish(&bytes,&image_candidate,cancel)}else{browser_download::publish_download(&bytes,&directory,name,false,cancel)};
-                let manifest=match result {
-                    Ok(manifest)=>manifest,
-                    Err(error) if kind=="image"&&!image_delivery.requested&&!cancel.is_cancelled()=>{automatic_save_error=Some(error);return Ok(None)},
-                    Err(error)=>return Err(error),
-                };
-                let mut manifest=manifest;
-                if kind=="file" {manifest["sourceUrl"]=candidate["url"].clone();manifest["filename"]=json!(name);manifest["candidateId"]=candidate["candidateId"].clone();}
-                if buttons {image_delivery.record_button_image(&image_candidate);}
-                manifest["origin"]=origin;
-                owner.publication_confirmed(row["guid"].as_str().unwrap(),&manifest)?;
-                publication=Some(manifest.clone());
-                Ok(Some(json!({"artifacts":sessions::merge_artifacts(&current["artifacts"],&json!([manifest]),&Value::Null)})))
-            })?;
-            if let Some(error)=automatic_save_error {
-                saved.push(json!({"kind":"warning","code":"image-download-failed","message":error.to_string(),"fallbackAllowed":false}));
-                outcome.update(store,id,witness,cancel,|current|Ok(Some(json!({"artifacts":sessions::merge_artifacts(&current["artifacts"],&json!(saved),&metadata["artifacts"])}))))?;
-                break;
-            }
-            let manifest=publication.context("Artifact publication produced no receipt")?;
-            saved.push(manifest.clone());
-        }
-        if (!image_delivery.generated.is_empty() || image_delivery.has_saved_images()) && !(image_delivery.requested && settled_image_failure && !image_delivery.has_saved_images()) {
-            image_delivery.require_complete(&saved)?;
-            save_image_delivery(store,id,witness,outcome,&image_delivery,observed,cancel)?;
-        }
-        Ok::<_,anyhow::Error>(saved)
-    }.await;
-    let finished = owner.finish(Duration::from_secs(1)).await;
-    if finished.is_ok() {
-        outcome.download_settled(store, id, witness)?;
-    }
-    match (saved, finished) {
-        (Ok(mut saved), Ok(warning)) => {
-            if let Some(warning) = warning {
-                saved.push(json!({"kind":"warning","code":"artifact-staging-cleanup-failed","message":warning}));
-                outcome.update(store,id,witness,cancel,|current|Ok(Some(json!({"artifacts":sessions::merge_artifacts(&current["artifacts"],&json!(saved),&metadata["artifacts"])}))))?;
-            }
-            Ok(saved)
-        }
-        (Err(error), _) => Err(error),
-        (_, Err(error)) => Err(error),
-    }
-}
-fn image_button_expression() -> String {
-    format!(
-        "(cfg) => {{ /* alcuin-dom:image-buttons */ const readOwnedResult={}; const observed=readOwnedResult(cfg); if(observed.pending || observed.lastAssistantMessageId!==cfg.expectedMessageId || observed.lastAssistantTurnId!==cfg.expectedTurnId || !observed.completionVisible || observed.stopExists || observed.strongThinkingActive)throw Error('Owned image button response changed'); {} {} {} const turns=readTurns();const root=lastAssistant(turns[observed.lastAssistantTurnIndex]);if(!root)throw Error('Owned image assistant root is unavailable');const claim=readOracleTargetClaim();if(!matchesOracleSubmission(claim,cfg.owner))throw Error('Image button renderer ownership changed');const controls=Array.from(root.querySelectorAll('a[href],a[download],button,[role=\"button\"],[data-testid],[aria-label],[title]'));const candidates=serializeImageButtons(root,observed.lastAssistantTurnIndex);window.__alcuinImageButtonReceipts={{owner:JSON.stringify(cfg.owner),id:cfg.buttonReceiptId,nodes:new Map(candidates.map(candidate=>[candidate.candidateId,controls[Number(candidate.candidateId.split(':').at(-1))]])),spent:new Set()}};return candidates.map(candidate=>({{...candidate,buttonReceiptId:cfg.buttonReceiptId}})); }}",
-        result_expression(),
-        include_str!("../browser-scripts/ownership-prelude.js"),
-        include_str!("../browser-scripts/result-prelude.js"),
-        include_str!("../browser-scripts/artifact-prelude.js")
-    )
-}
-fn download_click_expression() -> String {
-    format!(
-        "(cfg) => {{ /* alcuin-dom:download-click */ const readOwnedResult = {}; const observed=readOwnedResult(cfg); if(observed.pending || observed.lastAssistantMessageId!==cfg.expectedMessageId || observed.lastAssistantTurnId!==cfg.expectedTurnId || !observed.completionVisible || observed.stopExists || observed.strongThinkingActive)throw Error('Owned download response changed'); {} {} {} const turns=readTurns(); const root=lastAssistant(turns[observed.lastAssistantTurnIndex]); if(!root)throw Error('Owned assistant root is unavailable'); const claim=readOracleTargetClaim();if(!matchesOracleSubmission(claim,cfg.owner))throw Error('Download renderer ownership changed'); const candidates=cfg.imageButton?serializeImageButtons(root,observed.lastAssistantTurnIndex):cfg.kind==='image'?serializeImages(root):serializeFiles(root,observed.lastAssistantTurnIndex); const matches=candidates.filter(item=>item.url===cfg.candidate.url && (cfg.kind==='image'&&!cfg.imageButton||item.candidateId===cfg.candidate.candidateId&&item.filename===cfg.candidate.filename)); if(matches.length<1)throw Error('Download candidate was removed or replaced'); const id=String(cfg.candidate.candidateId||'').split(':');const controls=Array.from(root.querySelectorAll('a[href],a[download],button,[role=\"button\"],[data-testid],[aria-label],[title]'));const index=Number(id.at(-1));const control=Number.isSafeInteger(index)?controls[index]:null;if(cfg.imageButton){{const seal=window.__alcuinImageButtonReceipts;if(!seal||seal.owner!==JSON.stringify(cfg.owner)||seal.id!==cfg.candidate.buttonReceiptId||seal.nodes.get(cfg.candidate.candidateId)!==control||seal.spent.has(cfg.candidate.candidateId))throw Error('Image download control ownership changed');seal.spent.add(cfg.candidate.candidateId);}} if(cfg.downloadUrl){{ const anchor=document.createElement('a');anchor.href=cfg.downloadUrl;anchor.download=cfg.candidate.filename||'download';anchor.rel='noopener';anchor.style.display='none';document.body.appendChild(anchor);anchor.click();setTimeout(()=>anchor.remove(),0);return {{clicked:1}}; }} if(!control || control.disabled || control.getAttribute('aria-disabled')==='true')throw Error('Download control is unavailable'); const again=serializeCandidate(control,cfg.candidate.candidateId,cfg.imageButton);if(!again || again.filename!==cfg.candidate.filename || again.url!==cfg.candidate.url)throw Error('Download control changed');control.click();return {{clicked:1}}; }}",
-        result_expression(),
-        include_str!("../browser-scripts/ownership-prelude.js"),
-        include_str!("../browser-scripts/result-prelude.js"),
-        include_str!("../browser-scripts/artifact-prelude.js")
-    )
-}
 fn require_recovery_admission(saved: &Value, current: &ProcessIdentity) -> Result<()> {
     let orphan = saved["status"] == "running";
     anyhow::ensure!(
@@ -6499,65 +6162,21 @@ async fn recover_existing_inner(
         "Recovery target list contains malformed identities"
     );
     if targets.iter().all(|target| target["targetId"] != target_id) {
-        anyhow::ensure!(
-            saved["status"] == "completed" && saved["dispatch"]["state"] == "completed",
-            "An absent uncertain target cannot establish provider completion; recovery evidence retained"
-        );
-        captured(store, id)?;
-        let selection = json!({"modelSelection":runtime["modelSelection"],"thinkingSelection":runtime["thinkingSelection"],"effectiveModel":runtime["effectiveModel"]});
-        browser::accept_answer(&saved, &runtime["acceptedObservation"], &selection)?;
-        let exact: browser::RecoveryTarget =
-            serde_json::from_value(runtime["ownedRecoveryTarget"].clone())?;
-        anyhow::ensure!(
-            browser::exact_owned_target(&saved, &exact)
-                && exact.target_id == target_id
-                && exact.browser_ws_endpoint.as_deref() == Some(&endpoint.browser_ws_endpoint),
-            "Absent-target retirement does not match saved ownership"
-        );
-        if let (Some(journal), Some(creator)) = (&journal, &creator) {
-            let commit = journal.commit(creator, &journal.session_commit(creator, &saved)?)?;
-            journal.finalise(&commit)?;
-            let result = journal
-                .retire_finalised(creator, |commit| {
-                    let commit = commit.clone();
-                    let saved_raw = &saved_raw;
-                    let browser = &browser;
-                    async move {
-                        anyhow::ensure!(
-                            store.stored_for_update(id)? == *saved_raw,
-                            "Recovery owner changed during absence inspection"
-                        );
-                        journal.verify(&json!({"creator":creator,"commit":commit}))?;
-                        let listed = browser
-                            .call(
-                                "Target.getTargets",
-                                json!({}),
-                                limits.command,
-                                &CancellationToken::new(),
-                            )
-                            .await?;
-                        let rows = listed["targetInfos"]
-                            .as_array()
-                            .context("Target absence evidence is incomplete")?;
-                        anyhow::ensure!(
-                            rows.iter().all(|row| row["targetId"]
-                                .as_str()
-                                .is_some_and(crate::browser_target::valid_id))
-                                && rows.iter().all(|row| row["targetId"] != target_id),
-                            "Target reappeared before retirement persistence"
-                        );
-                        Ok(("confirmed-absent".into(), "exact-target-absent".into()))
-                    }
-                })
-                .await?;
-            anyhow::ensure!(
-                result["decision"] == "retired" && result["absence"] == "confirmed-absent",
-                "Absent target disposition remains pending"
-            );
-        }
-        lease.confirm_target_absent(target_id)?;
-        retire_inputs(store, id, &committed)?;
-        let result=store.update(id,|meta|{anyhow::ensure!(meta==&saved_raw,"Recovery owner changed during absence inspection");Ok(Some(json!({"recoveryRequired":false,"cleanupWarning":null,"browser":merge_object(&meta["browser"],&json!({"runtime":merge_object(&meta["browser"]["runtime"],&json!({"targetDispositionPending":false,"targetRetiredAt":timestamp()}))}))})))})?;
+        let result = retire_absent_target(
+            store,
+            id,
+            &saved,
+            &saved_raw,
+            journal.as_ref(),
+            creator.as_ref(),
+            &browser,
+            &endpoint,
+            &lease,
+            target_id,
+            &committed,
+            limits,
+        )
+        .await?;
         recovery_lock.release()?;
         return Ok(result);
     }
@@ -6740,6 +6359,92 @@ async fn recover_existing_inner(
     recovered?;
     store.require(id)
 }
+#[allow(clippy::too_many_arguments)] // Each witness and the exact target authority stay explicit.
+/// Retires a completed run whose exact target is already absent, once its answer and saved
+/// ownership are confirmed. Returns the updated session.
+async fn retire_absent_target(
+    store: &SessionStore,
+    id: &str,
+    saved: &Value,
+    saved_raw: &Value,
+    journal: Option<&TargetJournal>,
+    creator: Option<&Value>,
+    browser: &Cdp,
+    endpoint: &AttachmentEndpoint,
+    lease: &crate::browser_profile::TabLease,
+    target_id: &str,
+    committed: &BrowserRequest,
+    limits: &RunnerLimits,
+) -> Result<Value> {
+    let runtime = &saved["browser"]["runtime"];
+    anyhow::ensure!(
+        saved["status"] == "completed" && saved["dispatch"]["state"] == "completed",
+        "An absent uncertain target cannot establish provider completion; recovery evidence retained"
+    );
+    captured(store, id)?;
+    let selection = json!({"modelSelection":runtime["modelSelection"],"thinkingSelection":runtime["thinkingSelection"],"effectiveModel":runtime["effectiveModel"]});
+    browser::accept_answer(saved, &runtime["acceptedObservation"], &selection)?;
+    let exact: browser::RecoveryTarget =
+        serde_json::from_value(runtime["ownedRecoveryTarget"].clone())?;
+    anyhow::ensure!(
+        browser::exact_owned_target(saved, &exact)
+            && exact.target_id == target_id
+            && exact.browser_ws_endpoint.as_deref() == Some(&endpoint.browser_ws_endpoint),
+        "Absent-target retirement does not match saved ownership"
+    );
+    if let (Some(journal), Some(creator)) = (journal, creator) {
+        let commit = journal.commit(creator, &journal.session_commit(creator, saved)?)?;
+        journal.finalise(&commit)?;
+        let result = journal
+            .retire_finalised(creator, |commit| {
+                let commit = commit.clone();
+                async move {
+                    anyhow::ensure!(
+                        store.stored_for_update(id)? == *saved_raw,
+                        "Recovery owner changed during absence inspection"
+                    );
+                    journal.verify(&json!({"creator":creator,"commit":commit}))?;
+                    let listed = browser
+                        .call(
+                            "Target.getTargets",
+                            json!({}),
+                            limits.command,
+                            &CancellationToken::new(),
+                        )
+                        .await?;
+                    let rows = listed["targetInfos"]
+                        .as_array()
+                        .context("Target absence evidence is incomplete")?;
+                    anyhow::ensure!(
+                        rows.iter().all(|row| row["targetId"]
+                            .as_str()
+                            .is_some_and(crate::browser_target::valid_id))
+                            && rows.iter().all(|row| row["targetId"] != target_id),
+                        "Target reappeared before retirement persistence"
+                    );
+                    Ok(("confirmed-absent".into(), "exact-target-absent".into()))
+                }
+            })
+            .await?;
+        anyhow::ensure!(
+            result["decision"] == "retired" && result["absence"] == "confirmed-absent",
+            "Absent target disposition remains pending"
+        );
+    }
+    lease.confirm_target_absent(target_id)?;
+    retire_inputs(store, id, committed)?;
+    let result=store.update(id,|meta|{anyhow::ensure!(meta==saved_raw,"Recovery owner changed during absence inspection");Ok(Some(json!({"recoveryRequired":false,"cleanupWarning":null,"browser":merge_object(&meta["browser"],&json!({"runtime":merge_object(&meta["browser"]["runtime"],&json!({"targetDispositionPending":false,"targetRetiredAt":timestamp()}))}))})))})?;
+    Ok(result)
+}
+#[cfg(test)]
+#[path = "browser_runner_blocker_tests.rs"]
+mod blocker_tests;
+#[cfg(test)]
+#[path = "browser_runner_coverage2_tests.rs"]
+mod coverage2_tests;
+#[cfg(test)]
+#[path = "browser_runner_coverage_tests.rs"]
+mod coverage_tests;
 #[cfg(test)]
 #[path = "browser_runner_tests.rs"]
 pub(crate) mod tests;

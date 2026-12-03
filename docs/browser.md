@@ -58,10 +58,11 @@ Alcuin keeps its own ChatGPT sign-in in a profile at `~/.oracle/browser-profile`
 | `--browser-headless` | Run the browser without a window |
 | `--browser-chrome-path <path>` | Use this browser executable; `CHROME_PATH` does the same |
 | `--browser-max-concurrent-tabs <n>` | Most ChatGPT tabs open at once in one profile; further runs wait for a free tab |
+| `--browser-slot-wait <duration>` | Longest a run may wait for a free tab before it starts, 2 hours by default; a run that waits longer stops with 'Timed out waiting for ChatGPT browser slot' and sends nothing |
 | `--browser-tab <ref>` | Reuse an open ChatGPT tab, by `current`, target ID, URL or part of its title |
 | `--browser-attach-running` | Use a browser you already started with remote debugging, instead of launching one |
 | `--chatgpt-url <url>` | Open another ChatGPT address, such as a project's |
-| `--browser-timeout <duration>` | Longest a run may wait for the answer |
+| `--browser-timeout <duration>` | Longest a run may wait for the answer, counted from the send, so time spent waiting for a free tab does not count |
 
 `--browser-attach-running` cannot be combined with options that configure the browser Alcuin would otherwise launch, such as `--browser-manual-login`, `--browser-keep-browser` or `--browser-port`.
 
@@ -71,6 +72,12 @@ Alcuin keeps its own ChatGPT sign-in in a profile at `~/.oracle/browser-profile`
 - `--followup <id>` continues a saved session later ([Sessions](sessions.md#continue-or-repeat-a-session)).
 - `--browser-end-marker` asks ChatGPT to finish with a line unique to the run and saves an answer without it as `partial` ([Partial answers](sessions.md#partial-answers)). It needs one turn and a local browser.
 - `--browser-archive auto`, `always` or `never` archives the ChatGPT conversation once Alcuin has saved the answer. `auto` archives only successful single-turn runs outside a project.
+
+## Gemini
+
+The fallback fires only when the first ChatGPT dispatch is uncertain and its bounded read-only recovery has expired; a certainly-unsent failure takes the fresh-tab ChatGPT retry and never switches. With the fallback configured or passed, a prompt ChatGPT may already have received is sent once to the second provider. `--browser-fallback none` always turns the switch off.
+
+`--browser-fallback gemini` allows a single Gemini attempt after a qualifying ChatGPT failure and bounded read-only recovery. `--browser-provider gemini` opens Gemini directly. Both routes use a separate manual sign-in profile, `gemini-browser-profile` under `~/.oracle` (or under `ORACLE_HOME_DIR` when set), and require Temporary Chat, Gemini 4 Neon and High thinking. To sign in, run `alcuin --engine browser --browser-provider gemini --browser-input-timeout 5m -p "Reply with OK."` and sign in with a personal Google account in the window it opens; until the timeout, the run waits for Temporary Chat and then continues. This step follows the code and is not yet confirmed against a live sign-in. A Google account other than the first opens Gemini at `/u/<n>/app`, which is accepted; if the sign-in leaves the tab anywhere on gemini.google.com outside `/app` and `/u/<n>/app`, the run ends with 'Gemini app origin and top-level document are required' instead of waiting. Gemini accepts a new text prompt only. Alcuin verifies all 3 settings and the complete draft before clicking Send, then saves the answer from the original tab. It clicks the answer's Copy button and keeps the Markdown that Copy writes to the clipboard within 250 ms, with its list numbers, link URLs and code fences; Alcuin intercepts that write, so it does not reach your clipboard. Otherwise Alcuin saves the page's rendered plain text, which loses them.
 
 ## Grok
 

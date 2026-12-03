@@ -11,6 +11,7 @@ const COPIED: &[&str] = &[
     "inputTimeoutMs",
     "profileLockTimeoutMs",
     "timeoutMs",
+    "slotWaitMs",
     "hideWindow",
     "keepWindowBehind",
     "keepBrowser",
@@ -26,10 +27,29 @@ const FIXED: &[&str] = &[
     "maxConcurrentTabs",
 ];
 
+#[cfg(test)]
 pub(crate) fn child_config(parent: &Value, environment: &Environment, cwd: &Path) -> Result<Value> {
+    child_config_for(
+        crate::browser_attempt::Provider::Grok,
+        parent,
+        environment,
+        cwd,
+    )
+}
+
+pub(crate) fn child_config_for(
+    provider: crate::browser_attempt::Provider,
+    parent: &Value,
+    environment: &Environment,
+    cwd: &Path,
+) -> Result<Value> {
+    ensure!(
+        provider != crate::browser_attempt::Provider::Chatgpt,
+        "An alternate browser provider is required"
+    );
     let profile = candidate(
         &cwd.join(crate::config::oracle_home(environment)?)
-            .join("grok-browser-profile"),
+            .join(format!("{}-browser-profile", provider.id())),
     )?;
     let mut config = json!({"manualLogin":true,"manualLoginProfileDir":profile,"cookieSync":false,
         "manualLoginCookieSync":false,"headless":false,"fallbackProvider":"none","keepBrowser":false,
@@ -49,7 +69,7 @@ pub(crate) fn require_config(config: &Value) -> Result<()> {
         config.as_object().is_some_and(|object| object
             .keys()
             .all(|key| COPIED.contains(&key.as_str()) || FIXED.contains(&key.as_str()))),
-        "Grok config contains an inherited or unsupported browser capability"
+        "Alternate provider config contains an inherited or unsupported browser capability"
     );
     ensure!(
         config["manualLogin"] == true
@@ -63,16 +83,18 @@ pub(crate) fn require_config(config: &Value) -> Result<()> {
             && config["maxConcurrentTabs"]
                 .as_u64()
                 .is_some_and(|value| value > 0),
-        "Grok requires its separate manual-login profile without cookie sync"
+        "An alternate provider requires its separate manual-login profile without cookie sync"
     );
     for key in COPIED {
         if let Some(value) = config.get(*key) {
             let valid = match *key {
                 "chromePath" => value.as_str().is_some_and(|value| !value.is_empty()),
-                "inputTimeoutMs" | "profileLockTimeoutMs" | "timeoutMs" => value.as_u64().is_some(),
+                "inputTimeoutMs" | "profileLockTimeoutMs" | "timeoutMs" | "slotWaitMs" => {
+                    value.as_u64().is_some()
+                }
                 _ => value.is_boolean(),
             };
-            ensure!(valid, "Invalid Grok operational setting {key}");
+            ensure!(valid, "Invalid setting {key} for an alternate provider");
         }
     }
     Ok(())
@@ -87,13 +109,13 @@ pub(crate) fn require_text_request(request: &BrowserRequest, options: &Value) ->
                 .is_none_or(|uploads| uploads.files.is_empty())
             && request.fallback.is_none()
             && !request.fallback_used,
-        "Native Grok attachments require qualification before browser allocation"
+        "Alternate provider attachments require qualification before browser allocation"
     );
     ensure!(
         crate::browser_turns::prompts(options)?.is_empty()
             && options["generateImage"].is_null()
             && options["outputPath"].is_null(),
-        "Native Grok sequential turns and generated assets require qualification before allocation"
+        "Alternate provider sequential turns and generated assets require qualification before allocation"
     );
     Ok(())
 }
@@ -126,13 +148,13 @@ pub(crate) fn require_distinct(
         let parent = candidate(&parent)?;
         ensure!(
             !overlap(&grok, &parent),
-            "Grok and ChatGPT profiles overlap; refusing shared login state"
+            "Alternate provider and ChatGPT profiles overlap; refusing shared login state"
         );
         if grok.try_exists()? && parent.try_exists()? {
             ensure!(
                 NativeEntry::open(&grok, true)?.identity
                     != NativeEntry::open(&parent, true)?.identity,
-                "Grok and ChatGPT profiles have the same native directory identity"
+                "Alternate provider and ChatGPT profiles have the same native directory identity"
             );
         }
     }
@@ -212,6 +234,18 @@ mod tests {
         let original = parent.clone();
         let config = child_config(&parent, &env, root.path()).unwrap();
         assert_eq!(parent, original);
+        // ChatGPT is the original attempt, never an alternate child profile.
+        let refused = child_config_for(
+            crate::browser_attempt::Provider::Chatgpt,
+            &parent,
+            &env,
+            root.path(),
+        )
+        .unwrap_err();
+        assert_eq!(
+            refused.to_string(),
+            "An alternate browser provider is required"
+        );
         assert_eq!(config["chromePath"], "PUBLIC Chrome");
         assert_eq!(config["keepBrowser"], false);
         for key in [
@@ -273,3 +307,6 @@ mod tests {
         assert!(candidate(&root.path().join("home/../home/grok-browser-profile")).is_err());
     }
 }
+#[cfg(test)]
+#[path = "profile_coverage_tests.rs"]
+mod coverage_tests;
