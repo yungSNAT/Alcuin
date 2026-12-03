@@ -168,3 +168,96 @@ fn dry_run_lines_join_string_models_and_skip_empty_lists() {
         assert_eq!(lines.last().unwrap(), "  guidance: PUBLIC guidance");
     }
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn failed_request_commit_releases_the_prompt_for_retry() {
+    const CHILD_HOME: &str = "ALCUIN_TEST_FAILED_REQUEST_COMMIT_HOME";
+    let prepare = |home: &Path| {
+        let mut request = resolve(
+            &json!({"prompt":"PUBLIC request persistence regression","engine":"api"}),
+            &json!({}),
+            &Environment::new(),
+            home,
+        )
+        .unwrap();
+        request.user_prompt.push_str(&" synthetic".repeat(8_000));
+        let route = Route {
+            model: "gpt-6-astra".into(),
+            base_url: "https://synthetic.example/v1".into(),
+            provider_label: "synthetic".into(),
+            key_source: "SYNTHETIC_KEY".into(),
+            azure_deployment_name: None,
+            transport: providers::ApiTransport::Responses,
+        };
+        super::prepare(&SessionStore::new(home), &request, home, route)
+    };
+
+    if let Some(home) = std::env::var_os(CHILD_HOME) {
+        let home = std::path::PathBuf::from(home);
+        let mut previous = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        // SAFETY: getrlimit writes to the valid, writable rlimit structure.
+        assert_eq!(
+            unsafe { libc::getrlimit(libc::RLIMIT_FSIZE, &mut previous) },
+            0
+        );
+        let limited = libc::rlimit {
+            rlim_cur: 8192,
+            ..previous
+        };
+        // SAFETY: this one-test child ignores SIGXFSZ to get an I/O error from write().
+        let old_signal = unsafe { libc::signal(libc::SIGXFSZ, libc::SIG_IGN) };
+        assert_ne!(old_signal, libc::SIG_ERR);
+        // SAFETY: only this child is affected, and the original hard limit stays fixed.
+        assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_FSIZE, &limited) }, 0);
+        let result = prepare(&home);
+        // SAFETY: restore the stored limit and handler before the harness writes its profile.
+        let restored = unsafe {
+            let restored = libc::setrlimit(libc::RLIMIT_FSIZE, &previous);
+            libc::signal(libc::SIGXFSZ, old_signal);
+            restored
+        };
+        assert_eq!(restored, 0);
+        let error = result.unwrap_err();
+        assert_eq!(
+            error
+                .downcast_ref::<std::io::Error>()
+                .map(std::io::Error::kind),
+            Some(std::io::ErrorKind::FileTooLarge),
+            "{error:#}"
+        );
+        assert!(
+            SessionStore::new(&home).list(true).unwrap().is_empty(),
+            "a failed request write left visible session metadata"
+        );
+        assert_eq!(error.to_string(), "Save committed dispatch request");
+        return;
+    }
+
+    let home = tempfile::tempdir().unwrap();
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "execution::coverage_tests::failed_request_commit_releases_the_prompt_for_retry",
+        ])
+        .current_dir(home.path())
+        .env(CHILD_HOME, home.path())
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && stdout.contains("1 passed"),
+        "{stdout}\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let store = SessionStore::new(home.path());
+    let admitted = prepare(home.path()).expect("retry admits the prompt");
+    let id = admitted["id"].as_str().unwrap();
+    assert_eq!(saved_request(&store, id).unwrap().session_id, id);
+    assert_eq!(store.list(true).unwrap().len(), 1);
+    let duplicate = prepare(home.path()).unwrap_err();
+    assert_eq!(duplicate.downcast_ref::<DuplicatePrompt>().unwrap().0, id);
+}
