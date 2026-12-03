@@ -633,7 +633,6 @@ fn route_and_preflight_print_reference_plans_and_exit_on_readiness() {
 }
 
 #[test]
-#[test]
 fn route_collapses_model_aliases_and_treats_auto_timeout_as_the_default() {
     let home = tempfile::tempdir().unwrap();
     let default = cli(home.path(), &["--route", "-p", "PUBLIC route"]);
@@ -799,7 +798,6 @@ fn finished_session(store: &SessionStore, home: &Path, slug: &str, patch: Value)
 
 const STATUS_EXAMPLES: &str = "\nUsage Examples\n  alcuin status --hours 72 --limit 50\n    Show 72h of history capped at 50 entries.\n  alcuin session <session-id>\n    Attach to a specific running/completed session to stream its output.\n";
 
-#[test]
 #[test]
 fn session_path_lists_the_missing_files_in_an_incomplete_session() {
     let home = tempfile::tempdir().unwrap();
