@@ -624,6 +624,12 @@ pub fn retryable_retrieval(error: &anyhow::Error) -> bool {
         )
     })
 }
+/// A retrieval refused with HTTP 404: the provider no longer holds the response.
+pub fn response_gone(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<ProviderError>()
+        .is_some_and(|error| error.status == Some(404))
+}
 pub fn response_metadata(response: &Value) -> Value {
     let mut metadata = json!({});
     for (target, source) in [

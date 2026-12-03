@@ -321,7 +321,7 @@ async fn an_acknowledged_response_is_retained_when_polling_times_out() {
 async fn foreground_uses_two_second_grace_poll_and_allows_completed_answers_without_ids() {
     let (_home, store, id, identity, provider) = fixture(
         json!({"id":"resp_public","status":"in_progress"}),
-        json!({"background":false}),
+        json!({"background":false,"store":true}),
     );
     let start = tokio::time::Instant::now();
     execution::execute(&store, &id, &provider, &identity, &CancellationToken::new())
@@ -330,6 +330,30 @@ async fn foreground_uses_two_second_grace_poll_and_allows_completed_answers_with
     assert_eq!(start.elapsed(), Duration::from_secs(2));
     assert_eq!(provider.sends.load(Ordering::SeqCst), 1);
     assert_eq!(provider.reads.load(Ordering::SeqCst), 1);
+    assert_eq!(provider.bodies.lock().unwrap()[0]["store"], true);
+    // A response sent with `store: false` cannot be fetched, so the run ends without polling.
+    let (_home, store, id, identity, provider) = fixture(
+        json!({"id":"resp_public","status":"in_progress"}),
+        json!({"background":false}),
+    );
+    let error = execution::execute(&store, &id, &provider, &identity, &CancellationToken::new())
+        .await
+        .unwrap_err();
+    assert_eq!(error.to_string(), "Response did not complete: in_progress");
+    assert_eq!(provider.sends.load(Ordering::SeqCst), 1);
+    assert_eq!(provider.reads.load(Ordering::SeqCst), 0);
+    assert_eq!(provider.bodies.lock().unwrap()[0]["store"], false);
+    // A background run is held while it runs, so it is polled without being stored.
+    let (_home, store, id, identity, provider) = fixture(
+        json!({"id":"resp_public","status":"in_progress"}),
+        json!({}),
+    );
+    execution::execute(&store, &id, &provider, &identity, &CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(provider.sends.load(Ordering::SeqCst), 1);
+    assert_eq!(provider.reads.load(Ordering::SeqCst), 1);
+    assert_eq!(provider.bodies.lock().unwrap()[0]["store"], false);
     for status in [Some("completed"), None] {
         let mut response = completed();
         response.as_object_mut().unwrap().remove("id");

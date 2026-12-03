@@ -213,6 +213,8 @@ async fn restart_cli_creates_a_fresh_api_run_and_preserves_its_active_source_and
         );
         let body = server.await.unwrap();
         assert_eq!(body["previous_response_id"], "resp_PUBLIC_previous");
+        // A restarted follow-up continues a kept response, so it is kept in turn.
+        assert_eq!(body["store"], true, "{body}");
         assert_eq!(body["reasoning"]["mode"], "pro");
         assert!(body.to_string().contains("PUBLIC saved source bytes"));
         assert!(!body.to_string().contains("PUBLIC must not be added"));
@@ -2442,12 +2444,14 @@ async fn api_run(extra: &[&str], usage: Value, detached: bool) -> String {
         String::from_utf8_lossy(&output.stderr)
     );
     assert!(!stdout.contains("PUBLIC-synthetic-key"));
-    if !detached {
-        let request = server.await.unwrap();
+    // OpenAI keeps a response whose request omits `store`, so it is always sent.
+    let sent_store = |request: Vec<u8>| {
         let end = request.windows(4).position(|b| b == b"\r\n\r\n").unwrap();
         let body: Value = serde_json::from_slice(&request[end + 4..]).unwrap();
-        // OpenAI keeps a response whose request omits `store`, so it is always sent.
         assert_eq!(body["store"], extra.contains(&"--store"), "{body}");
+    };
+    if !detached {
+        sent_store(server.await.unwrap());
         // Reference combinedLog: the inline run's session log holds what stdout showed.
         let store = SessionStore::new(home.path().to_path_buf());
         let id = store.list(false).unwrap()[0]["id"]
@@ -2500,7 +2504,7 @@ async fn api_run(extra: &[&str], usage: Value, detached: bool) -> String {
         );
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    server.await.unwrap();
+    sent_store(server.await.unwrap());
     let log = store.log(&id).unwrap();
     assert!(!log.contains("PUBLIC-synthetic-key"), "{log}");
     log
@@ -2561,6 +2565,7 @@ fn finish_lines(stdout: &str) -> Vec<&str> {
 async fn an_api_run_is_kept_at_openai_only_with_store() {
     // `api_run` checks the request's `store` against the flag.
     foreground_api_run(&["--store"], json!({})).await;
+    api_run(&["--store"], json!({}), true).await;
     let home = tempfile::tempdir().unwrap();
     let output = cli(
         home.path(),

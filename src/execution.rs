@@ -1558,6 +1558,8 @@ async fn execute_issued(
         !background || response_id.is_some(),
         "API did not return a response ID for the background run."
     );
+    // A response sent with `store: false` can be fetched again only while a background run holds it.
+    let stored = committed.body["store"] == true;
     let grace_deadline = tokio::time::Instant::now()
         .checked_add(Duration::from_secs(180))
         .context("Invalid foreground grace deadline")?
@@ -1625,7 +1627,7 @@ async fn execute_issued(
             match response["status"].as_str() {
                 Some("completed") | None => break,
                 Some("queued" | "in_progress") if background => {}
-                Some("in_progress") if response_id.is_some() => {
+                Some("in_progress") if stored && response_id.is_some() => {
                     if !announced {
                         log("Response still in_progress; polling until completion...".into())?;
                         announced = true;
@@ -1703,6 +1705,18 @@ async fn execute_issued(
                                 "Timed out waiting for API background response to finish.",
                             ));
                         }
+                    }
+                    // The create reached this endpoint, so a 404 means the response is gone,
+                    // not a wrong base URL; sending the prompt again could run it twice.
+                    Err(error) if providers::response_gone(&error) => {
+                        bail!(
+                            "The API no longer holds response {response_id} (HTTP 404), so its answer cannot be fetched; the prompt was not sent again.{}",
+                            if stored {
+                                ""
+                            } else {
+                                " A run without --store is held for only about 10 minutes; run it again with --store to keep its response until it finishes."
+                            }
+                        )
                     }
                     Err(error) => return Err(error),
                 }
