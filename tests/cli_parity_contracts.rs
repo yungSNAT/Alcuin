@@ -633,6 +633,38 @@ fn route_and_preflight_print_reference_plans_and_exit_on_readiness() {
 }
 
 #[test]
+fn route_collapses_model_aliases_and_treats_auto_timeout_as_the_default() {
+    let home = tempfile::tempdir().unwrap();
+    let default = cli(home.path(), &["--route", "-p", "PUBLIC route"]);
+    let aliases = cli(
+        home.path(),
+        &[
+            "--route",
+            "-p",
+            "PUBLIC route",
+            "--models",
+            "Latest,gpt-6-astra,gpt6",
+            "--timeout",
+            " AUTO ",
+        ],
+    );
+    assert_eq!(default.status.code(), Some(1), "{}", stderr(&default));
+    assert_eq!(
+        aliases.status.code(),
+        default.status.code(),
+        "{}",
+        stderr(&aliases)
+    );
+    assert_eq!(stderr(&aliases), stderr(&default));
+    assert_eq!(stdout(&aliases), stdout(&default));
+    assert_eq!(
+        stdout(&aliases).matches("gpt-6-astra: not ready").count(),
+        1
+    );
+    assert!(!home.path().join("sessions").exists());
+}
+
+#[test]
 fn route_dry_run_and_doctor_refuse_a_base_url_the_run_refuses() {
     let refusal = "--reasoning-mode requires the OpenAI or Azure OpenAI Responses API; OpenRouter and custom --base-url routes use the Chat Completions adapter.";
     let home = tempfile::tempdir().unwrap();
@@ -765,6 +797,47 @@ fn finished_session(store: &SessionStore, home: &Path, slug: &str, patch: Value)
 }
 
 const STATUS_EXAMPLES: &str = "\nUsage Examples\n  alcuin status --hours 72 --limit 50\n    Show 72h of history capped at 50 entries.\n  alcuin session <session-id>\n    Attach to a specific running/completed session to stream its output.\n";
+
+#[test]
+fn session_path_lists_the_missing_files_in_an_incomplete_session() {
+    let home = tempfile::tempdir().unwrap();
+    let store = SessionStore::new(home.path());
+    let id = "public-interrupted-run";
+    let dir = store.directory(id).unwrap();
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let missing = cli(home.path(), &["session", id, "--path"]);
+    assert_eq!(missing.status.code(), Some(1));
+    assert!(stdout(&missing).is_empty());
+    assert_eq!(
+        stderr(&missing),
+        format!("✖ Session \"{id}\" is missing: meta.json, output.log\n")
+    );
+
+    std::fs::write(dir.join("meta.json"), "{}").unwrap();
+    let missing_log = cli(home.path(), &["session", id, "--path"]);
+    assert_eq!(missing_log.status.code(), Some(1));
+    assert_eq!(
+        stderr(&missing_log),
+        format!("✖ Session \"{id}\" is missing: output.log\n")
+    );
+    assert!(!dir.join("output.log").exists());
+}
+
+#[test]
+fn session_refuses_harvest_and_live_together_before_accessing_the_browser() {
+    let home = tempfile::tempdir().unwrap();
+    let output = cli(
+        home.path(),
+        &["session", "public-local-run", "--harvest", "--live"],
+    );
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(
+        stderr(&output),
+        "✖ Cannot combine --harvest and --live. Choose one.\n"
+    );
+    assert!(!home.path().join("sessions").exists());
+}
 
 #[test]
 fn session_views_list_and_attach_with_reference_lines() {
