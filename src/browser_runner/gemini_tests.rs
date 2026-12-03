@@ -7,15 +7,28 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 const PROMPT: &str = "PUBLIC Gemini owned runner request";
 const ANSWER: &str = "PUBLIC original Gemini runner answer";
+/// The rendered answer for the copy cases, whose innerText loses its list numbers, link
+/// URL and code fence, and the Markdown the stand-in's Copy button writes for it.
+const RENDERED: &str = r#"<ol start="3"><li>PUBLIC first</li><li>PUBLIC <a href="https://example.com/a">link</a></li></ol><pre><code class="language-rust">let x = 1;</code></pre>"#;
+const MARKDOWN: &str =
+    "3. PUBLIC first\n4. PUBLIC [link](https://example.com/a)\n\n```rust\nlet x = 1;\n```";
 
 /// A public stand-in for gemini.google.com/app. "late" renders Temporary Chat, its
 /// pressed state and the Send button after a delay; "active" opens in Temporary Chat.
 /// Each other case breaks one guarantee: "focus" leaves Temporary Chat when the composer
-/// takes focus, "no-high" offers only a locked High level, "after-send" leaves Temporary
-/// Chat once Send is clicked, "no-send" disables Send once the dispatch is journalled and
-/// "nav-fail" fails navigation and "no-answer" never returns a response.
+/// takes focus, "no-high" offers only a locked High level, "lock-icon" marks High locked
+/// only by a text-free `<mat-icon fonticon="lock">` (Angular Material renders `fontIcon`
+/// as an attribute), "after-send" leaves Temporary Chat once Send is clicked, "no-send"
+/// disables Send once the dispatch is journalled and "nav-fail" fails navigation and
+/// "no-answer" never returns a response. "account" opens at the signed-in /u/1/app address.
+/// "copy-text", "copy-command" and "copy-item" render RENDERED and write MARKDOWN from Copy,
+/// through a deferred navigator.clipboard.writeText, a selected textarea with
+/// execCommand('copy') and a navigator.clipboard.write ClipboardItem; a second Copy click
+/// writes different text. "miss-copy" writes nothing on the first Copy click and
+/// "select-copy" selects the prompt and runs execCommand('copy') with no textarea: both
+/// save the rendered text.
 fn document(case: &str) -> String {
-    let config = json!({"case":case,"answer":ANSWER});
+    let config = json!({"case":case,"answer":ANSWER,"rendered":RENDERED,"markdown":MARKDOWN});
     format!(
         r#"<!doctype html><meta http-equiv='Content-Security-Policy' content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'none'; form-action 'none'"><style>button,gem-menu-item{{min-width:40px;min-height:24px;display:inline-block}}</style>
 <header><button aria-label="Temporary chat">Temporary chat</button></header>
@@ -25,6 +38,7 @@ fn document(case: &str) -> String {
 <script>
 const cfg={config};
 const header=document.querySelector('header'),temporary=document.querySelector('header button'),picker=document.querySelector('button[aria-label^="Open mode picker"]'),menu=document.querySelector('#menu'),editor=document.querySelector('.ql-editor'),sendButton=document.querySelector('button[aria-label="Send message"]');
+if(cfg.case==='account')history.replaceState(null,'','/u/1/app');
 const press=()=>temporary.setAttribute('aria-pressed','true');
 temporary.onclick=()=>cfg.case==='late'?setTimeout(press,100):press();
 if(cfg.case==='active')press();
@@ -33,7 +47,7 @@ if(cfg.case==='no-send'){{const set=Storage.prototype.setItem;Storage.prototype.
 if(cfg.case==='focus')editor.addEventListener('focus',()=>temporary.setAttribute('aria-pressed','false'));
 picker.onclick=()=>{{menu.hidden=!menu.hidden;menu.innerHTML='<gem-menu-item data-mode-id="neon">Deeper analysis 4 Neon</gem-menu-item><gem-menu-item>Thinking level</gem-menu-item>';
 menu.children[0].onclick=()=>{{picker.setAttribute('aria-label','Open mode picker, currently Neon Low');setTimeout(()=>{{menu.hidden=true;menu.innerHTML='';}},50);}};
-menu.children[1].onclick=()=>{{const level=document.createElement('gem-menu-item');level.innerText='High';if(cfg.case==='no-high')level.setAttribute('aria-disabled','true');level.onclick=()=>{{picker.setAttribute('aria-label','Open mode picker, currently Neon High');menu.hidden=true;}};menu.append(level);}};}};
+menu.children[1].onclick=()=>{{const level=document.createElement('gem-menu-item');level.innerText='High';if(cfg.case==='no-high')level.setAttribute('aria-disabled','true');if(cfg.case==='lock-icon'){{const icon=document.createElement('mat-icon');icon.setAttribute('fonticon','lock');level.append(icon);}}level.onclick=()=>{{picker.setAttribute('aria-label','Open mode picker, currently Neon High');menu.hidden=true;}};menu.append(level);}};}};
 sendButton.onclick=()=>{{PUBLICGeminiSend('send');
 const user=document.createElement('user-query');user.innerHTML='<div class="query-text"></div>';
 for(const block of editor.children){{const line=document.createElement('p');line.className='query-text-line';line.textContent=block.textContent;user.firstChild.append(line);}}
@@ -41,13 +55,31 @@ document.body.append(user);
 if(cfg.case==='no-answer')return;
 const answer=document.createElement('model-response');answer.innerHTML='<message-content><div class="markdown"></div></message-content><button aria-label="Copy response">Copy</button>';
 answer.querySelector('.markdown').textContent=cfg.answer;document.body.append(answer);
+if(cfg.case.startsWith('copy-'))answer.querySelector('.markdown').innerHTML=cfg.rendered;
+if(cfg.case.includes('copy')){{let copies=0;
+answer.querySelector('button').onclick=()=>{{const first=++copies===1,text=first?cfg.markdown:'PUBLIC second Copy';
+if(cfg.case==='miss-copy')return first||navigator.clipboard.writeText(text);
+if(cfg.case==='select-copy'){{getSelection().selectAllChildren(user);return document.execCommand('copy');}}
+if(cfg.case==='copy-text')return setTimeout(()=>navigator.clipboard.writeText(text),25);
+if(cfg.case==='copy-item')return navigator.clipboard.write([new ClipboardItem({{'text/html':new Blob(['<p>PUBLIC html</p>'],{{type:'text/html'}}),'text/plain':new Blob([text],{{type:'text/plain'}})}})]);
+const field=document.createElement('textarea');field.value=text;document.body.append(field);field.focus();field.select();document.execCommand('copy');field.remove();}};}}
 if(cfg.case==='after-send')temporary.setAttribute('aria-pressed','false');}};
 </script>"#
     )
 }
 
 fn refused(case: &str) -> bool {
-    !matches!(case, "" | "late" | "active")
+    !matches!(
+        case,
+        "" | "late"
+            | "active"
+            | "account"
+            | "copy-text"
+            | "copy-command"
+            | "copy-item"
+            | "miss-copy"
+            | "select-copy"
+    )
 }
 
 /// Runs in the disposable native privacy fixture: production Rust and JS drive a
@@ -62,10 +94,17 @@ pub(crate) async fn native_cases(browser: &Cdp, endpoint: &AttachmentEndpoint) -
         "active",
         "focus",
         "no-high",
+        "lock-icon",
         "after-send",
         "no-send",
         "nav-fail",
         "no-answer",
+        "account",
+        "copy-text",
+        "copy-command",
+        "copy-item",
+        "miss-copy",
+        "select-copy",
     ] {
         let home = tempfile::tempdir()?;
         let mut prepared = prepare_parent(
@@ -180,7 +219,7 @@ pub(crate) async fn native_cases(browser: &Cdp, endpoint: &AttachmentEndpoint) -
             let saved = store.require(&link.child_id)?;
             let refusal = match case {
                 "focus" => Some((0, "Gemini composer could not be prepared (focus)", false)),
-                "no-high" => Some((
+                "no-high" | "lock-icon" => Some((
                     0,
                     "Gemini 4 Neon and High thinking could not be verified (select-high)",
                     false,
@@ -230,6 +269,11 @@ pub(crate) async fn native_cases(browser: &Cdp, endpoint: &AttachmentEndpoint) -
             }
             let child_capture = delivered?;
             let runtime = &child_capture["browser"]["runtime"];
+            let answer = if case.starts_with("copy-") {
+                MARKDOWN
+            } else {
+                ANSWER
+            };
             anyhow::ensure!(
                 child_capture["status"] == "running"
                     && child_capture["dispatch"]["state"] == "acknowledged"
@@ -237,7 +281,7 @@ pub(crate) async fn native_cases(browser: &Cdp, endpoint: &AttachmentEndpoint) -
                     && runtime["modelSelection"] == crate::browser_gemini::model()
                     && runtime["thinkingSelection"] == crate::browser_gemini::thinking()
                     && runtime["geminiCommitReceipt"]["temporaryChat"] == true
-                    && runtime["acceptedObservation"]["text"] == ANSWER,
+                    && runtime["acceptedObservation"]["text"] == answer,
                 "Gemini child lacks its provider evidence: {child_capture}"
             );
             if case == "active" {
@@ -263,10 +307,10 @@ pub(crate) async fn native_cases(browser: &Cdp, endpoint: &AttachmentEndpoint) -
                     && parent["options"] == original_options,
                 "Public parent completion or original options changed"
             );
+            let capture = String::from_utf8(captured(store, parent_id)?)?;
             anyhow::ensure!(
-                String::from_utf8(captured(store, parent_id)?)? == ANSWER
-                    && fs::read_to_string(&prepared.output)?.contains(ANSWER),
-                "Public capture/output lost the Gemini answer"
+                capture == answer && fs::read_to_string(&prepared.output)?.contains(answer),
+                "Public capture/output lost the Gemini answer: {capture:?}"
             );
             anyhow::ensure!(
                 sends.load(Ordering::SeqCst) == 1 && documents.load(Ordering::SeqCst) == 1,

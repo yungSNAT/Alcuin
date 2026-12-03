@@ -29,6 +29,60 @@ fn help() -> String {
 }
 
 #[test]
+fn serve_checks_run_and_queue_limits_before_binding() {
+    let home = tempfile::tempdir().unwrap();
+    let cases: &[(&[&str], &str)] = &[
+        (
+            &["--max-concurrent-runs", "many"],
+            "--max-concurrent-runs must be an integer",
+        ),
+        (
+            &["--max-concurrent-runs", "1.5"],
+            "--max-concurrent-runs must be a nonnegative safe integer",
+        ),
+        (
+            &["--max-concurrent-runs", "0"],
+            "--max-concurrent-runs must be a positive integer",
+        ),
+        (
+            &["--max-queued-runs", "1"],
+            "--max-queued-runs requires --max-concurrent-runs",
+        ),
+        (
+            &["--max-concurrent-runs", "2", "--max-queued-runs", "many"],
+            "--max-queued-runs must be an integer",
+        ),
+        (
+            &["--max-concurrent-runs", "2", "--max-queued-runs", "1.5"],
+            "--max-queued-runs must be a nonnegative safe integer",
+        ),
+        (
+            &["--max-concurrent-runs", "2", "--max-queued-runs", "0"],
+            "Service port must be between 0 and 65535",
+        ),
+    ];
+    for (limits, expected) in cases {
+        // An invalid port keeps the last case offline after both limits are accepted.
+        let output = command(home.path())
+            .args(["serve", "--port", "not-a-port"])
+            .args(*limits)
+            .output()
+            .unwrap();
+        assert_eq!(
+            output.status.code(),
+            Some(1),
+            "{limits:?}: {}",
+            stderr(&output)
+        );
+        assert!(
+            stderr(&output).contains(expected),
+            "{limits:?}: {}",
+            stderr(&output)
+        );
+    }
+}
+
+#[test]
 fn version_prints_the_bare_package_version() {
     let home = tempfile::tempdir().unwrap();
     for flag in ["--version", "-V"] {
@@ -341,6 +395,48 @@ fn profile_lock_and_environment_attachment_timeouts_reach_the_saved_browser_conf
 }
 
 #[test]
+fn write_output_checks_the_resolved_destination_before_a_dry_run() {
+    let scratch = tempfile::tempdir().unwrap();
+    let store = SessionStore::new(scratch.path());
+    std::fs::create_dir(store.root()).unwrap();
+    let dry_run = |destination| {
+        cli(
+            scratch.path(),
+            &[
+                "-p",
+                "PUBLIC output path",
+                "--dry-run",
+                "summary",
+                "--write-output",
+                destination,
+            ],
+        )
+    };
+    let refused = |destination| {
+        let output = dry_run(destination);
+        assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+        assert!(
+            stderr(&output).contains("Refusing to write output inside session storage"),
+            "{}",
+            stderr(&output)
+        );
+    };
+    refused("sessions/PUBLIC-answer.md");
+    refused("~/sessions/PUBLIC-answer.md");
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(store.root(), scratch.path().join("output-alias")).unwrap();
+        refused("output-alias/PUBLIC-answer.md");
+    }
+    for destination in ["~/PUBLIC-answer.md", "-", "/dev/stdout"] {
+        let output = dry_run(destination);
+        assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    }
+    assert!(!store.root().join("PUBLIC-answer.md").exists());
+    assert!(!scratch.path().join("PUBLIC-answer.md").exists());
+}
+
+#[test]
 fn render_prints_only_the_bundle_and_warns_when_it_is_oversized() {
     let home = tempfile::tempdir().unwrap();
     std::fs::write(home.path().join("a.rs"), "pub fn a() {}\n").unwrap();
@@ -392,6 +488,58 @@ fn render_prints_only_the_bundle_and_warns_when_it_is_oversized() {
         warning.starts_with("Warning: bundle is ~")
             && warning.ends_with(" tokens (>196,000); may exceed model limits."),
         "{warning}"
+    );
+    assert!(!home.path().join("sessions").exists());
+}
+
+#[test]
+#[cfg(unix)]
+fn copy_markdown_tries_the_next_clipboard_and_delivers_the_rendered_bundle() {
+    use alcuin::prompts;
+    use std::{fs, os::unix::fs::PermissionsExt};
+
+    let home = tempfile::tempdir().unwrap();
+    for (name, script) in [
+        (
+            "wl-copy",
+            "printf 'wl-copy %s\\n' \"$#\" >> calls\n/bin/cat > /dev/null\nexit 7",
+        ),
+        (
+            "xclip",
+            "[ \"$#\" -eq 2 ] || exit 8\nprintf 'xclip %s %s\\n' \"$1\" \"$2\" >> calls\n/bin/cat > clipboard.md",
+        ),
+    ] {
+        let path = home.path().join(name);
+        fs::write(&path, format!("#!/bin/sh\n{script}\n")).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let prompt = "PUBLIC clipboard fixture";
+    let output = command(home.path())
+        .env("PATH", home.path())
+        .args(["--engine", "api", "--copy-markdown", "-p", prompt])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert!(output.stderr.is_empty());
+    let request = alcuin::providers::build_request(
+        alcuin::policy::DEFAULT_API_MODEL,
+        &json!({"background": false}),
+        prompt,
+        prompts::DEFAULT_SYSTEM,
+    )
+    .unwrap();
+    let tokens = alcuin::tokenizer::estimate_request(&request).unwrap();
+    assert_eq!(
+        stdout(&output),
+        format!("Copied markdown to clipboard (~{tokens} tokens).\n")
+    );
+    assert_eq!(
+        fs::read_to_string(home.path().join("calls")).unwrap(),
+        "wl-copy 0\nxclip -selection clipboard\n"
+    );
+    assert_eq!(
+        fs::read_to_string(home.path().join("clipboard.md")).unwrap(),
+        prompts::render(prompts::DEFAULT_SYSTEM, prompt, &[])
     );
     assert!(!home.path().join("sessions").exists());
 }

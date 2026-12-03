@@ -22,7 +22,7 @@ fn recorder() -> (
 fn cloudflare_challenge_wording_depends_on_headless_mode() {
     assert_eq!(
         CloudflareChallenge { headless: true }.to_string(),
-        "Cloudflare challenge detected in headless mode. Re-run with --headful so you can solve the challenge."
+        "Cloudflare challenge detected in headless mode. Re-run without --browser-headless so you can solve the challenge."
     );
     assert_eq!(
         CloudflareChallenge { headless: false }.to_string(),

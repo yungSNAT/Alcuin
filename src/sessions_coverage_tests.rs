@@ -320,6 +320,13 @@ fn target_scan_leaves_corrupt_records_uncovered_and_falls_back_for_unindexable_t
         store.list_naming_target("PUBLIC/not-indexable").unwrap(),
         [legacy]
     );
+    // The index alone cannot name a target that is not one path component.
+    assert!(
+        store
+            .indexed_for_target("PUBLIC/not-indexable")
+            .unwrap()
+            .is_empty()
+    );
 }
 
 #[tokio::test(start_paused = true)]
