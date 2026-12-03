@@ -23,7 +23,7 @@ pub struct HistoricalCompletion {
     pub cleanup_error: Option<String>,
 }
 impl HistoricalCompletion {
-    fn add_cleanup_error(&mut self, error: impl std::fmt::Display) {
+    pub(crate) fn add_cleanup_error(&mut self, error: impl std::fmt::Display) {
         self.cleanup_error = Some(match self.cleanup_error.take() {
             Some(first) => format!("{first}; disconnect also failed: {error}"),
             None => error.to_string(),

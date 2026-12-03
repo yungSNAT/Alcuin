@@ -281,8 +281,11 @@ async fn recover_legacy(
         (Some(write), Ok(_)) => return Err(write.into()),
         (None, result) => result?,
     };
-    let completion=browser_historical::complete_recovered(store,id,saved,&snapshot,cancel).await?
+    let mut completion=browser_historical::complete_recovered(store,id,saved,&snapshot,cancel).await?
         .context("Recovered metadata was preserved because session ownership, source or terminal state changed")?;
+    if let Some(error) = snapshot.cleanup_error {
+        completion.add_cleanup_error(error);
+    }
     if let Some(line) = recovered_cleanup_line(&completion) {
         writeln!(output, "{line}")?;
     }

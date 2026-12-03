@@ -361,3 +361,214 @@ async fn launch_identity_refusal_reports_browser_identity_unverified() {
     assert_eq!(result["reason"], "browser_identity_unverified");
     assert!(home.path().join("oracle-chrome-native.json").exists());
 }
+#[tokio::test]
+async fn health_inspect_closes_page_under_last_page_lock() {
+    use crate::cdp::fake::{Reply, peer};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let home = tempfile::tempdir().unwrap();
+    let oracle_home = home.path().join(".oracle");
+    let env = Environment::from([
+        ("HOME".into(), home.path().to_string_lossy().into_owned()),
+        (
+            "USERPROFILE".into(),
+            home.path().to_string_lossy().into_owned(),
+        ),
+        (
+            "ORACLE_HOME_DIR".into(),
+            oracle_home.to_string_lossy().into_owned(),
+        ),
+    ]);
+    let key = crate::artifacts::sha256(b"loopback\n9222");
+    let lock_path = oracle_home
+        .join("target-dispositions")
+        .join(format!("last-page-{key}.lock"));
+    let closed = Arc::new(AtomicBool::new(false));
+    let check_close = closed.clone();
+    let lock_for_peer = lock_path.clone();
+    let (cdp, peer) = peer(Duration::from_secs(2), move |req| {
+        match req.method.as_str() {
+            "Target.createTarget" => Reply::Result(json!({"targetId":"HEALTH-PUBLIC"})),
+            "Target.attachToTarget" => Reply::Result(json!({"sessionId":"HEALTH-SESSION"})),
+            "Target.getTargetInfo" => Reply::Result(json!({
+                "targetInfo":{"targetId":"HEALTH-PUBLIC","type":"page","url":"about:blank"}
+            })),
+            "Page.enable" | "Runtime.enable" => Reply::ok(),
+            "Page.navigate" => Reply::Result(json!({"frameId":"PUBLIC-frame"})),
+            "Runtime.evaluate" if req.expression() == "location.href" => {
+                Reply::value(json!("https://chatgpt.com/?temporary-chat=true"))
+            }
+            "Runtime.evaluate" => {
+                let cfg = req.arg();
+                match req.dom() {
+                    Some("health-login") => Reply::value(json!({
+                        "ok":false,"pageUrl":"https://chatgpt.com/","domLoginCta":false,
+                        "cfBlocked":false,"sessionResolved":true,"sessionAuthenticated":true
+                    })),
+                    Some("health-guard") => {
+                        Reply::value(json!({"throttled":false,"modelsLoadFailed":false}))
+                    }
+                    Some("model") => Reply::value(json!({
+                        "status":"already-selected","label":"GPT-6","checkedCount":1,"ownerKey":"PUBLIC-model"
+                    })),
+                    Some("thinking") => Reply::value(json!({
+                        "status":"ready","selectedLevel":"pro","ownerKey":"PUBLIC-effort",
+                        "basis":"slider-label-and-index","capabilityKey":null
+                    })),
+                    Some("navigation") => Reply::value(json!({
+                        "currentUrl":"https://chatgpt.com/?temporary-chat=true","workSelected":false,"modeUnverified":false
+                    })),
+                    Some("submission") => Reply::value(json!(true)),
+                    Some("inspection-prepare") => Reply::value(json!({
+                        "token":cfg["token"],"parentReservationId":cfg["owner"]["reservationId"],
+                        "rendererId":"PUBLIC-renderer","acknowledged":true
+                    })),
+                    Some("inspection-finish") => Reply::value(json!({
+                        "token":cfg["token"],"parentReservationId":cfg["owner"]["reservationId"],
+                        "rendererId":cfg["rendererId"],"acknowledged":true,"cleanupComplete":true
+                    })),
+                    other => panic!("unexpected health script {other:?}"),
+                }
+            }
+            "Target.getTargets" => {
+                assert!(lock_for_peer.exists(), "Target.getTargets ran without last-page lock");
+                let mut rows = vec![json!({"targetId":"PUBLIC-survivor","type":"page"})];
+                if !check_close.load(Ordering::SeqCst) {
+                    rows.insert(0, json!({"targetId":"HEALTH-PUBLIC","type":"page"}));
+                }
+                Reply::Result(json!({"targetInfos":rows}))
+            }
+            "Target.closeTarget" => {
+                assert!(lock_for_peer.exists(), "Target.closeTarget ran without last-page lock");
+                check_close.store(true, Ordering::SeqCst);
+                Reply::Result(json!({"success":true}))
+            }
+            other => panic!("unexpected health CDP call {other}"),
+        }
+    })
+    .await;
+    let endpoint = crate::browser_chrome::AttachmentEndpoint {
+        host: "127.0.0.1".into(),
+        port: 9222,
+        browser_ws_endpoint: "ws://127.0.0.1:9222/devtools/browser/PUBLIC".into(),
+    };
+    let executable = std::env::current_exe().unwrap();
+    let chrome = ChromeConnection::fixture(endpoint, cdp, None, None);
+    let result = TEST_CHROME
+        .scope(
+            std::cell::RefCell::new(Some(chrome)),
+            inspect(
+                &json!({"manualLoginProfileDir":home.path(),"chromePath":executable}),
+                &env,
+                home.path(),
+                Duration::from_secs(5),
+                &CancellationToken::new(),
+            ),
+        )
+        .await
+        .unwrap();
+    peer.await.unwrap();
+    assert_eq!(result["status"], "ready");
+    assert_eq!(result["cleanupComplete"], true);
+    assert!(closed.load(Ordering::SeqCst));
+    assert!(!lock_path.exists());
+}
+#[tokio::test]
+async fn health_inspect_refuses_mismatched_browser_pid() {
+    use tokio::net::TcpListener;
+    use tokio_tungstenite::{accept_async, tungstenite::Message};
+    let startup = tempfile::tempdir().unwrap();
+    crate::browser_chrome::TEST_STARTUP_LOCK
+        .scope(startup.path().join("startup.lock"), async {
+            let home = tempfile::tempdir().unwrap();
+            let profile_dir = home.path().join("PUBLIC-profile");
+            ProfileRegistry::open(&profile_dir).unwrap();
+            let env = Environment::from([
+                ("HOME".into(), home.path().to_string_lossy().into_owned()),
+                (
+                    "USERPROFILE".into(),
+                    home.path().to_string_lossy().into_owned(),
+                ),
+                (
+                    "ORACLE_HOME_DIR".into(),
+                    home.path().join(".oracle").to_string_lossy().into_owned(),
+                ),
+            ]);
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let endpoint = crate::browser_chrome::AttachmentEndpoint {
+                host: "127.0.0.1".into(),
+                port,
+                browser_ws_endpoint: format!(
+                    "ws://127.0.0.1:{port}/devtools/browser/PUBLIC-health"
+                ),
+            };
+            let current = crate::process::ProcessIdentity::current().unwrap();
+            let executable = std::fs::canonicalize(std::env::current_exe().unwrap()).unwrap();
+            let identity = |path: &Path, directory| {
+                crate::native_fs::NativeEntry::open(path, directory)
+                    .unwrap()
+                    .identity
+            };
+            std::fs::write(
+                profile_dir.join("DevToolsActivePort"),
+                format!("{port}\n/devtools/browser/PUBLIC-health\n"),
+            )
+            .unwrap();
+            crate::storage::atomic_json(
+                &profile_dir.join("oracle-chrome-native.json"),
+                &json!({
+                    "version":1,
+                    "processIdentity":current,
+                    "profileIdentity":identity(&profile_dir, true),
+                    "executable":executable,
+                    "executableIdentity":identity(&executable, false),
+                    "headless":false,
+                    "endpoint":endpoint
+                }),
+            )
+            .unwrap();
+            crate::storage::atomic_json(
+                &profile_dir.join("oracle-window-keeper.json"),
+                &json!({"version":1,"chrome":current,"keeper":current}),
+            )
+            .unwrap();
+            let other_pid = if std::process::id() == 1 { 2 } else { 1 };
+            let peer = tokio::spawn(async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut socket = accept_async(stream).await.unwrap();
+                while let Some(Ok(Message::Text(frame))) = socket.next().await {
+                    let request: Value = serde_json::from_str(&frame).unwrap();
+                    let result = match request["method"].as_str().unwrap() {
+                        "SystemInfo.getProcessInfo" => {
+                            json!({"processInfo":[{"type":"browser","id":other_pid}]})
+                        }
+                        other => panic!("unexpected health verification call {other}"),
+                    };
+                    if socket
+                        .send(Message::Text(
+                            json!({"id":request["id"],"result":result})
+                                .to_string()
+                                .into(),
+                        ))
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            });
+            let result = inspect(
+                &json!({"manualLoginProfileDir":profile_dir,"chromePath":executable}),
+                &env,
+                home.path(),
+                Duration::from_secs(5),
+                &CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+            peer.await.unwrap();
+            assert_eq!(result["status"], "controls_broken");
+            assert_eq!(result["reason"], "browser_identity_unverified");
+        })
+        .await;
+}
