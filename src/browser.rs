@@ -29,9 +29,12 @@ pub fn stable_conversation_id(id: &str) -> bool {
     !id.is_empty() && id.len() <= 256 && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
 }
 pub fn provider_url(raw: &str) -> Option<reqwest::Url> {
+    https_provider_url(raw, &["chatgpt.com", "chat.openai.com"])
+}
+pub(crate) fn https_provider_url(raw: &str, hosts: &[&str]) -> Option<reqwest::Url> {
     let url = reqwest::Url::parse(raw).ok()?;
     if url.scheme() != "https"
-        || !matches!(url.host_str(), Some("chatgpt.com" | "chat.openai.com"))
+        || !url.host_str().is_some_and(|host| hosts.contains(&host))
         || url.port_or_known_default() != Some(443)
         || !url.username().is_empty()
         || url.password().is_some()

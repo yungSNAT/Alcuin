@@ -10,11 +10,12 @@
   "license": "Apache-2.0 AND MIT",
   "server": {
     "type": "binary",
-    "entry_point": "server/linux-x64/alcuin-mcp",
+    "entry_point": "server/alcuin-mcp",
     "mcp_config": {
-      "command": "${__dirname}/server/linux-x64/alcuin-mcp",
+      "command": "${__dirname}/server/alcuin-mcp",
       "args": [],
       "platform_overrides": {
+        "darwin": { "command": "${__dirname}/server/alcuin-mcp" },
         "win32": { "command": "${__dirname}/server/win32-x64/alcuin-mcp.exe" }
       }
     }
@@ -26,5 +27,5 @@
     { "name": "wait", "description": "Wait for a session to finish without polling." },
     { "name": "ground", "description": "Check a saved answer's citations and quotes against the files its session sent." }
   ],
-  "compatibility": { "platforms": ["win32", "linux"] }
+  "compatibility": { "platforms": ["win32", "linux", "darwin"] }
 }

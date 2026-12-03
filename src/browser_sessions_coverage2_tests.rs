@@ -149,6 +149,7 @@ fn harvest_summary_reports_explicit_mismatch_signals_and_missing_fields() {
         },
         tab,
         integrity,
+        cleanup_error: None,
     };
     set_status(&mut snapshot.integrity.status, "mismatch");
     assert!(snapshot.integrity.explicit_target);

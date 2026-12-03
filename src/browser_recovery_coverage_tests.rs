@@ -40,6 +40,7 @@ where
             let outcome = open_on_connection(
                 connection,
                 profile,
+                profiles.path(),
                 "PUBLIC-session",
                 URL,
                 &json!({}),
