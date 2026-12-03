@@ -3884,10 +3884,11 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn failed_sweep_mixed_journal_closes_only_failed_owned_pages() {
-        let (candidates, pages) = exercise_failed_sweep_journal(100).await;
+        let (candidates, pages, errors) = exercise_failed_sweep_journal(100).await;
 
         assert_eq!(candidates, [2, 2]);
         assert_eq!(pages, ["PUBLIC-user-page"]);
+        assert!(errors.is_empty(), "{errors:?}");
     }
 
     /// S6 measurement: `cargo test --lib failed_sweep_large_journal_timing -- --ignored --nocapture`.
@@ -3897,7 +3898,9 @@ pub(crate) mod tests {
         let _ = exercise_failed_sweep_journal(1_200).await;
     }
 
-    async fn exercise_failed_sweep_journal(record_count: usize) -> ([usize; 2], Vec<String>) {
+    async fn exercise_failed_sweep_journal(
+        record_count: usize,
+    ) -> ([usize; 2], Vec<String>, Vec<String>) {
         let home = tempfile::tempdir().unwrap();
         let store = SessionStore::new(home.path().join(".oracle"));
         let journal = TargetJournal::open(&store).unwrap();
@@ -4000,7 +4003,7 @@ pub(crate) mod tests {
                     }
                     "Target.attachToTarget" => json!({"sessionId":"PUBLIC-attachment"}),
                     "Runtime.evaluate" => {
-                        json!({"result":{"value":json!({"claimed":true,"own":true,"submission":null,"inspection":null})}})
+                        json!({"result":{"value":json!({"claimed":true,"own":true,"url":"https://chatgpt.com/","stopExists":false,"submission":null,"inspection":null})}})
                     }
                     "Target.closeTarget" => {
                         pages.retain(|id| *id != request["params"]["targetId"]);
@@ -4018,6 +4021,7 @@ pub(crate) mod tests {
             }
             pages
         });
+        let mut errors = vec![];
         let sweep = Instant::now();
         let closed = close_failed_targets(
             &store,
@@ -4025,7 +4029,7 @@ pub(crate) mod tests {
             &endpoint,
             None,
             Instant::now() + FAILED_SWEEP_BUDGET,
-            &mut vec![],
+            &mut errors,
         )
         .await
         .unwrap();
@@ -4041,7 +4045,7 @@ pub(crate) mod tests {
             &endpoint,
             Some(&parent),
             Instant::now() + FAILED_SWEEP_BUDGET,
-            &mut vec![],
+            &mut errors,
         )
         .await
         .unwrap();
@@ -4053,7 +4057,11 @@ pub(crate) mod tests {
         cdp.disconnect_and_wait(Duration::from_secs(1))
             .await
             .unwrap();
-        ([backstop.len(), scoped.len()], worker.await.unwrap())
+        (
+            [backstop.len(), scoped.len()],
+            worker.await.unwrap(),
+            errors,
+        )
     }
     /// Fake browser listing `pages`; it never answers attachment to a page named `*stall*`.
     async fn serve_pages<S>(
