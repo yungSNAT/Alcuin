@@ -74,6 +74,61 @@ fn assert_renderer_was_queried(peers: &[Browser; 2]) {
 }
 
 #[tokio::test]
+async fn live_records_a_detached_tab_without_retiring_it() {
+    let (target, peers) = scripted_target(|| Reply::value(json!({"loginButtonExists":true}))).await;
+    let home = tempfile::tempdir().unwrap();
+    let store = SessionStore::new(home.path());
+    let meta = store
+        .create(
+            json!({"prompt":"PUBLIC inspection","model":"gpt-6-pro"}),
+            home.path(),
+            None,
+        )
+        .unwrap();
+    let id = meta["id"].as_str().unwrap();
+    store
+        .update(id, |_| {
+            Ok(Some(json!({"mode":"browser","browser":{
+                "config":{"inputTimeoutMs":30000},
+                "runtime":{"chromeHost":target.endpoint.host,"chromePort":target.endpoint.port}
+            }})))
+        })
+        .unwrap();
+    let options = InspectionOptions {
+        reference: Some(TARGET_ID.into()),
+        ..Default::default()
+    };
+    let mut status = Vec::new();
+    let snapshot = live(
+        &store,
+        id,
+        &options,
+        &Environment::new(),
+        &CancellationToken::new(),
+        |line| status.push(line.to_owned()),
+    )
+    .await
+    .unwrap();
+
+    assert_renderer_was_queried(&peers);
+    assert_eq!(snapshot.tab["state"], "detached");
+    assert_eq!(snapshot.integrity.status, "unverified");
+    assert_eq!(status.len(), 1);
+    assert!(status[0].contains("state=detached"));
+    let saved = store.require(id).unwrap();
+    assert_eq!(saved["browser"]["harvest"]["targetId"], TARGET_ID);
+    assert_eq!(saved["browser"]["harvest"]["state"], "detached");
+    assert!(saved["browser"]["capturedAnswer"].is_null());
+    assert!(peers.iter().all(|peer| {
+        peer.trace
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|command| command["method"] != "Target.closeTarget")
+    }));
+}
+
+#[tokio::test]
 async fn inspect_preserves_the_renderer_exception_for_a_pinned_tab() {
     let (target, peers) =
         scripted_target(|| Reply::thrown("Error: PUBLIC-inspection-renderer-failure")).await;
