@@ -7,6 +7,7 @@ Scripts and agents that run `alcuin` can tell the outcome from its exit code. Er
 | 0 | Success |
 | 1 | An error, including an unknown option or a value it does not accept, a refused request, a run already going, a failed run, a run saved as `partial` and drift found by `docs check` |
 | 2 | `alcuin ground` could not check the session, for example because it does not exist |
+| 3 | A run with `--output-schema` saved an answer that does not match the schema ([Output schema](cli-reference.md#output-schema)) |
 | 130 | You pressed Ctrl-C before an answer was saved |
 
 `alcuin ground` exits 1 when it flags a citation or quote, as well as on an error ([Check an answer's evidence](sessions.md#check-an-answers-evidence)).

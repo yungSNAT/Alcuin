@@ -46,6 +46,7 @@ A bare argument is the prompt, as `-p` gives it.
 | `--http-timeout <ms\|s\|m\|h>` | HTTP client timeout for API requests (20 minutes by default) |
 | `--background`, `--no-background` | Use or skip the Responses API's background mode for API runs |
 | `--store` | Keep an API run's response at OpenAI for at least 30 days, so `--followup` can continue it. A follow-up is kept too, as is an Azure OpenAI background run (Azure requires it; `--no-background` avoids it); other API runs are not |
+| `--output-schema <file>` | Check the answer against a JSON Schema file ([Output schema](#output-schema)) |
 | `--heartbeat <seconds>` | Print a progress line this often (30 by default; 0 turns it off) |
 | `--zombie-timeout <ms\|s\|m\|h>` | Age after which `alcuin status` treats a running session as stale (60 minutes by default) |
 | `--zombie-last-activity` | Measure that age from the last log activity rather than the start |
@@ -55,6 +56,15 @@ A bare argument is the prompt, as `-p` gives it.
 | `--perf-trace` | Write a timing trace as JSON (or set `ORACLE_PERF_TRACE`) |
 | `--perf-trace-path <path>` | Write that trace to this path |
 | `--debug-help` | Show the advanced and debug options and exit |
+
+## Output schema
+
+`--output-schema <file>` asks for an answer in a shape you define, and checks that it has it. The file holds a JSON Schema. Alcuin reads it before sending anything and refuses an unreadable file, invalid JSON or a keyword it cannot check. It supports `type`, `enum`, `const`, `properties`, `required`, `additionalProperties` (`true` or `false`), `items`, `anyOf`, `minimum`, `maximum`, `minLength`, `maxLength`, `minItems` and `maxItems`, and ignores `$schema`, `title`, `description`, `default`, `examples` and `$comment`.
+
+- An API run sends the schema to the provider as the response format, without `strict`. A browser run has no such parameter, so Alcuin adds the schema to the prompt and nothing enforces it there.
+- When the run ends, Alcuin parses the saved answer as JSON (one surrounding code fence is allowed) and checks it against the schema on every route. The session records `outputSchema`: the SHA-256 of the schema's compact JSON, `valid` and up to 10 `errors`.
+- An answer that does not match exits 3 and says why on stderr. The answer stays in the session (`alcuin session <id> --render`), and a streamed API answer has already been printed by then.
+- The check runs when the run ends, so the run must wait: with `--no-wait`, or a Pro API run that detaches by default and has no `--wait`, the flag is refused.
 
 ## Output
 

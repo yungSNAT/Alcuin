@@ -131,6 +131,10 @@
             "type": "integer",
             "minimum": 1
           },
+          "outputSchema": {
+            "description": "A JSON Schema, as JSON text, that the answer must match. API runs send it to the provider; browser runs add it to the prompt. The saved answer is then checked locally, and a mismatch returns an error with the reasons instead of the answer. Supports type, enum, const, properties, required, additionalProperties (true or false), items, anyOf, minimum, maximum, minLength, maxLength, minItems and maxItems; other keywords are refused. Needs a run that waits, so it cannot be combined with waitForCompletion:false.",
+            "type": "string"
+          },
           "waitForCompletion": {
             "description": "When false, start the Alcuin run in a detached worker and return its sessionId immediately. Use the wait tool to block for completion without agent-side polling. Defaults to true for compatibility.",
             "type": "boolean"
@@ -183,6 +187,24 @@
           },
           "dryRun": {
             "type": "boolean"
+          },
+          "outputSchema": {
+            "type": "object",
+            "description": "Present when the run had an outputSchema: the SHA-256 of the schema's compact JSON, whether the saved answer matched, and up to 10 reasons when it did not.",
+            "properties": {
+              "sha256": {
+                "type": "string"
+              },
+              "valid": {
+                "type": "boolean"
+              },
+              "errors": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              }
+            }
           },
           "resolved": {
             "type": "object",

@@ -1,0 +1,499 @@
+//! `--output-schema`: a JSON Schema subset the saved answer is checked against.
+use crate::{artifacts::sha256, sessions::SessionStore};
+use anyhow::{Context, Result, bail, ensure};
+use serde_json::{Value, json};
+use std::path::Path;
+
+/// Exit code of a run whose answer does not match its schema.
+pub const MISMATCH_EXIT: i32 = 3;
+/// Keywords checked locally; any other keyword is refused rather than silently ignored.
+const KEYWORDS: &[&str] = &[
+    "type",
+    "enum",
+    "const",
+    "properties",
+    "required",
+    "additionalProperties",
+    "items",
+    "anyOf",
+    "minimum",
+    "maximum",
+    "minLength",
+    "maxLength",
+    "minItems",
+    "maxItems",
+];
+const NOTES: &[&str] = &[
+    "$schema",
+    "title",
+    "description",
+    "default",
+    "examples",
+    "$comment",
+];
+
+/// Reads and checks a schema file.
+pub fn load(path: &Path) -> Result<Value> {
+    let text = std::fs::read_to_string(path)
+        .with_context(|| format!("Cannot read the output schema {}", path.display()))?;
+    parse(&text).with_context(|| format!("Output schema {}", path.display()))
+}
+/// Parses schema text, refusing anything the local check cannot enforce.
+pub fn parse(text: &str) -> Result<Value> {
+    let schema: Value =
+        serde_json::from_str(text).context("The output schema is not valid JSON")?;
+    ensure!(
+        schema.is_object(),
+        "The output schema must be a JSON object."
+    );
+    supported(&schema, "schema")?;
+    Ok(schema)
+}
+fn supported(schema: &Value, at: &str) -> Result<()> {
+    let Some(object) = schema.as_object() else {
+        bail!("{at}: a schema must be an object");
+    };
+    for (key, value) in object {
+        if NOTES.contains(&key.as_str()) {
+            continue;
+        }
+        ensure!(
+            KEYWORDS.contains(&key.as_str()),
+            "{at}: keyword '{key}' is not supported (supported: {})",
+            KEYWORDS.join(", ")
+        );
+        match key.as_str() {
+            "type" => ensure!(
+                value.is_string()
+                    || value
+                        .as_array()
+                        .is_some_and(|v| v.iter().all(Value::is_string)),
+                "{at}.type must be a type name or an array of them"
+            ),
+            "required" => ensure!(
+                value
+                    .as_array()
+                    .is_some_and(|v| v.iter().all(Value::is_string)),
+                "{at}.required must be an array of strings"
+            ),
+            "additionalProperties" => {
+                ensure!(
+                    value.is_boolean(),
+                    "{at}.additionalProperties must be true or false"
+                );
+            }
+            "properties" => {
+                let properties = value
+                    .as_object()
+                    .with_context(|| format!("{at}.properties must be an object"))?;
+                for (name, child) in properties {
+                    supported(child, &format!("{at}.properties.{name}"))?;
+                }
+            }
+            "anyOf" => {
+                let options = value
+                    .as_array()
+                    .with_context(|| format!("{at}.anyOf must be an array"))?;
+                for (index, child) in options.iter().enumerate() {
+                    supported(child, &format!("{at}.anyOf[{index}]"))?;
+                }
+            }
+            "items" => supported(value, &format!("{at}.items"))?,
+            _ => {}
+        }
+    }
+    Ok(())
+}
+/// The instruction a browser run appends to its prompt, which has no native schema parameter.
+pub fn prompt_suffix(schema: &Value) -> String {
+    format!(
+        "Reply with only a JSON value that conforms to this JSON Schema, and no other text:\n{schema}"
+    )
+}
+fn is_type(value: &Value, name: &str) -> bool {
+    match name {
+        "object" => value.is_object(),
+        "array" => value.is_array(),
+        "string" => value.is_string(),
+        "number" => value.is_number(),
+        "integer" => value.as_f64().is_some_and(|n| n.fract() == 0.0),
+        "boolean" => value.is_boolean(),
+        "null" => value.is_null(),
+        _ => false,
+    }
+}
+fn plural(count: u64) -> String {
+    format!("{count} item{}", if count == 1 { "" } else { "s" })
+}
+fn check(value: &Value, schema: &Value, at: &str, errors: &mut Vec<String>) {
+    if let Some(types) = schema.get("type") {
+        let names: Vec<&str> = match types {
+            Value::String(name) => vec![name.as_str()],
+            other => other
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .collect(),
+        };
+        if !names.iter().any(|name| is_type(value, name)) {
+            errors.push(format!("{at}: expected {}", names.join(" or ")));
+            return;
+        }
+    }
+    if let Some(allowed) = schema["enum"].as_array()
+        && !allowed.contains(value)
+    {
+        errors.push(format!("{at}: not one of the allowed values"));
+    }
+    if let Some(expected) = schema.get("const")
+        && expected != value
+    {
+        errors.push(format!("{at}: must equal the required constant"));
+    }
+    if let Some(options) = schema["anyOf"].as_array()
+        && !options.iter().any(|option| {
+            let mut inner = vec![];
+            check(value, option, at, &mut inner);
+            inner.is_empty()
+        })
+    {
+        errors.push(format!("{at}: matches none of the anyOf options"));
+    }
+    if let Some(number) = value.as_f64() {
+        if schema["minimum"].as_f64().is_some_and(|min| number < min) {
+            errors.push(format!("{at}: below the minimum {}", schema["minimum"]));
+        }
+        if schema["maximum"].as_f64().is_some_and(|max| number > max) {
+            errors.push(format!("{at}: above the maximum {}", schema["maximum"]));
+        }
+    }
+    if let Some(text) = value.as_str() {
+        let length = text.chars().count() as u64;
+        if let Some(min) = schema["minLength"].as_u64().filter(|min| length < *min) {
+            errors.push(format!("{at}: shorter than {min}"));
+        }
+        if let Some(max) = schema["maxLength"].as_u64().filter(|max| length > *max) {
+            errors.push(format!("{at}: longer than {max}"));
+        }
+    }
+    if let Some(object) = value.as_object() {
+        for key in schema["required"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+        {
+            if !object.contains_key(key) {
+                errors.push(format!("{at}.{key}: required property is missing"));
+            }
+        }
+        for (key, child) in object {
+            match schema["properties"].get(key) {
+                Some(child_schema) => check(child, child_schema, &format!("{at}.{key}"), errors),
+                None if schema["additionalProperties"] == false => {
+                    errors.push(format!("{at}.{key}: property is not allowed"));
+                }
+                None => {}
+            }
+        }
+    }
+    if let Some(items) = value.as_array() {
+        let count = items.len() as u64;
+        if let Some(min) = schema["minItems"].as_u64().filter(|min| count < *min) {
+            errors.push(format!("{at}: fewer than {}", plural(min)));
+        }
+        if let Some(max) = schema["maxItems"].as_u64().filter(|max| count > *max) {
+            errors.push(format!("{at}: more than {}", plural(max)));
+        }
+        if schema.get("items").is_some() {
+            for (index, item) in items.iter().enumerate() {
+                check(item, &schema["items"], &format!("{at}[{index}]"), errors);
+            }
+        }
+    }
+}
+/// The answer without one surrounding code fence, which a chat model often adds.
+fn unfenced(answer: &str) -> &str {
+    let text = answer.trim();
+    text.strip_prefix("```")
+        .and_then(|rest| rest.strip_suffix("```"))
+        .map_or(text, |body| {
+            body.split_once('\n').map_or(body, |(_, rest)| rest)
+        })
+        .trim()
+}
+/// Checks an answer against a schema: `{sha256, valid, errors}`, at most 10 errors.
+pub fn report(schema: &Value, answer: &str) -> Value {
+    let mut errors = vec![];
+    match serde_json::from_str::<Value>(unfenced(answer)) {
+        Ok(value) => check(&value, schema, "$", &mut errors),
+        Err(error) => errors.push(format!("the answer is not valid JSON: {error}")),
+    }
+    errors.truncate(10);
+    json!({"sha256":sha256(schema.to_string().as_bytes()),"valid":errors.is_empty(),"errors":errors})
+}
+/// Checks a completed session's saved answer against its run's schema and records the result.
+/// `None` when the run had no schema or has not completed.
+pub fn check_session(store: &SessionStore, id: &str) -> Result<Option<Value>> {
+    let meta = store.require(id)?;
+    let schema = &meta["options"]["outputSchema"];
+    if schema.is_null() || meta["status"] != "completed" {
+        return Ok(None);
+    }
+    let answer = String::from_utf8(crate::browser_runner::captured(store, id)?)
+        .context("Saved answer is not UTF-8")?;
+    let result = report(schema, &answer);
+    store.update(id, |_| Ok(Some(json!({"outputSchema":result}))))?;
+    Ok(Some(result))
+}
+/// The one-line failure for a result that is not valid.
+pub fn mismatch(result: &Value) -> String {
+    let errors: Vec<&str> = result["errors"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
+    format!(
+        "Answer does not match the output schema: {}",
+        errors.join("; ")
+    )
+}
+/// The exit code of a waited run that had a schema: 0, or `MISMATCH_EXIT` with the reason on stderr.
+pub fn finish(store: &SessionStore, id: &str) -> Result<i32> {
+    match check_session(store, id)? {
+        Some(result) if result["valid"] == false => {
+            eprintln!("\u{2716} {} (session {id})", mismatch(&result));
+            Ok(MISMATCH_EXIT)
+        }
+        _ => Ok(0),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::artifacts::{capture, sha256};
+    use tokio_util::sync::CancellationToken;
+
+    fn schema() -> Value {
+        parse(
+            r#"{"$schema":"x","title":"t","type":"object","required":["name","tags"],"additionalProperties":false,
+            "properties":{"name":{"type":"string","minLength":2,"maxLength":5},
+            "age":{"type":["integer","null"],"minimum":0,"maximum":150},
+            "kind":{"enum":["a","b"]},"fixed":{"const":7},
+            "tags":{"type":"array","minItems":1,"maxItems":2,"items":{"type":"string"}},
+            "either":{"anyOf":[{"type":"string"},{"type":"boolean"}]}}}"#,
+        )
+        .unwrap()
+    }
+    fn errors(answer: &str) -> Vec<String> {
+        report(&schema(), answer)["errors"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| e.as_str().unwrap().to_owned())
+            .collect()
+    }
+    #[test]
+    fn a_conforming_answer_is_valid_and_carries_the_schema_hash() {
+        let result = report(
+            &schema(),
+            r#"{"name":"ab","age":null,"kind":"a","fixed":7,"tags":["x"],"either":true}"#,
+        );
+        assert_eq!(result["valid"], true, "{result}");
+        assert_eq!(result["errors"], json!([]));
+        assert_eq!(result["sha256"], sha256(schema().to_string().as_bytes()));
+    }
+    #[test]
+    fn every_supported_keyword_reports_its_violation_at_its_path() {
+        let cases = [
+            (r#"{"tags":["x"]}"#, "$.name: required property is missing"),
+            (r#"{"name":"a","tags":["x"]}"#, "$.name: shorter than 2"),
+            (r#"{"name":"abcdef","tags":["x"]}"#, "$.name: longer than 5"),
+            (
+                r#"{"name":"ab","tags":["x"],"age":1.5}"#,
+                "$.age: expected integer or null",
+            ),
+            (
+                r#"{"name":"ab","tags":["x"],"age":-1}"#,
+                "$.age: below the minimum 0",
+            ),
+            (
+                r#"{"name":"ab","tags":["x"],"age":151}"#,
+                "$.age: above the maximum 150",
+            ),
+            (
+                r#"{"name":"ab","tags":["x"],"kind":"c"}"#,
+                "$.kind: not one of the allowed values",
+            ),
+            (
+                r#"{"name":"ab","tags":["x"],"fixed":8}"#,
+                "$.fixed: must equal the required constant",
+            ),
+            (r#"{"name":"ab","tags":[]}"#, "$.tags: fewer than 1 item"),
+            (
+                r#"{"name":"ab","tags":["x","y","z"]}"#,
+                "$.tags: more than 2 items",
+            ),
+            (r#"{"name":"ab","tags":[1]}"#, "$.tags[0]: expected string"),
+            (
+                r#"{"name":"ab","tags":["x"],"either":1}"#,
+                "$.either: matches none of the anyOf options",
+            ),
+            (
+                r#"{"name":"ab","tags":["x"],"extra":1}"#,
+                "$.extra: property is not allowed",
+            ),
+            (r#"[]"#, "$: expected object"),
+        ];
+        for (answer, expected) in cases {
+            assert_eq!(errors(answer), [expected], "{answer}");
+        }
+    }
+    #[test]
+    fn an_answer_is_read_through_one_code_fence_and_must_be_json() {
+        let fenced = "```json\n{\"name\":\"ab\",\"tags\":[\"x\"]}\n```";
+        assert_eq!(report(&schema(), fenced)["valid"], true);
+        let bare = "```{\"name\":\"ab\",\"tags\":[\"x\"]}```";
+        assert_eq!(report(&schema(), bare)["valid"], true);
+        let prose = errors("Here is the JSON you asked for.");
+        assert!(
+            prose[0].starts_with("the answer is not valid JSON"),
+            "{prose:?}"
+        );
+    }
+    #[test]
+    fn at_most_ten_errors_are_kept() {
+        let schema = parse(r#"{"type":"array","items":{"type":"string"}}"#).unwrap();
+        let result = report(&schema, "[1,2,3,4,5,6,7,8,9,10,11,12]");
+        assert_eq!(result["errors"].as_array().unwrap().len(), 10);
+    }
+    #[test]
+    fn a_schema_the_local_check_cannot_enforce_is_refused() {
+        for (text, reason) in [
+            ("nope", "not valid JSON"),
+            ("[]", "must be a JSON object"),
+            (r##"{"$ref":"#/x"}"##, "keyword '$ref' is not supported"),
+            (
+                r#"{"properties":{"a":{"pattern":"x"}}}"#,
+                "schema.properties.a: keyword 'pattern'",
+            ),
+            (r#"{"items":{"oneOf":[]}}"#, "schema.items: keyword 'oneOf'"),
+            (
+                r#"{"anyOf":[{"format":"x"}]}"#,
+                "schema.anyOf[0]: keyword 'format'",
+            ),
+            (
+                r#"{"properties":[]}"#,
+                "schema.properties must be an object",
+            ),
+            (r#"{"anyOf":{}}"#, "schema.anyOf must be an array"),
+            (
+                r#"{"additionalProperties":{}}"#,
+                "schema.additionalProperties must be true or false",
+            ),
+            (
+                r#"{"required":"a"}"#,
+                "schema.required must be an array of strings",
+            ),
+            (
+                r#"{"type":3}"#,
+                "schema.type must be a type name or an array of them",
+            ),
+            (r#"{"items":3}"#, "schema.items: a schema must be an object"),
+        ] {
+            let error = parse(text).unwrap_err().to_string();
+            assert!(error.contains(reason), "{text}: {error}");
+        }
+    }
+    #[test]
+    fn a_schema_file_is_read_relative_to_the_path_given() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.json");
+        std::fs::write(&path, r#"{ "type" : "string" }"#).unwrap();
+        assert_eq!(load(&path).unwrap(), json!({"type":"string"}));
+        let error = load(&dir.path().join("missing.json"))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.starts_with("Cannot read the output schema"),
+            "{error}"
+        );
+        std::fs::write(&path, "{").unwrap();
+        let error = format!("{:#}", load(&path).unwrap_err());
+        assert!(error.contains("not valid JSON"), "{error}");
+    }
+    #[test]
+    fn a_browser_prompt_names_the_schema() {
+        let suffix = prompt_suffix(&json!({"type":"string"}));
+        assert!(suffix.contains("JSON Schema") && suffix.contains(r#"{"type":"string"}"#));
+    }
+    fn session(store: &SessionStore, dir: &Path, options: Value, answer: Option<&str>) -> String {
+        let id = store.create(options, dir, None).unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        if let Some(answer) = answer {
+            let receipt = capture(
+                store,
+                &id,
+                "captured-answer-1.md",
+                answer.as_bytes(),
+                &CancellationToken::new(),
+            )
+            .unwrap();
+            store
+                .update(&id, |_| {
+                    Ok(Some(json!({"status":"completed","capturedAnswer":receipt})))
+                })
+                .unwrap();
+        }
+        id
+    }
+    #[test]
+    fn a_completed_session_records_the_schema_hash_and_result() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(dir.path().join("store"));
+        let options = json!({"prompt":"PUBLIC","outputSchema":{"type":"object"}});
+        let good = session(&store, dir.path(), options.clone(), Some(r#"{"a":1}"#));
+        let result = check_session(&store, &good).unwrap().unwrap();
+        assert_eq!(result["valid"], true);
+        let saved = store.require(&good).unwrap();
+        assert_eq!(saved["outputSchema"], result);
+        assert_eq!(
+            saved["outputSchema"]["sha256"],
+            sha256(br#"{"type":"object"}"#)
+        );
+        assert_eq!(finish(&store, &good).unwrap(), 0);
+
+        let options = json!({"prompt":"PUBLIC two","outputSchema":{"type":"object"}});
+        let bad = session(&store, dir.path(), options, Some("[1]"));
+        assert_eq!(finish(&store, &bad).unwrap(), MISMATCH_EXIT);
+        let saved = store.require(&bad).unwrap();
+        assert_eq!(saved["outputSchema"]["valid"], false);
+        assert_eq!(
+            mismatch(&saved["outputSchema"]),
+            "Answer does not match the output schema: $: expected object"
+        );
+    }
+    #[test]
+    fn a_run_without_a_schema_or_an_answer_is_not_checked() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(dir.path().join("store"));
+        let plain = session(&store, dir.path(), json!({"prompt":"PUBLIC"}), Some("x"));
+        assert_eq!(check_session(&store, &plain).unwrap(), None);
+        let options = json!({"prompt":"PUBLIC two","outputSchema":{"type":"object"}});
+        let pending = session(&store, dir.path(), options, None);
+        assert_eq!(check_session(&store, &pending).unwrap(), None);
+        assert_eq!(finish(&store, &pending).unwrap(), 0);
+        assert!(
+            store
+                .require(&pending)
+                .unwrap()
+                .get("outputSchema")
+                .is_none()
+        );
+    }
+}

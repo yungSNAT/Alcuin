@@ -66,6 +66,7 @@ pub mod mcp;
 pub mod native_fs;
 mod native_reply;
 pub mod notify;
+pub mod output_schema;
 pub mod perf;
 pub mod policy;
 pub mod process;

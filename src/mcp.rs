@@ -362,6 +362,13 @@ impl AlcuinMcp {
             }
         }
         self.confine_files(&input)?;
+        if let Some(text) = input["outputSchema"].as_str() {
+            anyhow::ensure!(
+                input["waitForCompletion"] != false,
+                "outputSchema needs a run that waits for its answer: leave waitForCompletion unset."
+            );
+            input["outputSchema"] = crate::output_schema::parse(text)?;
+        }
         let config = self.configured()?;
         input["waitPreference"] = json!(input["waitForCompletion"] != false);
         let request = execution::resolve_mcp(&input, &config, &self.env, &self.cwd)?;
@@ -534,11 +541,24 @@ impl AlcuinMcp {
                 "Session {id} failed: {error}"
             ))]));
         }
+        let schema_check = crate::output_schema::check_session(&self.store, id)?;
+        if let Some(result) = schema_check
+            .as_ref()
+            .filter(|result| result["valid"] == false)
+        {
+            return Ok(CallToolResult::error(vec![ContentBlock::text(format!(
+                "Session {id}: {}",
+                crate::output_schema::mismatch(result)
+            ))]));
+        }
         let output = saved_answer(&self.store, id, &meta)?;
         let log = log_tail(&self.store.log(id)?, 4000);
         let mut structured =
             json!({"sessionId":id,"status":meta["status"],"output":output,"log":log});
         add_summaries(&mut structured, &meta);
+        if let Some(result) = schema_check {
+            structured["outputSchema"] = result;
+        }
         let mut response = tool_result(
             format!(
                 "Session {id} ({})\n{}",

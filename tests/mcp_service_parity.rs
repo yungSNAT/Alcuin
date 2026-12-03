@@ -1203,3 +1203,77 @@ async fn file_inputs_outside_the_working_directory_are_refused_unless_opted_in()
         "{external}"
     );
 }
+
+fn api_reply(answer: &str) -> String {
+    json!({"id":"resp_PUBLIC","status":"completed","output_text":[answer],"reasoning":{"mode":"pro"}}).to_string()
+}
+const NAME_SCHEMA: &str =
+    r#"{"type":"object","required":["name"],"properties":{"name":{"type":"string"}}}"#;
+
+#[tokio::test]
+async fn a_consult_with_an_output_schema_sends_it_and_records_the_check() {
+    let home = tempfile::tempdir().unwrap();
+    let (endpoint, seen) = stub(vec![(200, api_reply(r#"{"name":"PUBLIC"}"#))]);
+    let result = server(home.path(), azure(&endpoint))
+        .invoke(
+            "consult",
+            json!({"prompt":PROMPT,"engine":"api","outputSchema":NAME_SCHEMA}),
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_ne!(result.is_error, Some(true), "{}", text(&result));
+    let structured = result.structured_content.unwrap();
+    assert_eq!(structured["output"], r#"{"name":"PUBLIC"}"#);
+    assert_eq!(structured["outputSchema"]["valid"], true, "{structured}");
+    let sent = seen.lock().unwrap()[0].clone();
+    let body: Value = serde_json::from_str(sent.split_once("\r\n\r\n").unwrap().1).unwrap();
+    assert_eq!(body["text"]["format"]["type"], "json_schema", "{body}");
+    assert_eq!(
+        body["text"]["format"]["schema"]["required"],
+        json!(["name"])
+    );
+}
+#[tokio::test]
+async fn a_consult_whose_answer_misses_its_schema_withholds_the_answer() {
+    let home = tempfile::tempdir().unwrap();
+    let (endpoint, _) = stub(vec![(200, api_reply(r#"{"other":1}"#))]);
+    let result = server(home.path(), azure(&endpoint))
+        .invoke(
+            "consult",
+            json!({"prompt":PROMPT,"engine":"api","outputSchema":NAME_SCHEMA}),
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(result.is_error, Some(true));
+    let reply = text(&result);
+    assert!(
+        reply.contains("does not match the output schema: $.name: required property is missing"),
+        "{reply}"
+    );
+    assert!(!reply.contains("other"), "{reply}");
+}
+#[tokio::test]
+async fn an_unusable_output_schema_is_refused_before_anything_is_sent() {
+    let home = tempfile::tempdir().unwrap();
+    let (endpoint, seen) = stub(vec![]);
+    let server = server(home.path(), azure(&endpoint));
+    for (schema, wait, reason) in [
+        ("{", true, "not valid JSON"),
+        (r##"{"$ref":"#"}"##, true, "keyword '$ref' is not supported"),
+        (NAME_SCHEMA, false, "needs a run that waits"),
+    ] {
+        let error = call(
+            &server,
+            "consult",
+            json!({"prompt":PROMPT,"engine":"api","outputSchema":schema,"waitForCompletion":wait}),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains(reason), "{error}");
+    }
+    assert!(seen.lock().unwrap().is_empty());
+    assert!(!home.path().join("sessions").exists());
+}

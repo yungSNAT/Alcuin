@@ -17,6 +17,7 @@ const SAVED_OPTIONS: &[&str] = &[
     "models",
     "previousResponseId",
     "store",
+    "outputSchema",
     "browserResumeConversationUrl",
     "effectiveModelId",
     "modelOverrides",

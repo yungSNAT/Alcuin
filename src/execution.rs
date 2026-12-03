@@ -275,6 +275,22 @@ fn resolve_origin(
     } else {
         prompt.into()
     };
+    // A browser has no schema parameter, so the prompt carries it; an API run sends it natively.
+    let prompt = match input
+        .get("outputSchema")
+        .filter(|schema| schema.is_object())
+    {
+        // A restart resolves the saved prompt, which already carries it.
+        Some(schema) if engine == "browser" => {
+            let suffix = crate::output_schema::prompt_suffix(schema);
+            if prompt.ends_with(&suffix) {
+                prompt
+            } else {
+                format!("{prompt}\n\n{suffix}")
+            }
+        }
+        _ => prompt,
+    };
     let file_inputs = input["files"]
         .as_array()
         .cloned()
@@ -368,6 +384,7 @@ fn resolve_origin(
         "followupSessionId",
         "followupModel",
         "store",
+        "outputSchema",
         "browserResumeConversationUrl",
         "generateImage",
         "outputPath",

@@ -339,6 +339,13 @@ pub fn build_request(
     if let Some(max) = options.get("maxOutput") {
         body["max_output_tokens"] = max.clone();
     }
+    if let Some(schema) = options
+        .get("outputSchema")
+        .filter(|schema| schema.is_object())
+    {
+        body["text"] =
+            json!({"format":{"type":"json_schema","name":"alcuin_output","schema":schema}});
+    }
     let background = options["background"].as_bool().unwrap_or(true);
     if background {
         body["background"] = json!(true);
@@ -1056,6 +1063,9 @@ pub fn chat_request(body: &Value) -> Result<Value> {
     }
     if let Some(effort) = body["reasoning"].get("effort") {
         request["reasoning_effort"] = effort.clone();
+    }
+    if let Some(format) = body["text"].get("format") {
+        request["response_format"] = json!({"type":"json_schema","json_schema":{"name":format["name"],"schema":format["schema"]}});
     }
     Ok(request)
 }

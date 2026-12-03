@@ -212,3 +212,21 @@ fn browser_config_normalises_like_the_reference_resolver() {
         );
     }
 }
+
+#[test]
+fn a_browser_run_carries_its_output_schema_in_the_prompt_once() {
+    let home = tempfile::tempdir().unwrap();
+    let env = Environment::new();
+    let schema = json!({"type":"object"});
+    let resolve = |engine: &str, prompt: &str| {
+        let input = json!({"engine":engine,"prompt":prompt,"outputSchema":schema});
+        let request = alcuin::execution::resolve(&input, &json!({}), &env, home.path()).unwrap();
+        request.options["prompt"].as_str().unwrap().to_owned()
+    };
+    let suffix = alcuin::output_schema::prompt_suffix(&schema);
+    let browser = resolve("browser", "PUBLIC prompt");
+    assert_eq!(browser, format!("PUBLIC prompt\n\n{suffix}"));
+    // A restart resolves the saved prompt again.
+    assert_eq!(resolve("browser", &browser), browser);
+    assert_eq!(resolve("api", "PUBLIC prompt"), "PUBLIC prompt");
+}

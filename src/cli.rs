@@ -1312,6 +1312,10 @@ async fn root_command(
         }
         wait = true;
     }
+    anyhow::ensure!(
+        wait || request.options.get("outputSchema").is_none(),
+        "--output-schema needs a run that waits for its answer: remove --no-wait or add --wait."
+    );
     request.options["waitPreference"] = json!(wait);
     let (session, route) = if let Some(connection) = &remote {
         (
@@ -1344,7 +1348,12 @@ async fn root_command(
     let result =
         crate::cli_execution::run(store, id, &request, wait, env, route, remote, &cancel).await;
     signal.abort();
-    result
+    match result {
+        Ok(0) if request.options.get("outputSchema").is_some() => {
+            crate::output_schema::finish(store, id)
+        }
+        result => result,
+    }
 }
 /// The root command's file inputs, without duplicates; it reports the duplicates it drops.
 fn file_inputs(matches: &ArgMatches, cwd: &Path) -> Vec<String> {
@@ -1523,6 +1532,9 @@ fn root_input(
     }
     if flag(matches, "store") {
         input["store"] = json!(true);
+    }
+    if let Some(path) = text(matches, "output-schema") {
+        input["outputSchema"] = crate::output_schema::load(&prompts::absolute(cwd, path))?;
     }
     if flag(matches, "browser-inline-files") {
         input["browserAttachments"] = json!("never");
@@ -2137,6 +2149,7 @@ const ROOT_RUN_FLAGS: &[&str] = &[
     "background",
     "no-background",
     "store",
+    "output-schema",
     "http-timeout",
     "preview",
     "dry-run",
