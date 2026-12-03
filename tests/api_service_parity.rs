@@ -198,6 +198,20 @@ async fn a_response_the_api_no_longer_holds_ends_the_run_without_resending() {
         assert_eq!(meta["status"], "error");
         assert_eq!(meta["response"]["responseId"], "resp_public");
     }
+    // Any other refusal keeps its own message.
+    let refused = ProviderError {
+        reason: FailureReason::ApiError,
+        message: "PUBLIC refused".into(),
+        request_id: None,
+        status: Some(400),
+    };
+    let (result, _, _) = run(
+        json!({}),
+        Some(Ok(json!({"id":"resp_public","status":"queued"}))),
+        vec![Err(refused.into()), Ok(answer())],
+    )
+    .await;
+    assert_eq!(result.unwrap_err().to_string(), "PUBLIC refused");
 }
 
 #[tokio::test(start_paused = true)]
