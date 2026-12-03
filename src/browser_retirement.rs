@@ -3881,10 +3881,23 @@ pub(crate) mod tests {
         assert_eq!(parent["status"], "completed");
         assert!(parent["failedTabCleanupWarning"].is_null());
     }
-    /// S6 measurement: `cargo test --lib failed_sweep_large_journal_timing -- --ignored --nocapture`.
+
+    /// S6 measurement: `ALCUIN_SWEEP_RECORDS=1200 cargo test --lib failed_sweep_mixed_journal -- --nocapture`.
     #[tokio::test]
-    #[ignore = "timing measurement"]
-    async fn failed_sweep_large_journal_timing() {
+    async fn failed_sweep_mixed_journal_closes_only_failed_owned_pages() {
+        let records = std::env::var("ALCUIN_SWEEP_RECORDS").map_or(100, |n| n.parse().unwrap());
+        let (candidates, pages, errors) = exercise_failed_sweep_journal(records).await;
+
+        // One failed owned record in each hundred, plus the template's.
+        let failed = records / 100 + 1;
+        assert_eq!(candidates, [failed, failed]);
+        assert_eq!(pages, ["PUBLIC-user-page"]);
+        assert!(errors.is_empty(), "{errors:?}");
+    }
+
+    async fn exercise_failed_sweep_journal(
+        record_count: usize,
+    ) -> ([usize; 2], Vec<String>, Vec<String>) {
         let home = tempfile::tempdir().unwrap();
         let store = SessionStore::new(home.path().join(".oracle"));
         let journal = TargetJournal::open(&store).unwrap();
@@ -3906,7 +3919,7 @@ pub(crate) mod tests {
         let mut children = vec![json!({"childId":template_child})];
         let mut targets = vec!["PUBLIC-failed-target".to_owned()];
         let started = Instant::now();
-        for index in 0..1_200 {
+        for index in 0..record_count {
             let allocation = Uuid::new_v4().to_string();
             let mut record = base.clone();
             record["creator"]["allocationId"] = json!(allocation);
@@ -3942,7 +3955,7 @@ pub(crate) mod tests {
             }
             atomic_json(&directory.join(format!("{allocation}.json")), &record).unwrap();
         }
-        eprintln!("built 1,200 records in {:?}", started.elapsed());
+        eprintln!("built {record_count} records in {:?}", started.elapsed());
         store
             .update(&parent, |_| {
                 Ok(Some(
@@ -3987,7 +4000,7 @@ pub(crate) mod tests {
                     }
                     "Target.attachToTarget" => json!({"sessionId":"PUBLIC-attachment"}),
                     "Runtime.evaluate" => {
-                        json!({"result":{"value":json!({"claimed":true,"own":true,"submission":null,"inspection":null})}})
+                        json!({"result":{"value":json!({"claimed":true,"own":true,"url":"https://chatgpt.com/","stopExists":false,"submission":null,"inspection":null})}})
                     }
                     "Target.closeTarget" => {
                         pages.retain(|id| *id != request["params"]["targetId"]);
@@ -4003,7 +4016,9 @@ pub(crate) mod tests {
                 .await
                 .unwrap();
             }
+            pages
         });
+        let mut errors = vec![];
         let sweep = Instant::now();
         let closed = close_failed_targets(
             &store,
@@ -4011,7 +4026,7 @@ pub(crate) mod tests {
             &endpoint,
             None,
             Instant::now() + FAILED_SWEEP_BUDGET,
-            &mut vec![],
+            &mut errors,
         )
         .await
         .unwrap();
@@ -4027,7 +4042,7 @@ pub(crate) mod tests {
             &endpoint,
             Some(&parent),
             Instant::now() + FAILED_SWEEP_BUDGET,
-            &mut vec![],
+            &mut errors,
         )
         .await
         .unwrap();
@@ -4039,7 +4054,11 @@ pub(crate) mod tests {
         cdp.disconnect_and_wait(Duration::from_secs(1))
             .await
             .unwrap();
-        worker.await.unwrap();
+        (
+            [backstop.len(), scoped.len()],
+            worker.await.unwrap(),
+            errors,
+        )
     }
     /// Fake browser listing `pages`; it never answers attachment to a page named `*stall*`.
     async fn serve_pages<S>(
