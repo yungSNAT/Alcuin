@@ -277,7 +277,8 @@ async fn an_acknowledged_response_is_retained_when_polling_times_out() {
         let response = json!({"id":"resp_public","status":status});
         let (_home, store, id, identity, inner) = fixture(
             response.clone(),
-            json!({"background":background,"timeoutSeconds":seconds}),
+            // Kept, so a foreground run may poll for it too.
+            json!({"background":background,"store":true,"timeoutSeconds":seconds}),
         );
         let provider = RetryProvider {
             inner,
