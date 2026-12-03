@@ -1,5 +1,6 @@
 //! Compatible on-disk records. JSON objects retain historical and producer-owned fields.
 use crate::{
+    execution::CommittedRequest,
     native_fs::{NativeEntry, no_follow, reject_link},
     process::{Liveness, ProcessIdentity},
     storage::{
@@ -215,11 +216,15 @@ impl SessionStore {
             None => DirectoryLock::acquire(&path, Duration::from_secs(10)),
         }
     }
-    pub fn create(
+    pub fn create(&self, options: Value, cwd: &Path, base_override: Option<&str>) -> Result<Value> {
+        self.create_with_dispatch(options, cwd, base_override, |_| None)
+    }
+    pub(crate) fn create_with_dispatch(
         &self,
         mut options: Value,
         cwd: &Path,
         base_override: Option<&str>,
+        dispatch: impl FnOnce(&str) -> Option<CommittedRequest>,
     ) -> Result<Value> {
         let prompt = options["prompt"].as_str().unwrap_or("session");
         let base = match base_override {
@@ -333,6 +338,12 @@ impl SessionStore {
                 private_file(&dir.join("models").join(format!("{slug}.log")), true)?;
             }
             private_file(&dir.join("output.log"), true)?;
+            // Duplicate checks see this session once meta.json is published.
+            if let Some(request) = dispatch(&id) {
+                let path = dir.join("dispatch-request.json");
+                guard.leaf(&path)?;
+                atomic_json(&path, &request).context("Save committed dispatch request")?;
+            }
             // A session the index failed to cover is read by every duplicate check.
             let _ = self.index_run(&id, &metadata["options"]);
             guard.leaf(&dir.join("meta.json"))?;

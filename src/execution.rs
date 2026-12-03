@@ -1026,20 +1026,17 @@ fn prepare_with_base(
     // Saved as sent, so a later --followup knows whether the response was kept.
     let mut options = request.options.clone();
     options["store"] = body["store"].clone();
-    let session = store.create(options, cwd, source)?;
-    let id = session["id"].as_str().context("Missing new session ID")?;
-    let committed = CommittedRequest {
-        version: 1,
-        reservation_id: Uuid::new_v4().to_string(),
-        session_id: id.into(),
-        route,
-        body_sha256: sha256(&serde_json::to_vec(&body)?),
-        body,
-    };
-    atomic_json(
-        &store.directory(id)?.join("dispatch-request.json"),
-        &committed,
-    )?;
+    let body_sha256 = sha256(&serde_json::to_vec(&body)?);
+    let session = store.create_with_dispatch(options, cwd, source, |id| {
+        Some(CommittedRequest {
+            version: 1,
+            reservation_id: Uuid::new_v4().to_string(),
+            session_id: id.into(),
+            route,
+            body_sha256,
+            body,
+        })
+    })?;
     admission.release()?;
     Ok(session)
 }
