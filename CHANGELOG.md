@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- An API run whose saved request cannot be written, as when the disk is full, no longer leaves a pending session behind. The request was written after the session was listed, so such a run left a session that could never be sent and that refused the same prompt as a duplicate. The request is now written first, and the run fails before any session appears.
 - Locked source builds now use `pin-project-lite` 0.2.19, replacing the yanked 0.2.17 release.
 
 - A finished browser run's tab that its own close left open is now closed by the next run on that browser as it starts, and by the next run that succeeds on a browser it did not launch itself. A run has about 13 s to close its tab once its answer is saved, and on a loaded machine that can run out: with 7 runs at once on 22 November 2026, 2 of 3 finished runs kept their tabs, one for at least 11 minutes. The later cleanup meant to close such a tab checked 4 saved tab records a run, in turn, so with 5,400 records it reached a given tab once in about 1,350 runs. It now starts with the finished runs whose tabs the browser still shows, with the same ownership checks as before. A consultation also retries its failed tab close 3 times instead of once. The answer is already saved by then; when every retry fails, a run that is not detached returns up to 16 s later than before, and a run start can spend up to 5 s more on a leftover tab it cannot close.
