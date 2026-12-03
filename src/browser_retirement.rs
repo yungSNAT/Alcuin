@@ -3882,20 +3882,17 @@ pub(crate) mod tests {
         assert!(parent["failedTabCleanupWarning"].is_null());
     }
 
+    /// S6 measurement: `ALCUIN_SWEEP_RECORDS=1200 cargo test --lib failed_sweep_mixed_journal -- --nocapture`.
     #[tokio::test]
     async fn failed_sweep_mixed_journal_closes_only_failed_owned_pages() {
-        let (candidates, pages, errors) = exercise_failed_sweep_journal(100).await;
+        let records = std::env::var("ALCUIN_SWEEP_RECORDS").map_or(100, |n| n.parse().unwrap());
+        let (candidates, pages, errors) = exercise_failed_sweep_journal(records).await;
 
-        assert_eq!(candidates, [2, 2]);
+        // One failed owned record in each hundred, plus the template's.
+        let failed = records / 100 + 1;
+        assert_eq!(candidates, [failed, failed]);
         assert_eq!(pages, ["PUBLIC-user-page"]);
         assert!(errors.is_empty(), "{errors:?}");
-    }
-
-    /// S6 measurement: `cargo test --lib failed_sweep_large_journal_timing -- --ignored --nocapture`.
-    #[tokio::test]
-    #[ignore = "timing measurement"]
-    async fn failed_sweep_large_journal_timing() {
-        let _ = exercise_failed_sweep_journal(1_200).await;
     }
 
     async fn exercise_failed_sweep_journal(
