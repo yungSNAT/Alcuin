@@ -81,6 +81,21 @@ pub(crate) async fn peer<F>(
 where
     F: FnMut(&Request) -> Reply + Send + 'static,
 {
+    async_peer(io_timeout, move |request| {
+        std::future::ready(respond(&request))
+    })
+    .await
+}
+
+/// A `Cdp` connected to a scripted peer whose handler is async.
+pub(crate) async fn async_peer<F, Fut>(
+    io_timeout: Duration,
+    mut respond: F,
+) -> (Cdp, tokio::task::JoinHandle<Vec<Value>>)
+where
+    F: FnMut(Request) -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = Reply> + Send,
+{
     let (client, server) = tokio::io::duplex(1024 * 1024);
     let cdp = Cdp::from_socket(
         WebSocketStream::from_raw_socket(client, Role::Client, None).await,
@@ -96,7 +111,7 @@ where
                 params: message["params"].clone(),
                 session: message["sessionId"].as_str().map(str::to_owned),
             };
-            let reply = respond(&request);
+            let reply = respond(request).await;
             let id = message["id"].clone();
             trace.push(message);
             let (frame, events) = match reply {
@@ -256,6 +271,81 @@ where
         trace,
         server,
     }
+}
+
+fn reopen_fail_close_reply(
+    request: &Request,
+    completed: bool,
+    fail_handover: bool,
+    prompt: &str,
+    created: &std::sync::atomic::AtomicBool,
+    navigated: &std::sync::atomic::AtomicBool,
+) -> Reply {
+    use std::sync::atomic::Ordering;
+    const URL: &str = "https://chatgpt.com/c/public-conversation";
+    let url = if navigated.load(Ordering::SeqCst) {
+        URL
+    } else {
+        "about:blank"
+    };
+    match request.method.as_str() {
+        "Target.getTargets" => {
+            let mut infos = vec![json!({"targetId":"FOREIGN-PUBLIC","type":"page"})];
+            if created.load(Ordering::SeqCst) {
+                infos.push(json!({"targetId":"REOPEN-PUBLIC","type":"page","url":url}));
+            }
+            Reply::Result(json!({"targetInfos":infos}))
+        }
+        "Target.createTarget" => {
+            created.store(true, Ordering::SeqCst);
+            Reply::Result(json!({"targetId":"REOPEN-PUBLIC"}))
+        }
+        "Target.attachToTarget" => Reply::Result(json!({"sessionId":"REOPEN-SESSION"})),
+        "Page.navigate" => {
+            navigated.store(true, Ordering::SeqCst);
+            Reply::ok()
+        }
+        "Target.getTargetInfo" => Reply::Result(
+            json!({"targetInfo":{"targetId":"REOPEN-PUBLIC","type":"page","url":url}}),
+        ),
+        "Runtime.evaluate" if request.dom() == Some("observation-handover") => Reply::value(
+            json!({"url":url,"unclaimed":!navigated.load(Ordering::SeqCst) || !fail_handover}),
+        ),
+        "Runtime.evaluate" => Reply::value(json!({
+            "url":URL,"assistantCount":1,"assistantFollowsLatestUser":true,
+            "lastAssistantText":"PUBLIC completed answer","assistantSnapshot":{"text":"PUBLIC completed answer"},
+            "lastUserText":prompt,"lastUserOriginalSourceText":prompt,
+            "lastUserOriginalSourceMessageId":"PUBLIC-user","promptReady":true,
+            "stopExists":!completed,"completionVisible":completed
+        })),
+        "Target.closeTarget" => Reply::Error("PUBLIC close refused".into()),
+        _ => Reply::ok(),
+    }
+}
+
+/// A fake browser that reopens `https://chatgpt.com/c/public-conversation` and fails final cleanup.
+pub(crate) async fn reopen_fail_close_browser(
+    completed: bool,
+    fail_handover: bool,
+    prompt: &str,
+) -> Browser {
+    use std::sync::{Arc, atomic::AtomicBool};
+    let (created, navigated) = (
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(AtomicBool::new(false)),
+    );
+    let prompt = prompt.to_owned();
+    browser(json!([]), move |request| {
+        reopen_fail_close_reply(
+            request,
+            completed,
+            fail_handover,
+            &prompt,
+            &created,
+            &navigated,
+        )
+    })
+    .await
 }
 
 #[tokio::test]

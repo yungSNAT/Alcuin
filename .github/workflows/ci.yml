@@ -110,18 +110,20 @@ jobs:
       - if: matrix.shard != 2 && env.SKIP != 'true'
         run: cargo clippy --all-targets --locked -- -D warnings && cargo clippy --all-targets --locked --manifest-path packaging/smoke/Cargo.toml -- -D warnings
       # The release smoke test's own test needs a Unix shell.
-      - if: runner.os != 'Windows'
+      - if: runner.os == 'macOS' || (runner.os == 'Linux' && runner.arch == 'ARM64')
         run: cargo test --locked --manifest-path packaging/smoke/Cargo.toml
       # Coverage needs llvm-tools and a prebuilt cargo-llvm-cov, with no fallback to compiling it.
       - if: runner.os == 'Linux' && runner.arch == 'X64'
         run: rustup component add llvm-tools
       - if: runner.os == 'Linux' && runner.arch == 'X64'
-        uses: taiki-e/install-action@ab49d3c64680143e184118bed66a46419fc15519 # v2.90.5
+        uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
         with:
           tool: cargo-llvm-cov@0.9.1
           fallback: none
+      - if: runner.os == 'Linux' && runner.arch == 'X64'
+        run: cargo llvm-cov --locked --manifest-path packaging/smoke/Cargo.toml --lcov --output-path coverage-smoke.lcov
       - if: runner.os == 'Windows' && env.SKIP != 'true'
-        uses: taiki-e/install-action@ab49d3c64680143e184118bed66a46419fc15519 # v2.90.5
+        uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
         with:
           tool: cargo-nextest@0.9.150
           fallback: none
@@ -142,7 +144,24 @@ jobs:
           TMP: ${{ runner.temp }}
       # The x86_64 Linux leg runs the same tests under cargo-llvm-cov for the Codecov report.
       - if: runner.os == 'Linux' && runner.arch == 'X64'
-        run: cargo llvm-cov --no-report --locked -- --test-threads=2
+        run: |
+          # The following runs retain their profiles for the report. Start with this job's data.
+          cargo llvm-cov clean --workspace
+          cargo llvm-cov --no-report --locked -- --test-threads=2
+        env:
+          TEMP: ${{ runner.temp }}
+          TMP: ${{ runner.temp }}
+      # Peak RSS belongs to the process. Run each fixture in its own test process.
+      - name: Exercise isolated memory regressions
+        if: runner.os == 'Linux' && runner.arch == 'X64'
+        run: |
+          for test in \
+            browser_images::tests::saved_image_recovery_has_bounded_peak_rss \
+            browser_output::tests::streamed_file_exports_have_bounded_peak_rss \
+            remote_host::artifact::tests::remote_artifact_stream_has_bounded_peak_rss
+          do
+            cargo llvm-cov --no-report --locked --lib -- --ignored --exact --test-threads=1 "$test"
+          done
         env:
           TEMP: ${{ runner.temp }}
           TMP: ${{ runner.temp }}
@@ -171,7 +190,9 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: coverage-rust
-          path: coverage-rust.lcov
+          path: |
+            coverage-rust.lcov
+            coverage-smoke.lcov
           retention-days: 1
 
   # This fixture test is #[ignore]d only because it needs an installed Chrome. It drives
@@ -231,6 +252,6 @@ jobs:
       - uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
         with:
           use_oidc: true
-          files: coverage-rust.lcov
+          files: coverage-rust.lcov,coverage-smoke.lcov
           disable_search: true
           fail_ci_if_error: true

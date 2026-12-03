@@ -551,7 +551,12 @@ pub(crate) async fn run(
         }
     };
     let terminate = connection.owns_process() && config["keepBrowser"] != true;
-    let acquisition = TargetAcquisition::default();
+    let oracle_home = crate::config::oracle_home(environment)?;
+    let acquisition = TargetAcquisition::for_browser(
+        &oracle_home,
+        &connection.endpoint.host,
+        connection.endpoint.port,
+    );
     let id = format!("project-sources-{}", uuid::Uuid::new_v4());
     let mut lease = None;
     let mut heartbeat = None;
@@ -1959,6 +1964,13 @@ mod tests {
             configured.connection = configured.connection.with_bootstrap_lock(lock);
             cancel.cancel();
         }
+        let mut test_env = environment.clone();
+        if crate::config::oracle_home(&test_env).is_err() {
+            test_env.insert(
+                "ORACLE_HOME_DIR".into(),
+                home.path().join(".oracle").to_string_lossy().into_owned(),
+            );
+        }
         let lines = std::sync::Mutex::new(Vec::<String>::new());
         let result = TEST_CHROME
             .scope(
@@ -1970,7 +1982,7 @@ mod tests {
                         files: &[],
                         config,
                     },
-                    environment,
+                    &test_env,
                     home.path(),
                     &cancel,
                     bootstrap,

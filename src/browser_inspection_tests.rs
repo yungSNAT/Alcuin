@@ -568,3 +568,132 @@ fn submitted_source_requires_the_identity_the_saved_hash_was_taken_from() {
     let unknown = json!({"browser":{"runtime":{"submittedPromptHash":"PUBLIC-hash","submittedPromptHashFormat":"PUBLIC-v9"}}});
     assert!(submitted_source_available(&unknown, &json!({})));
 }
+#[test]
+fn a_reopened_tab_closes_only_for_a_harvest_with_a_complete_answer() {
+    let completed = json!({"state":"completed"});
+    assert!(closes_reopened(true, Some(&completed)));
+    // A caller that did not ask, an unfinished answer and a failed harvest all keep the tab.
+    assert!(!closes_reopened(false, Some(&completed)));
+    for state in [json!("generating"), json!("PUBLIC-unknown"), Value::Null] {
+        assert!(!closes_reopened(true, Some(&json!({"state":state}))));
+    }
+    assert!(!closes_reopened(true, None));
+}
+/// A tab named with `--browser-tab` is the caller's: a harvest reads it as it stands and leaves
+/// it open, even when the caller asked for reopened tabs to close.
+#[tokio::test]
+async fn an_explicit_harvest_reads_the_named_tab_and_leaves_it_open() {
+    use crate::cdp::fake::{self, Reply};
+    const URL: &str = "https://chatgpt.com/c/public-conversation";
+    let page = json!({"targetId":"PUBLIC-named","type":"page","url":URL});
+    let listed = json!([page.clone()]);
+    let browser = fake::browser(listed, move |request| match request.method.as_str() {
+        "Target.getTargets" => Reply::Result(json!({"targetInfos":[page.clone()]})),
+        "Target.attachToTarget" => Reply::Result(json!({"sessionId":"PUBLIC-observation"})),
+        "Runtime.evaluate" => Reply::value(json!({"url":URL,"assistantCount":1,
+            "assistantFollowsLatestUser":true,"lastAssistantText":"PUBLIC answer",
+            "assistantSnapshot":{"text":"PUBLIC answer"},"lastUserText":"PUBLIC prompt",
+            "promptReady":true,"stopExists":false,"completionVisible":true})),
+        _ => Reply::ok(),
+    })
+    .await;
+    let home = tempfile::tempdir().unwrap();
+    let store = SessionStore::new(home.path().join(".oracle"));
+    let meta = store
+        .create(
+            json!({"prompt":"PUBLIC prompt","model":"gpt-6-pro","mode":"browser"}),
+            home.path(),
+            None,
+        )
+        .unwrap();
+    let id = meta["id"].as_str().unwrap();
+    let ws = browser.browser_ws();
+    store.update(id,|_|Ok(Some(json!({"mode":"browser","browser":{"config":{"inputTimeoutMs":10_000},"runtime":{
+        "chromeHost":"127.0.0.1","chromePort":browser.port,"chromeBrowserWSEndpoint":ws,"submittedPromptHash":"PUBLIC-hash"}}})))).unwrap();
+    let options = InspectionOptions {
+        reference: Some("PUBLIC-named".into()),
+        recover: false,
+        close_recovered: true,
+        ..Default::default()
+    };
+    let snapshot = harvest(
+        &store,
+        id,
+        &options,
+        &Environment::new(),
+        &CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(snapshot.tab["targetId"], "PUBLIC-named");
+    assert_eq!(snapshot.tab["lastAssistantMarkdown"], "PUBLIC answer");
+    assert!(snapshot.integrity.explicit_target);
+    assert!(
+        !browser
+            .methods()
+            .iter()
+            .any(|method| method == "Target.closeTarget"),
+        "{:?}",
+        browser.methods()
+    );
+}
+#[tokio::test]
+async fn harvest_preserves_a_completed_reopened_answer_when_close_fails_and_fails_an_unfinished_one()
+ {
+    const URL: &str = "https://chatgpt.com/c/public-conversation";
+    for completed in [true, false] {
+        let browser =
+            crate::cdp::fake::reopen_fail_close_browser(completed, !completed, "PUBLIC prompt")
+                .await;
+        let home = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(home.path().join(".oracle"));
+        let id = store
+            .create(
+                json!({"prompt":"PUBLIC prompt","model":"gpt-6-pro","mode":"browser"}),
+                home.path(),
+                None,
+            )
+            .unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let hash = prompt_fingerprint("PUBLIC prompt", "PUBLIC-user");
+        store.update(&id, |_| Ok(Some(json!({"mode":"browser","status":"running","browser":{"config":{"inputTimeoutMs":5000},"runtime":{
+            "chromeHost":"127.0.0.1","chromePort":browser.port,"chromeBrowserWSEndpoint":browser.browser_ws(),
+            "conversationId":"public-conversation","tabUrl":URL,
+            "submittedPromptHash":hash,"submittedPromptHashFormat":"original-source-v1"}}})))).unwrap();
+        let options = InspectionOptions {
+            reference: None,
+            recover: true,
+            close_recovered: true,
+            ..Default::default()
+        };
+        let result = harvest(
+            &store,
+            &id,
+            &options,
+            &Environment::new(),
+            &CancellationToken::new(),
+        )
+        .await;
+        if completed {
+            let snapshot = result.unwrap();
+            assert_eq!(snapshot.tab["state"], "completed");
+            assert_eq!(
+                snapshot.tab["lastAssistantMarkdown"],
+                "PUBLIC completed answer"
+            );
+            let error = snapshot.cleanup_error.expect("cleanup failure recorded");
+            assert!(
+                error.contains("Recovered observation disposition is unconfirmed"),
+                "{error}"
+            );
+        } else {
+            let error = format!("{:#}", result.unwrap_err());
+            assert!(
+                error.contains("Recovered observation disposition is unconfirmed"),
+                "{error}"
+            );
+        }
+    }
+}

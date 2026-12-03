@@ -446,6 +446,35 @@ fn creatorless_optional_conversation_fields_preserve_identity_and_reject_conflic
         assert!(eligible(&changed, &snapshot).unwrap().is_none(), "{case}");
     }
 }
+
+#[test]
+fn legacy_owned_target_infers_only_the_verified_conversation() {
+    let (_home, store, saved, snapshot, _) = fixture();
+    let mut saved = without_creator(&store, saved["id"].as_str().unwrap(), false);
+    saved["browser"]["runtime"]["ownedRecoveryTarget"]
+        .as_object_mut()
+        .unwrap()
+        .remove("conversationId");
+
+    let owned = eligible(&saved, &snapshot).unwrap().unwrap();
+    assert_eq!(owned.conversation_id, "public-conversation");
+
+    saved["browser"]["runtime"]
+        .as_object_mut()
+        .unwrap()
+        .remove("conversationId");
+    let from_url = eligible(&saved, &snapshot).unwrap().unwrap();
+    assert_eq!(from_url.conversation_id, owned.conversation_id);
+
+    saved["browser"]["runtime"]["tabUrl"] = json!("https://chatgpt.com/c/public-foreign");
+    assert!(eligible(&saved, &snapshot).unwrap().is_none());
+
+    saved["browser"]["runtime"]
+        .as_object_mut()
+        .unwrap()
+        .remove("tabUrl");
+    assert!(eligible(&saved, &snapshot).unwrap().is_none());
+}
 #[tokio::test]
 async fn creatorless_completion_saves_outputs_without_inventing_a_journal_or_claim() {
     for no_claim in [false, true] {
@@ -957,6 +986,7 @@ fn fixture() -> (
             endpoint,
             tab,
             integrity,
+            cleanup_error: None,
         },
         creator,
     )
