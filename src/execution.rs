@@ -981,6 +981,10 @@ fn prepare_with_base(
     )?;
     if let Some(deployment) = &route.azure_deployment_name {
         body["model"] = json!(deployment);
+        // Azure OpenAI refuses background mode unless the response is stored.
+        if body["background"] == true {
+            body["store"] = json!(true);
+        }
     }
     let settings = providers::model_settings(&route.model, &request.options)?;
     let estimate = crate::tokenizer::estimate_request(&body)?;
@@ -1019,7 +1023,10 @@ fn prepare_with_base(
             }
         }
     }
-    let session = store.create(request.options.clone(), cwd, source)?;
+    // Saved as sent, so a later --followup knows whether the response was kept.
+    let mut options = request.options.clone();
+    options["store"] = body["store"].clone();
+    let session = store.create(options, cwd, source)?;
     let id = session["id"].as_str().context("Missing new session ID")?;
     let committed = CommittedRequest {
         version: 1,

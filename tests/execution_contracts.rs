@@ -371,6 +371,22 @@ async fn foreground_uses_two_second_grace_poll_and_allows_completed_answers_with
         assert_eq!(provider.reads.load(Ordering::SeqCst), 0);
     }
 }
+#[tokio::test(start_paused = true)]
+async fn azure_keeps_a_background_response_because_it_requires_one() {
+    let azure = json!({"deployment":"public-deployment"});
+    for (extra, kept) in [
+        (json!({"azure":azure}), true),
+        (json!({"azure":azure,"background":false}), false),
+        (json!({}), false),
+    ] {
+        let (_home, store, id, identity, provider) = fixture(completed(), extra);
+        execution::execute(&store, &id, &provider, &identity, &CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(provider.bodies.lock().unwrap()[0]["store"], kept);
+        assert_eq!(store.require(&id).unwrap()["options"]["store"], kept);
+    }
+}
 struct InterruptedStream(FakeProvider);
 impl ResponseProvider for InterruptedStream {
     fn route(&self) -> &Route {

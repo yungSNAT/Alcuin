@@ -624,10 +624,10 @@ pub fn retryable_retrieval(error: &anyhow::Error) -> bool {
         )
     })
 }
-/// A retrieval refused with HTTP 404 means the provider no longer holds the response: the create
-/// reached this endpoint, so it is not a wrong base URL. A response sent with `store: false` can be
-/// fetched only while a background run holds it. The prompt is never sent again, which could run it
-/// twice.
+/// A retrieval refused with HTTP 404 most likely means the provider no longer holds the response:
+/// the create reached this endpoint, so a wrong base URL is unlikely. A response sent with
+/// `store: false` can be fetched only while a background run holds it. The prompt is never sent
+/// again, which could run it twice.
 pub fn gone(error: anyhow::Error, id: &str, body: &Value) -> anyhow::Error {
     if error
         .downcast_ref::<ProviderError>()
@@ -641,7 +641,7 @@ pub fn gone(error: anyhow::Error, id: &str, body: &Value) -> anyhow::Error {
         " A run without --store is held for only about 10 minutes; run it again with --store to keep its response until it finishes."
     };
     anyhow::anyhow!(
-        "The API no longer holds response {id} (HTTP 404), so its answer cannot be fetched; the prompt was not sent again.{remedy}"
+        "Could not retrieve response {id} (HTTP 404): the API most likely no longer holds it. The prompt was not sent again.{remedy}"
     )
 }
 pub fn response_metadata(response: &Value) -> Value {

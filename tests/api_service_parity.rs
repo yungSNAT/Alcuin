@@ -179,7 +179,7 @@ async fn a_response_the_api_no_longer_holds_ends_the_run_without_resending() {
         }
         .into())
     };
-    let held = "The API no longer holds response resp_public (HTTP 404), so its answer cannot be fetched; the prompt was not sent again.";
+    let held = "Could not retrieve response resp_public (HTTP 404): the API most likely no longer holds it. The prompt was not sent again.";
     for (extra, remedy) in [
         (
             json!({}),

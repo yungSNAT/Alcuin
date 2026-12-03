@@ -510,7 +510,8 @@ async fn inline_api_consults_log_the_reference_run_and_trace() {
     assert_eq!(seen.lock().unwrap().len(), 1);
     let sent = seen.lock().unwrap()[0].clone();
     let body: Value = serde_json::from_str(sent.split_once("\r\n\r\n").unwrap().1).unwrap();
-    assert_eq!(body["store"], false, "{body}");
+    // A background run on Azure OpenAI, which requires its response to be stored.
+    assert_eq!(body["store"], true, "{body}");
     let id = reply
         .strip_prefix("Session ")
         .and_then(|rest| rest.split_once(' '))
