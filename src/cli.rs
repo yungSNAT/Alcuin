@@ -1521,6 +1521,9 @@ fn root_input(
     if flag(matches, "no-background") {
         input["background"] = json!(false);
     }
+    if flag(matches, "store") {
+        input["store"] = json!(true);
+    }
     if flag(matches, "browser-inline-files") {
         input["browserAttachments"] = json!("never");
     }
@@ -1725,6 +1728,10 @@ fn resolve_request(
     anyhow::ensure!(
         !has_remote || text(matches, "remote-chrome").is_none(),
         "--remote-host cannot be combined with --remote-chrome."
+    );
+    anyhow::ensure!(
+        !flag(matches, "store") || request.engine == "api",
+        "--store applies only to API runs (--engine api)."
     );
     if input.get("previousResponseId").is_some() {
         followup::require_api(
@@ -2129,6 +2136,7 @@ const ROOT_RUN_FLAGS: &[&str] = &[
     "timeout",
     "background",
     "no-background",
+    "store",
     "http-timeout",
     "preview",
     "dry-run",
@@ -2992,6 +3000,7 @@ fn render_tokens(request: &execution::ResolvedRequest) -> usize {
     if let Some(options) = options.as_object_mut() {
         options.remove("previousResponseId");
         options.remove("reasoningEffort");
+        options.remove("store");
     }
     let system = request.options["system"]
         .as_str()
@@ -3417,6 +3426,18 @@ mod browser_options_tests {
 #[cfg(test)]
 mod copy_tests {
     use super::*;
+    #[test]
+    fn render_estimates_leave_out_storage() {
+        let root = tempfile::tempdir().unwrap();
+        let env = Environment::new();
+        let estimate = |input: Value| {
+            render_tokens(&execution::resolve(&input, &json!({}), &env, root.path()).unwrap())
+        };
+        assert_eq!(
+            estimate(json!({"prompt":"PUBLIC","engine":"api","store":true})),
+            estimate(json!({"prompt":"PUBLIC","engine":"api"}))
+        );
+    }
     #[test]
     fn copy_reports_follow_the_reference_summary_and_soft_failure() {
         let failed = copy_with(&[("PUBLIC-missing-clipboard-command", &[])], "PUBLIC");

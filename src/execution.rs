@@ -367,6 +367,7 @@ fn resolve_origin(
         "previousResponseId",
         "followupSessionId",
         "followupModel",
+        "store",
         "browserResumeConversationUrl",
         "generateImage",
         "outputPath",
@@ -415,6 +416,8 @@ fn resolve_origin(
         options["background"] = value.clone();
     }
     if engine == "api" {
+        // Saved so a later --followup knows whether OpenAI kept this response.
+        options["store"] = json!(providers::stores(&options));
         options["reasoningMode"] =
             json!(policy::require_api_pro(options["reasoningMode"].as_str())?);
         if let Some(overrides) = config.get("modelOverrides") {
@@ -978,6 +981,10 @@ fn prepare_with_base(
     )?;
     if let Some(deployment) = &route.azure_deployment_name {
         body["model"] = json!(deployment);
+        // Azure OpenAI refuses background mode unless the response is stored.
+        if body["background"] == true {
+            body["store"] = json!(true);
+        }
     }
     let settings = providers::model_settings(&route.model, &request.options)?;
     let estimate = crate::tokenizer::estimate_request(&body)?;
@@ -1016,8 +1023,11 @@ fn prepare_with_base(
             }
         }
     }
+    // Saved as sent, so a later --followup knows whether the response was kept.
+    let mut options = request.options.clone();
+    options["store"] = body["store"].clone();
     let body_sha256 = sha256(&serde_json::to_vec(&body)?);
-    let session = store.create_with_dispatch(request.options.clone(), cwd, source, |id| {
+    let session = store.create_with_dispatch(options, cwd, source, |id| {
         Some(CommittedRequest {
             version: 1,
             reservation_id: Uuid::new_v4().to_string(),
@@ -1619,7 +1629,7 @@ async fn execute_issued(
             match response["status"].as_str() {
                 Some("completed") | None => break,
                 Some("queued" | "in_progress") if background => {}
-                Some("in_progress") if response_id.is_some() => {
+                Some("in_progress") if response_id.is_some() && committed.body["store"] == true => {
                     if !announced {
                         log("Response still in_progress; polling until completion...".into())?;
                         announced = true;
@@ -1698,7 +1708,7 @@ async fn execute_issued(
                             ));
                         }
                     }
-                    Err(error) => return Err(error),
+                    Err(e) => return Err(providers::gone(e, response_id, &committed.body)),
                 }
             }
         }

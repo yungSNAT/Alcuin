@@ -508,6 +508,10 @@ async fn inline_api_consults_log_the_reference_run_and_trace() {
     let structured = result.structured_content.unwrap();
     let log = structured["log"].as_str().unwrap();
     assert_eq!(seen.lock().unwrap().len(), 1);
+    let sent = seen.lock().unwrap()[0].clone();
+    let body: Value = serde_json::from_str(sent.split_once("\r\n\r\n").unwrap().1).unwrap();
+    // A background run on Azure OpenAI, which requires its response to be stored.
+    assert_eq!(body["store"], true, "{body}");
     let id = reply
         .strip_prefix("Session ")
         .and_then(|rest| rest.split_once(' '))
@@ -741,6 +745,29 @@ fn stdio_serves_the_package_version_log_notifications_and_detached_hint() {
     drop(child.child.stdin.take());
     let _ = child.child.wait();
     std::thread::sleep(Duration::from_millis(200));
+}
+
+/// The consult schema has no `store`, so a client cannot ask for its API run to be kept.
+#[test]
+fn a_raw_consult_asking_to_keep_its_response_is_refused_before_dispatch() {
+    let home = tempfile::tempdir().unwrap();
+    let completed = json!({"id":"resp_PUBLIC","status":"completed","output_text":["PUBLIC answer"],"reasoning":{"mode":"pro"}}).to_string();
+    let (endpoint, seen) = stub(vec![(200, completed)]);
+    let mut child = mcp_child(home.path(), &endpoint);
+    child.send(json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"PUBLIC","version":"0.0.0"}}}));
+    child.receive(1);
+    child.send(json!({"jsonrpc":"2.0","method":"notifications/initialized"}));
+    child.send(json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"consult","arguments":{"prompt":PROMPT,"engine":"api","store":true}}}));
+    let refused = child.receive(2);
+    assert_eq!(refused["result"]["isError"], true, "{refused}");
+    assert_eq!(
+        refused["result"]["content"][0]["text"],
+        "Unrecognized key(s) in object: 'store'"
+    );
+    drop(child.child.stdin.take());
+    let _ = child.child.wait();
+    assert!(seen.lock().unwrap().is_empty());
+    assert!(!home.path().join("sessions").exists());
 }
 
 /// A detached consult's trace is the server's ORACLE_PERF_TRACE with its own session ID, even

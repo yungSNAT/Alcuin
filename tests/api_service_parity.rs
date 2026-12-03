@@ -169,6 +169,52 @@ async fn background_retries_describe_the_failure_and_report_the_reconnect() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_response_the_api_no_longer_holds_ends_the_run_without_resending() {
+    let gone = || {
+        Err(ProviderError {
+            reason: FailureReason::UnsupportedEndpoint,
+            message: "PUBLIC raw".into(),
+            request_id: None,
+            status: Some(404),
+        }
+        .into())
+    };
+    let held = "Could not retrieve response resp_public (HTTP 404): the API most likely no longer holds it. The prompt was not sent again.";
+    for (extra, remedy) in [
+        (
+            json!({}),
+            " A run without --store is held for only about 10 minutes; run it again with --store to keep its response until it finishes.",
+        ),
+        (json!({"store":true}), ""),
+    ] {
+        // `Scripted` creates once, so the run cannot send the prompt again.
+        let (result, _, meta) = run(
+            extra,
+            Some(Ok(json!({"id":"resp_public","status":"queued"}))),
+            vec![gone(), Ok(answer())],
+        )
+        .await;
+        assert_eq!(result.unwrap_err().to_string(), format!("{held}{remedy}"));
+        assert_eq!(meta["status"], "error");
+        assert_eq!(meta["response"]["responseId"], "resp_public");
+    }
+    // Any other refusal keeps its own message.
+    let refused = ProviderError {
+        reason: FailureReason::ApiError,
+        message: "PUBLIC refused".into(),
+        request_id: None,
+        status: Some(400),
+    };
+    let (result, _, _) = run(
+        json!({}),
+        Some(Ok(json!({"id":"resp_public","status":"queued"}))),
+        vec![Err(refused.into()), Ok(answer())],
+    )
+    .await;
+    assert_eq!(result.unwrap_err().to_string(), "PUBLIC refused");
+}
+
+#[tokio::test(start_paused = true)]
 async fn failed_dispatch_logs_the_description_and_saves_the_transport_reason() {
     let unsupported = ProviderError {
         reason: FailureReason::UnsupportedEndpoint,
@@ -212,7 +258,7 @@ async fn failed_dispatch_logs_the_description_and_saves_the_transport_reason() {
 async fn foreground_grace_poll_announces_itself_and_ends_the_run_after_three_minutes() {
     let pending = json!({"id":"resp_public","status":"in_progress"});
     let (result, lines, _) = run(
-        json!({"background":false}),
+        json!({"background":false,"store":true}),
         Some(Ok(pending.clone())),
         vec![Ok(pending)],
     )

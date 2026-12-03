@@ -343,9 +343,8 @@ pub fn build_request(
     if background {
         body["background"] = json!(true);
     }
-    if background || options.get("previousResponseId").is_some() {
-        body["store"] = json!(true);
-    }
+    // Sent every time: the API keeps a response whose request omits `store`.
+    body["store"] = json!(stores(options));
     if let Some(previous) = options["previousResponseId"]
         .as_str()
         .filter(|s| !s.is_empty())
@@ -353,6 +352,14 @@ pub fn build_request(
         body["previous_response_id"] = json!(previous);
     }
     Ok(body)
+}
+/// Whether OpenAI keeps the run's response for at least 30 days: only when the run asked for it
+/// (`--store`) or continues a response that was kept, so it can be continued in turn.
+pub fn stores(options: &Value) -> bool {
+    options["store"] == true
+        || options["previousResponseId"]
+            .as_str()
+            .is_some_and(|id| !id.is_empty())
 }
 #[derive(Debug, Clone)]
 pub struct ModelSettings {
@@ -616,6 +623,26 @@ pub fn retryable_retrieval(error: &anyhow::Error) -> bool {
             FailureReason::ConnectionLost | FailureReason::ClientTimeout
         )
     })
+}
+/// A retrieval refused with HTTP 404 most likely means the provider no longer holds the response:
+/// the create reached this endpoint, so a wrong base URL is unlikely. A response sent with
+/// `store: false` can be fetched only while a background run holds it. The prompt is never sent
+/// again, which could run it twice.
+pub fn gone(error: anyhow::Error, id: &str, body: &Value) -> anyhow::Error {
+    if error
+        .downcast_ref::<ProviderError>()
+        .is_none_or(|error| error.status != Some(404))
+    {
+        return error;
+    }
+    let remedy = if body["store"] == true {
+        ""
+    } else {
+        " A run without --store is held for only about 10 minutes; run it again with --store to keep its response until it finishes."
+    };
+    anyhow::anyhow!(
+        "Could not retrieve response {id} (HTTP 404): the API most likely no longer holds it. The prompt was not sent again.{remedy}"
+    )
 }
 pub fn response_metadata(response: &Value) -> Value {
     let mut metadata = json!({});
