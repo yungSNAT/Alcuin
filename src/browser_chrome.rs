@@ -4035,11 +4035,11 @@ mod tests {
         let cancel = CancellationToken::new();
         let timeout = Duration::from_secs(10);
         for case in [
+            "clean",
             "keep",
             "foreign",
             "pre-prompt",
             "pre-prompt-marker",
-            "clean",
             "late",
             "exit-retry",
             "partial-retry",
@@ -4077,11 +4077,10 @@ mod tests {
             let disposal_store =
                 crate::sessions::SessionStore::new(home.path().join("PUBLIC-disposal-state"));
             let mut queued_session = None;
-            let result = tokio::time::timeout(
-                Duration::from_secs(30),
-                std::panic::AssertUnwindSafe(fresh_profile_case(
+            let run = async {
+                queued_session = fresh_profile_case(
                     case,
-                    &mut connection,
+                    connection.as_mut().unwrap(),
                     &registry,
                     &path,
                     &disposal_store,
@@ -4091,9 +4090,55 @@ mod tests {
                     &cancel,
                     timeout,
                     &identity,
-                    &mut queued_session,
-                ))
-                .catch_unwind(),
+                )
+                .await?;
+                let Some(id) = queued_session.as_deref() else {
+                    return Ok(());
+                };
+                let before = disposal_store.stored_for_update(id)?;
+                let pending = || {
+                    DEFERRED_FRESH
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .iter()
+                        .any(|(session, _)| session == id)
+                };
+                defer_fresh(id, connection.take().unwrap());
+                crate::browser_runner::settle_deferred_fresh(
+                    &disposal_store,
+                    Some("PUBLIC-other-session"),
+                )
+                .await;
+                let retained = pending()
+                    && identity.liveness() == Liveness::Alive
+                    && path.exists()
+                    && disposal_store
+                        .stored_for_update(id)
+                        .is_ok_and(|current| current == before);
+                crate::browser_runner::settle_deferred_fresh(&disposal_store, Some(id)).await;
+                let saved = disposal_store.stored_for_update(id)?;
+                anyhow::ensure!(
+                    retained,
+                    "An unrelated acknowledgement changed the pending disposal"
+                );
+                anyhow::ensure!(
+                    !pending()
+                        && identity.liveness() == Liveness::Dead
+                        && !path.exists()
+                        && saved["status"] == "completed"
+                        && saved["browser"]["runtime"]["freshProfileDisposal"]["disposition"]
+                            == "removed"
+                        && saved["browser"]["capturedAnswer"]
+                            == before["browser"]["capturedAnswer"]
+                        && crate::browser_runner::captured(&disposal_store, id)?
+                            == b"PUBLIC answer",
+                    "Acknowledgement failed to dispose of its own profile and preserve the saved answer"
+                );
+                Ok(())
+            };
+            let result = tokio::time::timeout(
+                Duration::from_secs(30),
+                std::panic::AssertUnwindSafe(run).catch_unwind(),
             )
             .await
             .map(|caught| {
@@ -4150,7 +4195,7 @@ mod tests {
     #[allow(clippy::too_many_arguments)] // Each fixture handle the case reads stays explicit.
     async fn fresh_profile_case(
         case: &str,
-        owned_connection: &mut Option<ChromeConnection>,
+        connection: &mut ChromeConnection,
         registry: &Arc<ProfileRegistry>,
         path: &Path,
         disposal_store: &crate::sessions::SessionStore,
@@ -4160,9 +4205,7 @@ mod tests {
         cancel: &CancellationToken,
         timeout: Duration,
         identity: &ProcessIdentity,
-        queued_session: &mut Option<String>,
-    ) -> Result<()> {
-        let connection = owned_connection.as_mut().unwrap();
+    ) -> Result<Option<String>> {
         let disposal_id = if matches!(
             case,
             "late" | "clean" | "exit-retry" | "partial-retry" | "headless" | "missing-capability"
@@ -4262,13 +4305,13 @@ mod tests {
             .browser
             .call("Target.getTargets", serde_json::json!({}), timeout, cancel)
             .await?;
+        let startup = connection
+            .fresh
+            .as_ref()
+            .map(|fresh| &fresh.startup_targets);
         eprintln!(
-            "PUBLIC-fresh-{case}-targets={} startup={:?}",
+            "PUBLIC-fresh-{case}-targets={} startup={startup:?}",
             rows["targetInfos"],
-            connection
-                .fresh
-                .as_ref()
-                .map(|fresh| &fresh.startup_targets)
         );
         let blocker = if matches!(case, "foreign" | "late") {
             Some(
@@ -4298,49 +4341,9 @@ mod tests {
             );
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        if case == "clean" {
-            *queued_session = disposal_id;
-            let id = queued_session.as_deref().unwrap();
-            let before = disposal_store.stored_for_update(id)?;
-            let pending = || {
-                DEFERRED_FRESH
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .iter()
-                    .any(|(session, _)| session == id)
-            };
-            defer_fresh(id, owned_connection.take().unwrap());
-            crate::browser_runner::settle_deferred_fresh(
-                disposal_store,
-                Some("PUBLIC-other-session"),
-            )
-            .await;
-            let retained = pending()
-                && identity.liveness() == Liveness::Alive
-                && path.exists()
-                && disposal_store
-                    .stored_for_update(id)
-                    .is_ok_and(|current| current == before);
-            crate::browser_runner::settle_deferred_fresh(disposal_store, Some(id)).await;
-            let saved = disposal_store.stored_for_update(id)?;
-            anyhow::ensure!(
-                retained,
-                "An unrelated acknowledgement changed the pending disposal"
-            );
-            anyhow::ensure!(
-                !pending()
-                    && identity.liveness() == Liveness::Dead
-                    && !path.exists()
-                    && saved["status"] == "completed"
-                    && saved["browser"]["runtime"]["freshProfileDisposal"]["disposition"]
-                        == "removed"
-                    && saved["browser"]["capturedAnswer"] == before["browser"]["capturedAnswer"]
-                    && crate::browser_runner::captured(disposal_store, id)? == b"PUBLIC answer",
-                "Acknowledgement failed to dispose of its own profile and preserve the saved answer"
-            );
-            return Ok(());
-        }
-        let settled = if case == "pre-prompt-marker" {
+        let settled = if case == "clean" {
+            return Ok(disposal_id);
+        } else if case == "pre-prompt-marker" {
             fresh_retirement::TEST_DISPOSAL_STOP
                 .scope(
                     "after-pre-prompt-marker",
@@ -4497,7 +4500,7 @@ mod tests {
                 "Kept or foreign-tab fresh Chrome was not retained with its profile"
             );
         }
-        Ok(())
+        Ok(None)
     }
     /// The late case: a retained tab keeps the browser through disposal and recovery, recovery
     /// refuses a changed saved owner, and once the tab is gone recovery reclaims the profile.
