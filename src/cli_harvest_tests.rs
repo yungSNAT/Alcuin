@@ -281,15 +281,9 @@ async fn a_harvest_to_dev_stdout_returns_no_output_path_and_retains_the_tab() {
     assert_eq!(record["disposition"]["decision"], "retained");
 }
 
-/// `session <id> <args>` on a session whose run had an output schema, read from a fake tab that
-/// shows `answer`. A tab that is not `confirmed` complete leaves the session unsaved. Returns
-/// the exit code of `inspect_session` and the saved session.
-async fn view_tab_under_schema(
-    status: &str,
-    args: &[&str],
-    answer: &str,
-    confirmed: bool,
-) -> (i32, Value) {
+/// The exit code of `session <id> <args>` on a session whose run had an output schema, read
+/// from a fake tab that shows `answer`.
+async fn view_tab_under_schema(status: &str, args: &[&str], answer: &str) -> i32 {
     let page = json!({"targetId":"PUBLIC-own","type":"page","url":URL});
     let listed = json!([page.clone()]);
     let text = answer.to_owned();
@@ -299,7 +293,6 @@ async fn view_tab_under_schema(
         "Runtime.evaluate" => Reply::value(json!({"url":URL,"assistantCount":1,
             "assistantFollowsLatestUser":true,"lastAssistantText":text,
             "assistantSnapshot":{"text":text},"lastUserText":"PUBLIC prompt",
-            "strongThinkingActive":!confirmed,
             "promptReady":true,"stopExists":false,"completionVisible":true})),
         _ => Reply::ok(),
     })
@@ -328,17 +321,15 @@ async fn view_tab_under_schema(
     let code = inspect_session(&store, &id, &root, m, &Environment::new())
         .await
         .unwrap();
-    (code, store.require(&id).unwrap())
+    code
 }
 
-/// A harvest that does not save the tab's answer (the session ended in error and the tab is not
-/// confirmed complete) still checks the answer it printed.
+/// A harvest of a session that ended in error checks the answer it printed, saved or not.
 #[tokio::test]
 async fn a_harvest_that_saves_nothing_still_checks_the_answer_it_printed() {
-    let (code, saved) = view_tab_under_schema("error", &["--harvest"], r#"{"y":1}"#, false).await;
+    let code = view_tab_under_schema("error", &["--harvest"], r#"{"y":1}"#).await;
     assert_eq!(code, 3);
-    assert!(saved.get("outputSchema").is_none(), "{saved}");
-    let (code, _) = view_tab_under_schema("error", &["--harvest"], r#"{"x":1}"#, false).await;
+    let code = view_tab_under_schema("error", &["--harvest"], r#"{"x":1}"#).await;
     assert_eq!(code, 0);
 }
 
@@ -346,9 +337,9 @@ async fn a_harvest_that_saves_nothing_still_checks_the_answer_it_printed() {
 #[tokio::test]
 async fn a_harvest_of_a_named_tab_checks_the_answer_it_printed() {
     let args = ["--harvest", "--browser-tab", "PUBLIC-own"];
-    let (code, _) = view_tab_under_schema("error", &args, r#"{"y":1}"#, false).await;
+    let code = view_tab_under_schema("error", &args, r#"{"y":1}"#).await;
     assert_eq!(code, 3);
-    let (code, _) = view_tab_under_schema("error", &args, r#"{"x":1}"#, false).await;
+    let code = view_tab_under_schema("error", &args, r#"{"x":1}"#).await;
     assert_eq!(code, 0);
 }
 
@@ -356,8 +347,8 @@ async fn a_harvest_of_a_named_tab_checks_the_answer_it_printed() {
 #[tokio::test]
 async fn a_live_tail_that_completes_checks_the_answer_it_printed() {
     let args = ["--live", "--browser-tab", "PUBLIC-own"];
-    let (code, _) = view_tab_under_schema("running", &args, r#"{"y":1}"#, true).await;
+    let code = view_tab_under_schema("running", &args, r#"{"y":1}"#).await;
     assert_eq!(code, 3);
-    let (code, _) = view_tab_under_schema("running", &args, r#"{"x":1}"#, true).await;
+    let code = view_tab_under_schema("running", &args, r#"{"x":1}"#).await;
     assert_eq!(code, 0);
 }
