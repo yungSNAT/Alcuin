@@ -918,11 +918,11 @@ fn tool_result(text: impl Into<String>, structured: Value) -> Result<CallToolRes
 }
 /// The error for an answer that missed its schema: the reasons and the check result, not the answer.
 fn schema_refusal(id: &str, result: &Value) -> Result<CallToolResult> {
-    Ok(serde_json::from_value(json!({
-        "content":[{"type":"text","text":format!("Session {id}: {}", crate::output_schema::mismatch(result))}],
-        "isError":true,
-        "structuredContent":{"sessionId":id,"outputSchema":result},
-    }))?)
+    let text = format!("Session {id}: {}", crate::output_schema::mismatch(result));
+    let structured = json!({"sessionId":id,"outputSchema":result});
+    let mut refusal = tool_result(text, structured)?;
+    refusal.is_error = Some(true);
+    Ok(refusal)
 }
 fn session_entry(meta: &Value) -> Value {
     select(meta, &["id", "createdAt", "status", "model", "mode"])
