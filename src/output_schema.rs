@@ -2,7 +2,7 @@
 use crate::{artifacts::sha256, sessions::SessionStore};
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Number, Value, json};
-use std::{cmp::Ordering, path::Path};
+use std::{cmp::Ordering, io::Read, path::Path};
 
 /// Exit code of a run whose answer does not match its schema.
 pub const MISMATCH_EXIT: i32 = 3;
@@ -27,6 +27,10 @@ const KEYWORDS: &[&str] = &[
 const TYPES: &[&str] = &[
     "object", "array", "string", "number", "integer", "boolean", "null",
 ];
+/// The largest schema file, and the deepest schema, that are accepted. A schema nested deeper
+/// than the JSON parser allows would break the session record that stores it.
+const MAX_BYTES: usize = 1 << 20;
+const MAX_DEPTH: usize = 32;
 const NOTES: &[&str] = &[
     "$schema",
     "title",
@@ -38,19 +42,27 @@ const NOTES: &[&str] = &[
 
 /// Reads and checks a schema file.
 pub fn load(path: &Path) -> Result<Value> {
-    let text = std::fs::read_to_string(path)
+    let mut bytes = vec![];
+    std::fs::File::open(path)
+        .and_then(|file| file.take(MAX_BYTES as u64 + 1).read_to_end(&mut bytes))
+        .with_context(|| format!("Cannot read the output schema {}", path.display()))?;
+    let text = String::from_utf8(bytes)
         .with_context(|| format!("Cannot read the output schema {}", path.display()))?;
     parse(&text).with_context(|| format!("Output schema {}", path.display()))
 }
 /// Parses schema text, refusing anything the local check cannot enforce.
 pub fn parse(text: &str) -> Result<Value> {
+    ensure!(
+        text.len() <= MAX_BYTES,
+        "The output schema is larger than 1 MiB."
+    );
     let schema: Value =
         serde_json::from_str(text).context("The output schema is not valid JSON")?;
     ensure!(
         schema.is_object(),
         "The output schema must be a JSON object."
     );
-    supported(&schema, "schema")?;
+    supported(&schema, "schema", 1)?;
     Ok(schema)
 }
 /// A non-negative whole number written in any JSON spelling (`2`, `2.0`, `2e0`).
@@ -62,7 +74,11 @@ fn limit(value: &Value) -> Option<u64> {
             .map(|n| n as u64)
     })
 }
-fn supported(schema: &Value, at: &str) -> Result<()> {
+fn supported(schema: &Value, at: &str, depth: usize) -> Result<()> {
+    ensure!(
+        depth <= MAX_DEPTH,
+        "{at}: the schema nests more than {MAX_DEPTH} levels"
+    );
     let Some(object) = schema.as_object() else {
         bail!("{at}: a schema must be an object");
     };
@@ -112,7 +128,7 @@ fn supported(schema: &Value, at: &str) -> Result<()> {
                     .as_object()
                     .with_context(|| format!("{at}.properties must be an object"))?;
                 for (name, child) in properties {
-                    supported(child, &format!("{at}.properties.{name}"))?;
+                    supported(child, &format!("{at}.properties.{name}"), depth + 1)?;
                 }
             }
             "anyOf" => {
@@ -120,10 +136,10 @@ fn supported(schema: &Value, at: &str) -> Result<()> {
                     .as_array()
                     .with_context(|| format!("{at}.anyOf must be an array"))?;
                 for (index, child) in options.iter().enumerate() {
-                    supported(child, &format!("{at}.anyOf[{index}]"))?;
+                    supported(child, &format!("{at}.anyOf[{index}]"), depth + 1)?;
                 }
             }
-            "items" => supported(value, &format!("{at}.items"))?,
+            "items" => supported(value, &format!("{at}.items"), depth + 1)?,
             _ => {}
         }
     }
@@ -268,13 +284,28 @@ fn check(value: &Value, schema: &Value, at: &str, errors: &mut Vec<String>) {
         }
     }
 }
-/// The answer without one surrounding code fence, which a chat model often adds.
+/// The answer without a byte order mark or the one code fence that holds all of it, as a chat
+/// model often adds. The first line after the opening fence goes only when it is a language
+/// word (or empty).
 fn unfenced(answer: &str) -> &str {
-    let text = answer.trim();
+    let text = answer.trim_start_matches('\u{feff}').trim();
     text.strip_prefix("```")
         .and_then(|rest| rest.strip_suffix("```"))
-        .map_or(text, |body| {
-            body.split_once('\n').map_or(body, |(_, rest)| rest)
+        .map_or(text, |body| match body.split_once('\n') {
+            Some((tag, rest))
+                if tag
+                    .trim_end()
+                    .chars()
+                    .next()
+                    .is_none_or(|c| c.is_ascii_alphabetic())
+                    && tag
+                        .trim_end()
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || "_+-".contains(c)) =>
+            {
+                rest
+            }
+            _ => body,
         })
         .trim()
 }
@@ -615,6 +646,67 @@ mod tests {
             (r#"{"minimum":-1e2}"#, "-99"),
         ];
         assert_eq!(verdicts(&inside), [true; 4]);
+    }
+    #[test]
+    fn a_schema_nested_too_deeply_or_too_large_is_refused() {
+        let nest = |levels: usize| {
+            let mut text = r#"{"type":"string"}"#.to_owned();
+            for _ in 1..levels {
+                text = format!(r#"{{"items":{text}}}"#);
+            }
+            text
+        };
+        assert!(parse(&nest(32)).is_ok());
+        let error = parse(&nest(33)).unwrap_err().to_string();
+        assert!(error.contains("nests more than 32 levels"), "{error}");
+        let wrapped = json!({"a":{"b":{"c":parse(&nest(32)).unwrap()}}});
+        assert!(serde_json::from_str::<Value>(&wrapped.to_string()).is_ok());
+
+        let big = format!(r#"{{"description":"{}"}}"#, "x".repeat(1 << 20));
+        let error = parse(&big).unwrap_err().to_string();
+        assert!(error.contains("larger than 1 MiB"), "{error}");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("big.json");
+        std::fs::write(&path, &big).unwrap();
+        let error = format!("{:#}", load(&path).unwrap_err());
+        assert!(error.contains("larger than 1 MiB"), "{error}");
+        std::fs::write(&path, "\u{feff}{}").unwrap();
+        assert!(format!("{:#}", load(&path).unwrap_err()).contains("not valid JSON"));
+    }
+    #[test]
+    fn a_fence_is_dropped_only_when_it_holds_the_whole_answer() {
+        let name =
+            r#"{"type":"object","required":["name"],"properties":{"name":{"type":"string"}}}"#;
+        let valid = [
+            "```json\n{\"name\":\"x\"}\n```",
+            "```\n{\"name\":\"x\"}\n```",
+            "```json5 \n{\"name\":\"x\"}```",
+            "```{\"name\":\"x\"}```",
+            "```{\"name\":\n\"x\"}```",
+            "\u{feff}{\"name\":\"x\"}",
+            "\u{feff}```json\n{\"name\":\"x\"}\n```",
+        ];
+        let schema = parse(name).unwrap();
+        for answer in valid {
+            assert_eq!(report(&schema, answer)["valid"], true, "{answer:?}");
+        }
+        let integer = parse(r#"{"type":"integer"}"#).unwrap();
+        for (schema, answer) in [
+            (&integer, "```[\"x\",\n5```"),
+            (&schema, "```{\"name\":1}\n{\"name\":\"x\"}\n```"),
+            (&schema, "text\n```json\n{\"name\":\"x\"}\n```"),
+            (&schema, "```json\n{\"name\":\"x\"}\n```\nmore"),
+        ] {
+            let result = report(schema, answer);
+            assert_eq!(result["valid"], false, "{answer:?}");
+            assert!(
+                result["errors"][0]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("the answer is not valid JSON"),
+                "{answer:?}: {result}"
+            );
+        }
     }
     #[test]
     fn a_schema_file_is_read_relative_to_the_path_given() {
