@@ -10251,6 +10251,69 @@ async fn hold_the_only_slot(f: &Fixture) -> crate::browser_profile::TabLease {
         .unwrap()
 }
 #[tokio::test]
+async fn cancellation_before_allocation_is_saved_without_opening_a_browser_target() {
+    let f = fixture(Fault::None, false).await;
+    f.cancel.cancel();
+
+    let error = run(&f).await.unwrap_err().to_string();
+
+    assert_eq!(error, "Browser cancelled before allocation");
+    let meta = f.store.require(&f.id).unwrap();
+    assert_eq!(meta["status"], "cancelled");
+    assert!(meta["completedAt"].is_string());
+    assert_eq!(meta["recoveryRequired"], false);
+    assert!(meta.get("dispatch").is_none(), "{meta}");
+    assert_eq!(f.profile.records().unwrap()["leases"], json!([]));
+    assert!(f.trace.lock().unwrap().is_empty());
+    stop(f).await;
+}
+
+#[tokio::test]
+async fn cancellation_in_the_admission_queue_preserves_the_other_sessions_slot() {
+    let f = fixture(Fault::None, false).await;
+    let holder = hold_the_only_slot(&f).await;
+    let leases = f.profile.records().unwrap()["leases"].clone();
+    let waiters = f.profile.path().join("oracle-tab-waiters.json");
+    let bounded = RunnerLimits {
+        admission: Duration::from_secs(30),
+        ..limits()
+    };
+    let cancel_queued = async {
+        let queued = tokio::time::timeout(Duration::from_secs(15), async {
+            loop {
+                if let Ok(bytes) = fs::read(&waiters)
+                    && let Ok(queue) = serde_json::from_slice::<Value>(&bytes)
+                    && let Some(rows) = queue["waiters"].as_array()
+                    && rows.iter().any(|row| row["sessionId"] == f.id.as_str())
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await;
+        f.cancel.cancel();
+        queued.expect("the cancelled session must have queued");
+    };
+
+    let (result, ()) = tokio::join!(run_within(&f, &bounded), cancel_queued);
+
+    let error = result.unwrap_err().to_string();
+    let meta = f.store.require(&f.id).unwrap();
+    assert_eq!(meta["status"], "cancelled");
+    assert_eq!(meta["errorPhase"], "browser-admission");
+    assert_eq!(meta["errorMessage"], error);
+    assert_eq!(meta["recoveryRequired"], false);
+    assert!(meta.get("dispatch").is_none(), "{meta}");
+    assert_eq!(f.sends.load(Ordering::SeqCst), 0);
+    assert_eq!(f.profile.records().unwrap()["leases"], leases);
+    let queue: Value = serde_json::from_slice(&fs::read(waiters).unwrap()).unwrap();
+    assert_eq!(queue["waiters"], json!([]));
+    holder.release().unwrap();
+    stop(f).await;
+}
+
+#[tokio::test]
 async fn a_run_queued_past_its_answer_timeout_is_admitted_with_the_whole_answer_budget() {
     let f = fixture(Fault::None, false).await;
     let configured = RunnerLimits::from_config(&json!({"timeoutMs":1_000,"slotWaitMs":30_000}));
