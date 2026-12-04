@@ -765,6 +765,11 @@ mod tests {
     fn a_schema_nothing_can_satisfy_is_refused() {
         for (text, reason) in [
             (r#"{"anyOf":[]}"#, "schema.anyOf must not be empty"),
+            (r#"{"enum":[]}"#, "schema.enum must not be empty"),
+            (
+                r#"{"anyOf":[{"enum":[]}]}"#,
+                "schema.anyOf[0].enum must not be empty",
+            ),
             (
                 r#"{"properties":{"a":{"anyOf":[]}}}"#,
                 "schema.properties.a.anyOf must not be empty",
