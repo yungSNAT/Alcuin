@@ -600,8 +600,32 @@ mod tests {
             (r#"{"minLength":2.0}"#, r#""ab""#),
             (r#"{"maxItems":1e0}"#, "[1]"),
             (r#"{"minItems":-0}"#, "[]"),
+            (r#"{"maxItems":1e2}"#, "[1]"),
+            (r#"{"minItems":0.0}"#, "[]"),
         ];
-        assert_eq!(verdicts(&fits), [true; 3]);
+        assert_eq!(verdicts(&fits), [true; 5]);
+    }
+    #[test]
+    fn a_limit_whose_text_is_not_a_whole_number_is_refused() {
+        for text in [
+            "-1e-400",
+            "1e-400",
+            "-0.0",
+            "1.5",
+            "1e400",
+            "2.0000000000000001",
+            "-1",
+        ] {
+            for key in ["minLength", "maxLength", "minItems", "maxItems"] {
+                let error = parse(&format!(r#"{{"{key}":{text}}}"#))
+                    .unwrap_err()
+                    .to_string();
+                assert!(
+                    error.contains("must be a non-negative integer"),
+                    "{key} {text}: {error}"
+                );
+            }
+        }
     }
     #[test]
     fn a_keyword_value_of_the_wrong_shape_is_refused() {

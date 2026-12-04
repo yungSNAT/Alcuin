@@ -318,7 +318,7 @@ async fn view_tab_under_schema(status: &str, args: &[&str], answer: &str) -> i32
     all.extend_from_slice(args);
     let root = parser().try_get_matches_from(all).unwrap();
     let m = root.subcommand_matches("session").unwrap();
-    inspect_session(&store, &id, &root, m, &Environment::new())
+    session_command(&store, &root, m, "session", &Environment::new(), &[])
         .await
         .unwrap()
 }
@@ -349,5 +349,14 @@ async fn a_live_tail_that_completes_checks_the_answer_it_printed() {
     let code = view_tab_under_schema("running", &args, r#"{"y":1}"#).await;
     assert_eq!(code, 3);
     let code = view_tab_under_schema("running", &args, r#"{"x":1}"#).await;
+    assert_eq!(code, 0);
+}
+
+/// A harvest of another tab, on a session whose saved answer misses the schema, is judged by the
+/// answer it printed alone.
+#[tokio::test]
+async fn a_harvest_of_a_matching_tab_is_not_failed_by_a_saved_answer_it_did_not_show() {
+    let args = ["--harvest", "--browser-tab", "PUBLIC-own"];
+    let code = view_tab_under_schema("completed", &args, r#"{"x":1}"#).await;
     assert_eq!(code, 0);
 }
