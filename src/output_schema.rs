@@ -47,16 +47,15 @@ pub fn load(path: &Path) -> Result<Value> {
     std::fs::File::open(path)
         .and_then(|file| file.take(MAX_BYTES as u64 + 1).read_to_end(&mut bytes))
         .with_context(|| format!("Cannot read the output schema {}", path.display()))?;
+    // The size comes first: a cut inside a multi-byte character must not hide it.
+    ensure_size(bytes.len()).with_context(|| format!("Output schema {}", path.display()))?;
     let text = String::from_utf8(bytes)
         .with_context(|| format!("Cannot read the output schema {}", path.display()))?;
     parse(&text).with_context(|| format!("Output schema {}", path.display()))
 }
 /// Parses schema text, refusing anything the local check cannot enforce.
 pub fn parse(text: &str) -> Result<Value> {
-    ensure!(
-        text.len() <= MAX_BYTES,
-        "The output schema is larger than 1 MiB."
-    );
+    ensure_size(text.len())?;
     let schema: Value =
         serde_json::from_str(text).context("The output schema is not valid JSON")?;
     ensure!(
@@ -69,6 +68,13 @@ pub fn parse(text: &str) -> Result<Value> {
     );
     supported(&schema, "schema")?;
     Ok(schema)
+}
+fn ensure_size(bytes: usize) -> Result<()> {
+    ensure!(
+        bytes <= MAX_BYTES,
+        "The output schema is larger than 1 MiB."
+    );
+    Ok(())
 }
 /// How many arrays and objects deep the value nests.
 fn depth(value: &Value) -> usize {
@@ -698,6 +704,12 @@ mod tests {
         assert!(error.contains("larger than 1 MiB"), "{error}");
         std::fs::write(&path, "\u{feff}{}").unwrap();
         assert!(format!("{:#}", load(&path).unwrap_err()).contains("not valid JSON"));
+        // A cut inside a multi-byte character is still named as too large.
+        let head = r#"{"description":""#;
+        let cut = format!("{head}{}\u{20ac}\"}}", "x".repeat((1 << 20) - head.len()));
+        std::fs::write(&path, cut).unwrap();
+        let error = format!("{:#}", load(&path).unwrap_err());
+        assert!(error.contains("larger than 1 MiB"), "{error}");
     }
     #[test]
     fn a_fence_is_dropped_only_when_it_holds_the_whole_answer() {
