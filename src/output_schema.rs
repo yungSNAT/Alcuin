@@ -85,13 +85,28 @@ fn depth(value: &Value) -> usize {
     };
     1 + children.into_iter().max().unwrap_or(0)
 }
-/// A non-negative whole number written in any JSON spelling (`2`, `2.0`, `2e0`).
+/// A non-negative whole number written in any JSON spelling (`2`, `2.0`, `2e0`), judged by its
+/// text so that `1e-400` is not read as 0. `-0` is the one negative sign allowed.
 fn limit(value: &Value) -> Option<u64> {
+    let Value::Number(number) = value else {
+        return None;
+    };
     value.as_u64().or_else(|| {
-        value
-            .as_f64()
-            .filter(|n| *n >= 0.0 && n.fract() == 0.0)
-            .map(|n| n as u64)
+        let text = number.to_string();
+        if text.starts_with('-') && text != "-0" {
+            return None;
+        }
+        let (mantissa, exponent) = text.split_once(['e', 'E']).unwrap_or((&text, "0"));
+        let (whole, fraction) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+        let digits = format!("{whole}{fraction}");
+        let point = i64::try_from(whole.len())
+            .ok()?
+            .saturating_add(exponent.parse::<i64>().ok()?)
+            .max(0);
+        digits
+            .get(usize::try_from(point).ok()?..)
+            .is_none_or(|tail| tail.bytes().all(|b| b == b'0'))
+            .then_some(value.as_f64().filter(|n| n.is_finite())? as u64)
     })
 }
 fn supported(schema: &Value, at: &str) -> Result<()> {
@@ -615,6 +630,7 @@ mod tests {
             "1e400",
             "2.0000000000000001",
             "-1",
+            "1e99999999999999999999",
         ] {
             for key in ["minLength", "maxLength", "minItems", "maxItems"] {
                 let error = parse(&format!(r#"{{"{key}":{text}}}"#))

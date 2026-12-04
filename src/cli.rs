@@ -2611,7 +2611,7 @@ async fn session_command(
             "--live"
         };
         let id = id.with_context(|| format!("The {option} flag requires a session ID."))?;
-        return checked(store, id, inspect_session(store, id, root, m, env).await);
+        return inspect_session(store, id, root, m, env).await;
     }
     if let Some(id) = id {
         if !ignored.is_empty() {
@@ -2750,14 +2750,14 @@ async fn inspect_session(
             if let Some(error) = completion.cleanup_error {
                 eprintln!("Recovered answer saved; browser cleanup is incomplete: {error}");
             }
-            return Ok(0);
+            return crate::output_schema::finish(store, id);
         }
         let snapshot = if flag(m, "live") {
             let tail_owned = options.reference.is_none();
             if tail_owned && let Some(answer) = completed_answer(store, id)? {
                 println!("Session {id} already completed; showing its saved answer.");
                 print_inspected_answer(store, id, root, m, &answer, &cancel)?;
-                return Ok(0);
+                return crate::output_schema::finish(store, id);
             }
             match crate::browser_inspection::live(store, id, &options, env, &cancel, |line| {
                 println!("{line}")
@@ -2778,7 +2778,7 @@ async fn inspect_session(
                         "Session {id} completed during the live tail; showing its saved answer."
                     );
                     print_inspected_answer(store, id, root, m, &answer, &cancel)?;
-                    return Ok(0);
+                    return crate::output_schema::finish(store, id);
                 }
             }
         } else {
@@ -2830,9 +2830,12 @@ async fn inspect_session(
         }
         // The session may not have saved the answer the tab showed (a run still going, one
         // recovery could not complete, or a --browser-tab), so check the text as shown.
+        if !shown {
+            return crate::output_schema::finish(store, id);
+        }
         let meta = store.require(id)?;
         let schema = &meta["options"]["outputSchema"];
-        if shown && !schema.is_null() {
+        if !schema.is_null() {
             let result = crate::output_schema::report(schema, answer);
             if result["valid"] == false {
                 eprintln!(
