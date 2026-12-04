@@ -7,6 +7,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 const SCHEMA: &str =
     r#"{"type":"object","required":["name"],"properties":{"name":{"type":"string"}}}"#;
 const PROMPT: &str = "PUBLIC restart prompt";
+const PROMPT_GOOD: &str = "PUBLIC good prompt";
 
 /// Answers one streamed Responses request per entry, then returns the request bodies.
 async fn serve(listener: tokio::net::TcpListener, answers: Vec<&'static str>) -> Vec<String> {
@@ -165,4 +166,66 @@ async fn a_restart_checks_its_answer_and_refuses_a_run_that_does_not_wait() {
     let bodies = server.await.unwrap();
     let sent: Value = serde_json::from_str(&bodies[1]).unwrap();
     assert_eq!(sent["text"]["format"]["type"], "json_schema", "{sent}");
+}
+
+/// `alcuin session <id>` prints the saved answer, so it checks it too.
+#[tokio::test]
+async fn reattaching_to_a_session_checks_the_answer_it_prints() {
+    let home = tempfile::tempdir().unwrap();
+    fs::write(home.path().join("s.json"), SCHEMA).unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(serve(listener, vec![r#"{"other":1}"#, r#"{"name":"ok"}"#]));
+    let store = SessionStore::new(home.path().to_path_buf());
+    for (prompt, code) in [(PROMPT, 3), (PROMPT_GOOD, 0)] {
+        let run = alcuin(
+            home.path(),
+            &[
+                "--prompt",
+                prompt,
+                "--no-background",
+                "--wait",
+                "--azure-endpoint",
+                &url,
+                "--azure-deployment",
+                "PUBLIC-deployment",
+                "--output-schema",
+                "s.json",
+            ],
+        )
+        .await;
+        assert_eq!(run.status.code(), Some(code), "{}", stderr(&run));
+    }
+    server.await.unwrap();
+    let all = store.list(false).unwrap();
+    let id_of = |prompt: &str| {
+        all.iter()
+            .find(|entry| entry["options"]["prompt"] == prompt)
+            .unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let (bad, good) = (id_of(PROMPT), id_of(PROMPT_GOOD));
+    let shown = alcuin(home.path(), &["session", &bad]).await;
+    assert_eq!(shown.status.code(), Some(3), "{}", stderr(&shown));
+    assert!(
+        stderr(&shown).contains("Answer does not match the output schema"),
+        "{}",
+        stderr(&shown)
+    );
+    let alias = alcuin(home.path(), &["--session", &bad]).await;
+    assert_eq!(alias.status.code(), Some(3), "{}", stderr(&alias));
+    let shown = alcuin(home.path(), &["session", &good]).await;
+    assert_eq!(shown.status.code(), Some(0), "{}", stderr(&shown));
+
+    // A session nothing checked (a detached worker that finished later) is checked on viewing.
+    let meta = store.directory(&bad).unwrap().join("meta.json");
+    let mut saved: Value = serde_json::from_slice(&fs::read(&meta).unwrap()).unwrap();
+    saved.as_object_mut().unwrap().remove("outputSchema");
+    fs::write(&meta, saved.to_string()).unwrap();
+    assert!(store.require(&bad).unwrap().get("outputSchema").is_none());
+    let shown = alcuin(home.path(), &["session", &bad]).await;
+    assert_eq!(shown.status.code(), Some(3), "{}", stderr(&shown));
+    assert_eq!(store.require(&bad).unwrap()["outputSchema"]["valid"], false);
 }

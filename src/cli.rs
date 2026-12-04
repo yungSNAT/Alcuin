@@ -1175,7 +1175,11 @@ async fn root_command(
     }
     if let Some(id) = text(matches, "session") {
         ignored_root_flags(matches)?;
-        return attach(store, id, &attach_view(matches, matches), env).await;
+        return checked(
+            store,
+            id,
+            attach(store, id, &attach_view(matches, matches), env).await,
+        );
     }
     let mut prompt = text(matches, "prompt")
         .filter(|s| !s.is_empty())
@@ -2607,13 +2611,17 @@ async fn session_command(
             "--live"
         };
         let id = id.with_context(|| format!("The {option} flag requires a session ID."))?;
-        return inspect_session(store, id, root, m, env).await;
+        return checked(store, id, inspect_session(store, id, root, m, env).await);
     }
     if let Some(id) = id {
         if !ignored.is_empty() {
             println!("Ignoring flags on session attach: {}", ignored.join(", "));
         }
-        return attach(store, id, &attach_view(root, m), env).await;
+        return checked(
+            store,
+            id,
+            attach(store, id, &attach_view(root, m), env).await,
+        );
     }
     let hours = text(m, "hours")
         .unwrap_or("24")
@@ -2842,6 +2850,13 @@ fn cancelled_inspection(result: Result<i32>) -> String {
             format!("{error:#}")
         }
         _ => "Browser inspection cancelled.".to_owned(),
+    }
+}
+/// A session view that printed an answer exits 3 when the answer misses its output schema.
+fn checked(store: &SessionStore, id: &str, shown: Result<i32>) -> Result<i32> {
+    match shown {
+        Ok(0) => crate::output_schema::finish(store, id),
+        other => other,
     }
 }
 async fn attach(
