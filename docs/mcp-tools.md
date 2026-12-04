@@ -16,7 +16,7 @@ Runs an Alcuin session through the API or ChatGPT in the browser. Only `prompt` 
 | `model` | string | Model name, as `--model` takes it |
 | `preset` | `chatgpt-pro-heavy` | Browser, `gpt-6-pro` and Pro thinking, unless other inputs override them |
 | `slug` | string | A readable session ID, as `--slug` sets it |
-| `outputSchema` | string | A JSON Schema, as JSON text, that the answer must match. An API run sends it to the provider; a browser run adds it to the prompt. The saved answer is then checked locally, and a mismatch returns an error with the reasons instead of the answer. Supports `type`, `enum`, `const`, `properties`, `required`, `additionalProperties` (`true` or `false`), `items`, `anyOf`, `minimum`, `maximum`, `minLength`, `maxLength`, `minItems` and `maxItems`; any other keyword is refused before a request is sent. Cannot be combined with `waitForCompletion: false` |
+| `outputSchema` | string | A JSON Schema, as JSON text, that the answer must match. An API run sends it to the provider; a browser run adds it to the prompt. The saved answer is then checked locally, and a mismatch returns an error with the reasons instead of the answer, and so does `wait` on that session. Supports `type`, `enum`, `const`, `properties`, `required`, `additionalProperties` (`true` or `false`), `items`, `anyOf`, `minimum`, `maximum`, `minLength`, `maxLength`, `minItems` and `maxItems`; any other keyword is refused before a request is sent. Cannot be combined with `waitForCompletion: false` |
 | `waitForCompletion` | boolean | `false` starts a detached run and returns its `sessionId` at once; call `wait` for the answer. Defaults to `true` |
 | `dryRun` | boolean | Preview the run without creating a session or opening the browser |
 | `search` | boolean | API only: turn the provider's search tool on or off |
@@ -43,7 +43,7 @@ Runs an Alcuin session through the API or ChatGPT in the browser. Only `prompt` 
 | `output` | The whole saved answer, or a dry run's preview; empty until an answer is saved |
 | `log` | The last 4,000 UTF-16 units of the session log |
 | `dryRun` | Whether this was a preview |
-| `outputSchema` | Present when the run had an `outputSchema`: the SHA-256 of the schema's compact JSON, `valid`, and up to 10 `errors` |
+| `outputSchema` | Present when the run had an `outputSchema`: the SHA-256 of the schema's compact JSON, `valid`, and up to 10 `errors`. `wait` returns it too; on a mismatch both tools return an error that carries it and not the answer |
 | `resolved` | The engine, model, files and other settings the run resolved to |
 | `models` | Each model's status, timings and usage |
 | `modelSelection` | The model the browser asked for and the label it verified |
@@ -58,7 +58,7 @@ A client that declares the MCP Tasks extension gets `consult` back as a task, to
 
 ## wait
 
-Waits for a session to finish without polling. A timeout or a cancelled request never stops the session: call `wait` again to keep waiting.
+Waits for a session to finish without polling. A timeout or a cancelled request never stops the session: call `wait` again to keep waiting. A session started with an `outputSchema` is checked here as well: `wait` returns the same error as `consult`, with the `outputSchema` result, when the saved answer does not match.
 
 | Input | Type | Meaning |
 | --- | --- | --- |

@@ -241,8 +241,7 @@ pub fn check_session(store: &SessionStore, id: &str) -> Result<Option<Value>> {
     if schema.is_null() || meta["status"] != "completed" {
         return Ok(None);
     }
-    let answer = String::from_utf8(crate::browser_runner::captured(store, id)?)
-        .context("Saved answer is not UTF-8")?;
+    let answer = crate::mcp::saved_answer(store, id, &meta)?;
     let result = report(schema, &answer);
     store.update(id, |_| Ok(Some(json!({"outputSchema":result}))))?;
     Ok(Some(result))
@@ -259,6 +258,14 @@ pub fn mismatch(result: &Value) -> String {
         "Answer does not match the output schema: {}",
         errors.join("; ")
     )
+}
+/// Refuses a run that does not wait for its answer, which could not be checked.
+pub fn require_wait(options: &Value, wait: bool) -> Result<()> {
+    ensure!(
+        wait || options.get("outputSchema").is_none(),
+        "--output-schema needs a run that waits for its answer: remove --no-wait or add --wait."
+    );
+    Ok(())
 }
 /// The exit code of a waited run that had a schema: 0, or `MISMATCH_EXIT` with the reason on stderr.
 pub fn finish(store: &SessionStore, id: &str) -> Result<i32> {
@@ -414,6 +421,29 @@ mod tests {
             let error = parse(text).unwrap_err().to_string();
             assert!(error.contains(reason), "{text}: {error}");
         }
+    }
+    #[test]
+    fn a_run_that_cannot_wait_is_refused_when_it_has_a_schema() {
+        assert!(require_wait(&json!({"prompt":"PUBLIC"}), false).is_ok());
+        assert!(require_wait(&json!({"outputSchema":{}}), true).is_ok());
+        let error = require_wait(&json!({"outputSchema":{}}), false).unwrap_err();
+        assert!(
+            error.to_string().contains("needs a run that waits"),
+            "{error}"
+        );
+    }
+    #[test]
+    fn a_completed_session_with_no_saved_answer_fails_its_schema_instead_of_erroring() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(dir.path().join("store"));
+        let options = json!({"prompt":"PUBLIC","outputSchema":{"type":"object"}});
+        let id = session(&store, dir.path(), options, None);
+        store
+            .update(&id, |_| Ok(Some(json!({"status":"completed"}))))
+            .unwrap();
+        let result = check_session(&store, &id).unwrap().unwrap();
+        assert_eq!(result["valid"], false);
+        assert_eq!(finish(&store, &id).unwrap(), MISMATCH_EXIT);
     }
     #[test]
     fn a_schema_file_is_read_relative_to_the_path_given() {

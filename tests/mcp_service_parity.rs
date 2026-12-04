@@ -1255,6 +1255,64 @@ async fn a_consult_whose_answer_misses_its_schema_withholds_the_answer() {
     assert!(!reply.contains("other"), "{reply}");
 }
 #[tokio::test]
+async fn wait_withholds_an_answer_that_consult_withheld_and_records_a_match() {
+    let home = tempfile::tempdir().unwrap();
+    let (endpoint, _) = stub(vec![
+        (200, api_reply(r#"{"other":1}"#)),
+        (200, api_reply(r#"{"name":"PUBLIC"}"#)),
+    ]);
+    let server = server(home.path(), azure(&endpoint));
+    let id_of = |reply: &str| {
+        reply
+            .strip_prefix("Session ")
+            .and_then(|rest| rest.split([':', ' ']).next())
+            .unwrap()
+            .to_owned()
+    };
+    let input = |prompt: &str| json!({"prompt":prompt,"engine":"api","outputSchema":NAME_SCHEMA});
+    let bad = server
+        .invoke(
+            "consult",
+            input("PUBLIC bad answer"),
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    let bad_id = id_of(&text(&bad));
+    let waited = server
+        .invoke("wait", json!({"id":bad_id}), &CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(waited.is_error, Some(true), "{}", text(&waited));
+    let reply = text(&waited);
+    assert!(
+        reply.contains("does not match the output schema: $.name: required property is missing"),
+        "{reply}"
+    );
+    assert!(!reply.contains("other"), "{reply}");
+    let structured = waited.structured_content.unwrap();
+    assert_eq!(structured["outputSchema"]["valid"], false, "{structured}");
+    assert_eq!(structured["sessionId"], bad_id);
+
+    let good = server
+        .invoke(
+            "consult",
+            input("PUBLIC good answer"),
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    let good_id = id_of(&text(&good));
+    let waited = server
+        .invoke("wait", json!({"id":good_id}), &CancellationToken::new())
+        .await
+        .unwrap();
+    assert_ne!(waited.is_error, Some(true), "{}", text(&waited));
+    let structured = waited.structured_content.unwrap();
+    assert_eq!(structured["output"], r#"{"name":"PUBLIC"}"#);
+    assert_eq!(structured["outputSchema"]["valid"], true, "{structured}");
+}
+#[tokio::test]
 async fn an_unusable_output_schema_is_refused_before_anything_is_sent() {
     let home = tempfile::tempdir().unwrap();
     let (endpoint, seen) = stub(vec![]);

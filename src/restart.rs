@@ -251,6 +251,7 @@ pub(crate) async fn run(
             connection.host
         );
     }
+    crate::output_schema::require_wait(&request.options, wait)?;
     request.options["waitPreference"] = json!(wait);
     ensure!(!cancel.is_cancelled(), "Restart cancelled before admission");
     let route = if request.engine == "api" {

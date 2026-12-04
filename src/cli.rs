@@ -1312,10 +1312,7 @@ async fn root_command(
         }
         wait = true;
     }
-    anyhow::ensure!(
-        wait || request.options.get("outputSchema").is_none(),
-        "--output-schema needs a run that waits for its answer: remove --no-wait or add --wait."
-    );
+    crate::output_schema::require_wait(&request.options, wait)?;
     request.options["waitPreference"] = json!(wait);
     let (session, route) = if let Some(connection) = &remote {
         (
@@ -1348,12 +1345,7 @@ async fn root_command(
     let result =
         crate::cli_execution::run(store, id, &request, wait, env, route, remote, &cancel).await;
     signal.abort();
-    match result {
-        Ok(0) if request.options.get("outputSchema").is_some() => {
-            crate::output_schema::finish(store, id)
-        }
-        result => result,
-    }
+    result
 }
 /// The root command's file inputs, without duplicates; it reports the duplicates it drops.
 fn file_inputs(matches: &ArgMatches, cwd: &Path) -> Vec<String> {
