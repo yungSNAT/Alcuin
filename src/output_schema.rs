@@ -121,7 +121,12 @@ fn supported(schema: &Value, at: &str) -> Result<()> {
                     TYPES.join(", ")
                 );
             }
-            "enum" => ensure!(value.is_array(), "{at}.enum must be an array"),
+            "enum" => {
+                let options = value
+                    .as_array()
+                    .with_context(|| format!("{at}.enum must be an array"))?;
+                ensure!(!options.is_empty(), "{at}.enum must not be empty");
+            }
             "minimum" | "maximum" => ensure!(
                 value.as_f64().is_some_and(f64::is_finite),
                 "{at}.{key} must be a number that fits a 64-bit float"
