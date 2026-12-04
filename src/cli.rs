@@ -2796,8 +2796,8 @@ async fn inspect_session(
             .as_str()
             .or_else(|| tab["lastAssistantText"].as_str())
             .unwrap_or("");
-        let written = (!flag(m, "live") || tab["state"] == "completed")
-            && print_inspected_answer(store, id, root, m, answer, &cancel)?;
+        let shown = !flag(m, "live") || tab["state"] == "completed";
+        let written = shown && print_inspected_answer(store, id, root, m, answer, &cancel)?;
         if cancel.is_cancelled() {
             bail!("Browser inspection cancelled");
         }
@@ -2827,6 +2827,20 @@ async fn inspect_session(
         .filter(|_| completion.is_none());
         if let Some(target) = close {
             crate::browser_retirement::close_harvested(store, id, target).await;
+        }
+        // The session may not have saved the answer the tab showed (a run still going, one
+        // recovery could not complete, or a --browser-tab), so check the text as shown.
+        let meta = store.require(id)?;
+        let schema = &meta["options"]["outputSchema"];
+        if shown && !schema.is_null() {
+            let result = crate::output_schema::report(schema, answer);
+            if result["valid"] == false {
+                eprintln!(
+                    "\u{2716} {} (session {id})",
+                    crate::output_schema::mismatch(&result)
+                );
+                return Ok(crate::output_schema::MISMATCH_EXIT);
+            }
         }
         Ok::<_, anyhow::Error>(0)
     }
