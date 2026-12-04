@@ -4070,12 +4070,13 @@ mod tests {
                     result => break result.unwrap(),
                 }
             };
-            let mut connection = configured.connection;
+            let mut connection = Some(configured.connection);
             let registry = configured.profile;
-            let identity = connection.identity.clone().unwrap();
+            let identity = connection.as_ref().unwrap().identity.clone().unwrap();
             let path = registry.path().to_owned();
             let disposal_store =
                 crate::sessions::SessionStore::new(home.path().join("PUBLIC-disposal-state"));
+            let mut queued_session = None;
             let result = tokio::time::timeout(
                 Duration::from_secs(30),
                 std::panic::AssertUnwindSafe(fresh_profile_case(
@@ -4090,6 +4091,7 @@ mod tests {
                     &cancel,
                     timeout,
                     &identity,
+                    &mut queued_session,
                 ))
                 .catch_unwind(),
             )
@@ -4102,10 +4104,20 @@ mod tests {
                 identity.liveness(),
                 result.as_ref().is_ok_and(|result| result.is_ok())
             );
-            let _ = connection
-                .browser
-                .disconnect_and_wait(Duration::from_secs(1))
-                .await;
+            if let Some(id) = queued_session.as_deref() {
+                let mut pending = DEFERRED_FRESH
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if let Some(index) = pending.iter().position(|(session, _)| session == id) {
+                    connection = Some(pending.remove(index).1);
+                }
+            }
+            if let Some(connection) = &connection {
+                let _ = connection
+                    .browser
+                    .disconnect_and_wait(Duration::from_secs(1))
+                    .await;
+            }
             if identity.liveness() == Liveness::Alive {
                 // SAFETY: the fixture launched this isolated process group with setsid.
                 #[cfg(unix)]
@@ -4117,7 +4129,10 @@ mod tests {
                     .args(["/F", "/T", "/PID", &identity.pid.to_string()])
                     .output();
             }
-            if let Some(mut child) = connection.child.take() {
+            if let Some(mut child) = connection
+                .as_mut()
+                .and_then(|connection| connection.child.take())
+            {
                 let _ = child.wait();
             }
             let deadline = std::time::Instant::now() + Duration::from_secs(5);
@@ -4135,7 +4150,7 @@ mod tests {
     #[allow(clippy::too_many_arguments)] // Each fixture handle the case reads stays explicit.
     async fn fresh_profile_case(
         case: &str,
-        connection: &mut ChromeConnection,
+        owned_connection: &mut Option<ChromeConnection>,
         registry: &Arc<ProfileRegistry>,
         path: &Path,
         disposal_store: &crate::sessions::SessionStore,
@@ -4145,7 +4160,9 @@ mod tests {
         cancel: &CancellationToken,
         timeout: Duration,
         identity: &ProcessIdentity,
+        queued_session: &mut Option<String>,
     ) -> Result<()> {
+        let connection = owned_connection.as_mut().unwrap();
         let disposal_id = if matches!(
             case,
             "late" | "clean" | "exit-retry" | "partial-retry" | "headless" | "missing-capability"
@@ -4280,6 +4297,48 @@ mod tests {
                 "PUBLIC fixture process inventory never settled"
             );
             tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        if case == "clean" {
+            *queued_session = disposal_id;
+            let id = queued_session.as_deref().unwrap();
+            let before = disposal_store.stored_for_update(id)?;
+            let pending = || {
+                DEFERRED_FRESH
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .iter()
+                    .any(|(session, _)| session == id)
+            };
+            defer_fresh(id, owned_connection.take().unwrap());
+            crate::browser_runner::settle_deferred_fresh(
+                disposal_store,
+                Some("PUBLIC-other-session"),
+            )
+            .await;
+            let retained = pending()
+                && identity.liveness() == Liveness::Alive
+                && path.exists()
+                && disposal_store
+                    .stored_for_update(id)
+                    .is_ok_and(|current| current == before);
+            crate::browser_runner::settle_deferred_fresh(disposal_store, Some(id)).await;
+            let saved = disposal_store.stored_for_update(id)?;
+            anyhow::ensure!(
+                retained,
+                "An unrelated acknowledgement changed the pending disposal"
+            );
+            anyhow::ensure!(
+                !pending()
+                    && identity.liveness() == Liveness::Dead
+                    && !path.exists()
+                    && saved["status"] == "completed"
+                    && saved["browser"]["runtime"]["freshProfileDisposal"]["disposition"]
+                        == "removed"
+                    && saved["browser"]["capturedAnswer"] == before["browser"]["capturedAnswer"]
+                    && crate::browser_runner::captured(disposal_store, id)? == b"PUBLIC answer",
+                "Acknowledgement failed to dispose of its own profile and preserve the saved answer"
+            );
+            return Ok(());
         }
         let settled = if case == "pre-prompt-marker" {
             fresh_retirement::TEST_DISPOSAL_STOP
@@ -4423,7 +4482,7 @@ mod tests {
             eprintln!("PUBLIC-headless-natural-exit-disposition={disposition}");
         } else if matches!(
             case,
-            "clean" | "exit-retry" | "partial-retry" | "survivor" | "pre-prompt"
+            "exit-retry" | "partial-retry" | "survivor" | "pre-prompt"
         ) {
             settled?;
             anyhow::ensure!(
