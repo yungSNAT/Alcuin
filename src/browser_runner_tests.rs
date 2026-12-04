@@ -191,6 +191,8 @@ enum Fault {
     CloseRefusedMissingCompletion,
     ForeignRetirement,
     Incomplete,
+    ResearchReport,
+    ResearchDeadline,
     File,
     FileExport,
     FileExportNoAnswer,
@@ -247,6 +249,11 @@ enum Fault {
     ImageUiWarning,
     StaleConversationCookie,
 }
+const RESEARCH_REPORT_URL: &str =
+    "https://connector_openai_deep_research-public.oaiusercontent.com/report";
+const RESEARCH_REPORT_TEXT: &str =
+    "PUBLIC complete research report with source evidence for the submitted prompt.";
+
 struct Exchange {
     fault: Fault,
     prompt: String,
@@ -273,6 +280,33 @@ struct Exchange {
     cleanup_lock: Option<DirectoryLock>,
 }
 impl Exchange {
+    fn research(&self) -> bool {
+        matches!(self.fault, Fault::ResearchReport | Fault::ResearchDeadline)
+    }
+
+    fn research_frame(&self) -> Value {
+        let reads = self
+            .trace
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|event| {
+                event["method"] == "Runtime.evaluate" && event["params"]["contextId"] == 7
+            })
+            .count();
+        let complete = matches!(self.fault, Fault::ResearchReport) && reads >= 3;
+        json!({
+            "completed":complete,
+            "researchStarted":reads >= 2 && !complete,
+            "textLength":if complete { RESEARCH_REPORT_TEXT.len() } else { 0 },
+            "planTitle":(!complete).then_some("PUBLIC research plan"),
+            "planSteps":(!complete).then_some(["PUBLIC first step", "PUBLIC second step"]),
+            "planActionText":(reads == 1).then_some("Edit"),
+            "text":complete.then_some(RESEARCH_REPORT_TEXT),
+            "html":complete.then(|| format!("<p>{RESEARCH_REPORT_TEXT}</p>")),
+        })
+    }
+
     /// Reference page gates and notices (browser_page.rs scripts).
     fn page_gate(&self, expression: &str) -> Option<Value> {
         let count = |marker: &str| {
@@ -624,6 +658,9 @@ impl Exchange {
             .and_then(|s| serde_json::from_str(s).ok())
             .expect("Browser arguments must be serialised JSON");
         let cfg = &args[0];
+        if self.research() && expression.contains("remove deep research") {
+            return json!({"selected":true,"promptMatches":true});
+        }
         if let Some(value) = self.page_gate(expression) {
             return value;
         }
@@ -1308,6 +1345,11 @@ impl Exchange {
         }
         self.result_reads += 1;
         let mut result = self.result();
+        if self.research() && cfg["sourceOnly"] == true {
+            result["scopedResearchIframeCount"] = json!(1);
+            result["researchStatus"] = json!({"accountBlocked":false,"researchActivity":true,"hasActiveScopedResearch":false,"incompleteResult":false});
+            return result;
+        }
         match self.fault {
             Fault::ContentWithheld => {
                 result["text"] = json!("This content can't be shown");
@@ -1688,7 +1730,26 @@ impl Exchange {
                     json!({})
                 }
                 "Page.getFrameTree" => {
-                    json!({"frameTree":{"frame":{"id":"FRAME-PUBLIC","url":self.url}}})
+                    let mut tree =
+                        json!({"frameTree":{"frame":{"id":"FRAME-PUBLIC","url":self.url}}});
+                    if self.research() && self.sends.load(Ordering::SeqCst) > 0 {
+                        tree["frameTree"]["childFrames"] = json!([{"frame":{"id":"FRAME-PUBLIC-REPORT","url":RESEARCH_REPORT_URL}}]);
+                    }
+                    tree
+                }
+                "Target.setAutoAttach" if self.research() => json!({}),
+                "DOM.getFrameOwner" if self.research() => {
+                    assert_eq!(request["params"]["frameId"], "FRAME-PUBLIC-REPORT");
+                    json!({"backendNodeId":17})
+                }
+                "DOM.resolveNode" if self.research() => {
+                    json!({"object":{"objectId":"PUBLIC-report-frame"}})
+                }
+                "Runtime.callFunctionOn" if self.research() => json!({"result":{"value":0}}),
+                "Runtime.releaseObject" if self.research() => json!({}),
+                "Page.createIsolatedWorld" if self.research() => json!({"executionContextId":7}),
+                "Runtime.evaluate" if self.research() && request["params"]["contextId"] == 7 => {
+                    json!({"result":{"value":self.research_frame()}})
                 }
                 "Browser.setDownloadBehavior" => self.cdp_set_download_behavior(&request),
                 "Browser.cancelDownload" => json!({}),
@@ -5699,6 +5760,82 @@ async fn a_bounded_read_polling_slowly_keeps_the_typed_answer_deadline() {
     assert!(captured(&f.store, &f.id).is_err());
     stop(f).await;
 }
+
+async fn research_fixture(fault: Fault) -> Fixture {
+    let f = fixture(fault, false).await;
+    f.store
+        .update(&f.id, |current| {
+            let browser = &current["browser"];
+            let config = merge_object(&browser["config"], &json!({"researchMode":"deep"}));
+            Ok(Some(
+                json!({"browser":merge_object(browser,&json!({"config":config}))}),
+            ))
+        })
+        .unwrap();
+    f
+}
+
+#[tokio::test]
+async fn research_plan_advances_and_publishes_the_report_for_the_submitted_turn() {
+    let f = research_fixture(Fault::ResearchReport).await;
+    let bounded = RunnerLimits {
+        answer: Duration::from_secs(8),
+        ..limits()
+    };
+    let outcome = run_within(&f, &bounded).await.unwrap();
+
+    assert_eq!(outcome["status"], "completed");
+    let metadata = f.store.require(&f.id).unwrap();
+    let runtime = &metadata["browser"]["runtime"];
+    assert_eq!(runtime["researchPlan"]["phase"], "researching");
+    assert_eq!(runtime["researchPlan"]["title"], "PUBLIC research plan");
+    assert_eq!(
+        runtime["researchPlan"]["steps"],
+        json!(["PUBLIC first step", "PUBLIC second step"])
+    );
+    assert_eq!(
+        runtime["researchActivityReceipt"],
+        crate::browser_research::activity_receipt(&metadata)
+    );
+    let log = f.store.log(&f.id).unwrap();
+    assert!(log.contains("Deep Research plan detected"), "{log}");
+    assert!(log.contains("Deep Research execution started"), "{log}");
+    assert!(log.contains(RESEARCH_REPORT_TEXT), "{log}");
+    assert!(!log.contains("PUBLIC exact owned answer"), "{log}");
+    assert_eq!(f.sends.load(Ordering::SeqCst), 1);
+    stop(f).await;
+}
+
+#[tokio::test]
+async fn research_deadline_preserves_the_active_plan_and_submitted_turn() {
+    let f = research_fixture(Fault::ResearchDeadline).await;
+    let bounded = RunnerLimits {
+        answer: Duration::from_secs(3),
+        ..limits()
+    };
+    let error = run_within(&f, &bounded).await.unwrap_err();
+
+    assert!(
+        matches!(
+            error.downcast_ref::<crate::browser_provider::Failure>(),
+            Some(crate::browser_provider::Failure::AnswerDeadline)
+        ),
+        "{error:#}"
+    );
+    assert!(format!("{error:#}").contains("deep-research-timeout"));
+    let metadata = f.store.require(&f.id).unwrap();
+    let runtime = &metadata["browser"]["runtime"];
+    assert_eq!(metadata["recoveryRequired"], true);
+    assert_eq!(runtime["researchPlan"]["phase"], "researching");
+    assert_eq!(
+        runtime["researchActivityReceipt"],
+        crate::browser_research::activity_receipt(&metadata)
+    );
+    assert!(captured(&f.store, &f.id).is_err());
+    assert_eq!(f.sends.load(Ordering::SeqCst), 1);
+    stop(f).await;
+}
+
 #[tokio::test]
 async fn a_lasting_answerless_completion_fails_typed_and_a_brief_one_completes() {
     let f = fixture(Fault::AnswerlessComplete, false).await;
