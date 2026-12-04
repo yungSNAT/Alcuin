@@ -2729,6 +2729,8 @@ async fn inspect_session(
     }
     let cancel = CancellationToken::new();
     let signal = crate::browser_signal::cancel_on_ctrl_c(cancel.clone());
+    // Set once the answer a tab showed has been checked, so the saved answer is not judged too.
+    let judged = std::sync::atomic::AtomicBool::new(false);
     let result = async {
         let options = crate::browser_inspection::InspectionOptions {
             reference: reference.map(str::to_owned),
@@ -2750,14 +2752,14 @@ async fn inspect_session(
             if let Some(error) = completion.cleanup_error {
                 eprintln!("Recovered answer saved; browser cleanup is incomplete: {error}");
             }
-            return crate::output_schema::finish(store, id);
+            return Ok(0);
         }
         let snapshot = if flag(m, "live") {
             let tail_owned = options.reference.is_none();
             if tail_owned && let Some(answer) = completed_answer(store, id)? {
                 println!("Session {id} already completed; showing its saved answer.");
                 print_inspected_answer(store, id, root, m, &answer, &cancel)?;
-                return crate::output_schema::finish(store, id);
+                return Ok(0);
             }
             match crate::browser_inspection::live(store, id, &options, env, &cancel, |line| {
                 println!("{line}")
@@ -2778,7 +2780,7 @@ async fn inspect_session(
                         "Session {id} completed during the live tail; showing its saved answer."
                     );
                     print_inspected_answer(store, id, root, m, &answer, &cancel)?;
-                    return crate::output_schema::finish(store, id);
+                    return Ok(0);
                 }
             }
         } else {
@@ -2797,6 +2799,7 @@ async fn inspect_session(
             .or_else(|| tab["lastAssistantText"].as_str())
             .unwrap_or("");
         let shown = !flag(m, "live") || tab["state"] == "completed";
+        judged.store(shown, std::sync::atomic::Ordering::Relaxed);
         let written = shown && print_inspected_answer(store, id, root, m, answer, &cancel)?;
         if cancel.is_cancelled() {
             bail!("Browser inspection cancelled");
@@ -2830,12 +2833,9 @@ async fn inspect_session(
         }
         // The session may not have saved the answer the tab showed (a run still going, one
         // recovery could not complete, or a --browser-tab), so check the text as shown.
-        if !shown {
-            return crate::output_schema::finish(store, id);
-        }
         let meta = store.require(id)?;
         let schema = &meta["options"]["outputSchema"];
-        if !schema.is_null() {
+        if shown && !schema.is_null() {
             let result = crate::output_schema::report(schema, answer);
             if result["valid"] == false {
                 eprintln!(
@@ -2853,7 +2853,12 @@ async fn inspect_session(
         eprintln!("{}", cancelled_inspection(result));
         return Ok(130);
     }
-    result
+    match result {
+        Ok(0) if !judged.load(std::sync::atomic::Ordering::Relaxed) => {
+            crate::output_schema::finish(store, id)
+        }
+        other => other,
+    }
 }
 /// Reference sessionCommand: a cancelled inspection reports the cancellation; another failure
 /// keeps its own diagnostics.
