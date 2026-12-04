@@ -116,7 +116,10 @@ fn supported(schema: &Value, at: &str) -> Result<()> {
                 );
             }
             "enum" => ensure!(value.is_array(), "{at}.enum must be an array"),
-            "minimum" | "maximum" => ensure!(value.is_number(), "{at}.{key} must be a number"),
+            "minimum" | "maximum" => ensure!(
+                value.as_f64().is_some_and(f64::is_finite),
+                "{at}.{key} must be a number that fits a 64-bit float"
+            ),
             "minLength" | "maxLength" | "minItems" | "maxItems" => ensure!(
                 limit(value).is_some(),
                 "{at}.{key} must be a non-negative integer"
@@ -145,6 +148,7 @@ fn supported(schema: &Value, at: &str) -> Result<()> {
                 let options = value
                     .as_array()
                     .with_context(|| format!("{at}.anyOf must be an array"))?;
+                ensure!(!options.is_empty(), "{at}.anyOf must not be empty");
                 for (index, child) in options.iter().enumerate() {
                     supported(child, &format!("{at}.anyOf[{index}]"))?;
                 }
@@ -744,6 +748,28 @@ mod tests {
             .update(&id, |_| Ok(Some(json!({"status":"error"}))))
             .unwrap();
         assert_eq!(check_session(&store, &id).unwrap(), None);
+    }
+    #[test]
+    fn a_schema_nothing_can_satisfy_is_refused() {
+        for (text, reason) in [
+            (r#"{"anyOf":[]}"#, "schema.anyOf must not be empty"),
+            (
+                r#"{"properties":{"a":{"anyOf":[]}}}"#,
+                "schema.properties.a.anyOf must not be empty",
+            ),
+            (
+                r#"{"maximum":1e309}"#,
+                "schema.maximum must be a number that fits a 64-bit float",
+            ),
+            (
+                r#"{"minimum":-1e309}"#,
+                "schema.minimum must be a number that fits a 64-bit float",
+            ),
+        ] {
+            let error = parse(text).unwrap_err().to_string();
+            assert!(error.contains(reason), "{text}: {error}");
+        }
+        assert!(parse(r#"{"maximum":170141183460469231731687303715884105728}"#).is_ok());
     }
     #[test]
     fn a_schema_file_is_read_relative_to_the_path_given() {
