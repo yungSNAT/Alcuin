@@ -122,6 +122,9 @@ Options:
   --write-output <path>                 Write only the final assistant message
                                         to this file (overwrites; multi-model
                                         appends .<model> before the extension).
+                                        With --output-schema the file is
+                                        written before the check, so an exit 3
+                                        leaves the unmatched answer in it.
   --write-artifacts                     Also export captured browser files
                                         beside --write-output without
                                         overwriting existing files (browser runs

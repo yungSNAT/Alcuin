@@ -73,7 +73,7 @@ A bare argument is the prompt, as `-p` gives it.
 
 | Option | What it does |
 | --- | --- |
-| `--write-output <path>` | Write only the final answer to this file, overwriting it |
+| `--write-output <path>` | Write only the final answer to this file, overwriting it. With `--output-schema` the file is written before the check, so a run that exits 3 leaves the answer that did not match in it: read it only after exit 0 |
 | `--write-artifacts` | Also save files the browser run captured, beside `--write-output`, without overwriting |
 | `--allow-partial` | Exit 0 for a multi-model run when at least one model succeeds |
 | `--partial <mode>` | Multi-model failure policy: `fail` or `ok` |
@@ -147,7 +147,7 @@ Attaches to a session, or lists recent ones without an ID. It takes `--hours`, `
 | `--path` | Print the session's stored paths instead of attaching |
 | `--harvest` | Re-read the session's browser tab and save the latest answer |
 | `--live` | Follow the tab until the answer completes, stalls or detaches |
-| `--write-output <path>` | Write what `--harvest` or `--live` read to this file |
+| `--write-output <path>` | Write what `--harvest` or `--live` read to this file, before any `--output-schema` check, so an exit 3 leaves the unmatched answer in it |
 | `--browser-tab <ref>` | The tab to read, instead of the one saved |
 | `--no-recover` | Do not reopen the saved conversation when no tab is open |
 
