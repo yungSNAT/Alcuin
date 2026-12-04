@@ -318,10 +318,9 @@ async fn view_tab_under_schema(status: &str, args: &[&str], answer: &str) -> i32
     all.extend_from_slice(args);
     let root = parser().try_get_matches_from(all).unwrap();
     let m = root.subcommand_matches("session").unwrap();
-    let code = inspect_session(&store, &id, &root, m, &Environment::new())
+    inspect_session(&store, &id, &root, m, &Environment::new())
         .await
-        .unwrap();
-    code
+        .unwrap()
 }
 
 /// A harvest of a session that ended in error checks the answer it printed, saved or not.
