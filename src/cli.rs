@@ -2611,7 +2611,7 @@ async fn session_command(
             "--live"
         };
         let id = id.with_context(|| format!("The {option} flag requires a session ID."))?;
-        return checked(store, id, inspect_session(store, id, root, m, env).await);
+        return inspect_session(store, id, root, m, env).await;
     }
     if let Some(id) = id {
         if !ignored.is_empty() {
@@ -2729,6 +2729,8 @@ async fn inspect_session(
     }
     let cancel = CancellationToken::new();
     let signal = crate::browser_signal::cancel_on_ctrl_c(cancel.clone());
+    // Set once the answer a tab showed has been checked, so the saved answer is not judged too.
+    let judged = std::sync::atomic::AtomicBool::new(false);
     let result = async {
         let options = crate::browser_inspection::InspectionOptions {
             reference: reference.map(str::to_owned),
@@ -2797,6 +2799,7 @@ async fn inspect_session(
             .or_else(|| tab["lastAssistantText"].as_str())
             .unwrap_or("");
         let shown = !flag(m, "live") || tab["state"] == "completed";
+        judged.store(shown, std::sync::atomic::Ordering::Relaxed);
         let written = shown && print_inspected_answer(store, id, root, m, answer, &cancel)?;
         if cancel.is_cancelled() {
             bail!("Browser inspection cancelled");
@@ -2850,7 +2853,12 @@ async fn inspect_session(
         eprintln!("{}", cancelled_inspection(result));
         return Ok(130);
     }
-    result
+    match result {
+        Ok(0) if !judged.load(std::sync::atomic::Ordering::Relaxed) => {
+            crate::output_schema::finish(store, id)
+        }
+        other => other,
+    }
 }
 /// Reference sessionCommand: a cancelled inspection reports the cancellation; another failure
 /// keeps its own diagnostics.
