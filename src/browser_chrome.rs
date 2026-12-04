@@ -4036,6 +4036,7 @@ mod tests {
         let timeout = Duration::from_secs(10);
         for case in [
             "clean",
+            "queued-at-teardown",
             "keep",
             "foreign",
             "pre-prompt",
@@ -4104,6 +4105,13 @@ mod tests {
                         .any(|(session, _)| session == id)
                 };
                 defer_fresh(id, connection.take().unwrap());
+                if case == "queued-at-teardown" {
+                    anyhow::ensure!(
+                        pending(),
+                        "The fixture connection was not queued for teardown"
+                    );
+                    return Ok(());
+                }
                 crate::browser_runner::settle_deferred_fresh(
                     &disposal_store,
                     Some("PUBLIC-other-session"),
@@ -4157,6 +4165,7 @@ mod tests {
                     connection = Some(pending.remove(index).1);
                 }
             }
+            let recovered = connection.is_some();
             if let Some(connection) = &connection {
                 let _ = connection
                     .browser
@@ -4187,6 +4196,12 @@ mod tests {
             assert_eq!(identity.liveness(), Liveness::Dead);
             eprintln!("PUBLIC-fresh-{case}-Chromium-{}=dead", identity.pid);
             result.unwrap().unwrap();
+            if case == "queued-at-teardown" {
+                assert!(
+                    recovered,
+                    "Teardown did not recover the queued fixture connection"
+                );
+            }
         }
     }
     /// One disposal case of a fresh ordinary profile: whether its disposal keeps, refuses or
@@ -4208,7 +4223,13 @@ mod tests {
     ) -> Result<Option<String>> {
         let disposal_id = if matches!(
             case,
-            "late" | "clean" | "exit-retry" | "partial-retry" | "headless" | "missing-capability"
+            "late"
+                | "clean"
+                | "queued-at-teardown"
+                | "exit-retry"
+                | "partial-retry"
+                | "headless"
+                | "missing-capability"
         ) {
             Some(fresh_retirement::saved_disposal_fixture(
                 connection,
@@ -4341,7 +4362,7 @@ mod tests {
             );
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        let settled = if case == "clean" {
+        let settled = if matches!(case, "clean" | "queued-at-teardown") {
             return Ok(disposal_id);
         } else if case == "pre-prompt-marker" {
             fresh_retirement::TEST_DISPOSAL_STOP
