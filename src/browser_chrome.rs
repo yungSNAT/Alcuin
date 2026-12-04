@@ -4221,16 +4221,12 @@ mod tests {
         timeout: Duration,
         identity: &ProcessIdentity,
     ) -> Result<Option<String>> {
-        let disposal_id = if matches!(
-            case,
-            "late"
-                | "clean"
-                | "queued-at-teardown"
-                | "exit-retry"
-                | "partial-retry"
-                | "headless"
-                | "missing-capability"
-        ) {
+        let deferred = matches!(case, "clean" | "queued-at-teardown");
+        let disposal_id = if deferred
+            || matches!(
+                case,
+                "late" | "exit-retry" | "partial-retry" | "headless" | "missing-capability"
+            ) {
             Some(fresh_retirement::saved_disposal_fixture(
                 connection,
                 disposal_store,
@@ -4362,7 +4358,7 @@ mod tests {
             );
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        let settled = if matches!(case, "clean" | "queued-at-teardown") {
+        let settled = if deferred {
             return Ok(disposal_id);
         } else if case == "pre-prompt-marker" {
             fresh_retirement::TEST_DISPOSAL_STOP
