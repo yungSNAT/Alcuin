@@ -171,6 +171,12 @@ fn equal(a: &Value, b: &Value) -> bool {
         _ => a == b,
     }
 }
+/// Whether a number lies on the wrong side (`bad`) of a bound, or cannot be compared with it.
+fn breaks(number: &Number, bound: &Value, bad: Ordering) -> bool {
+    bound
+        .as_number()
+        .is_some_and(|bound| compare(number, bound).is_none_or(|order| order == bad))
+}
 fn plural(count: u64) -> String {
     format!("{count} item{}", if count == 1 { "" } else { "s" })
 }
@@ -209,11 +215,11 @@ fn check(value: &Value, schema: &Value, at: &str, errors: &mut Vec<String>) {
     {
         errors.push(format!("{at}: matches none of the anyOf options"));
     }
-    if let Some(number) = value.as_f64() {
-        if schema["minimum"].as_f64().is_some_and(|min| number < min) {
+    if let Some(number) = value.as_number() {
+        if breaks(number, &schema["minimum"], Ordering::Less) {
             errors.push(format!("{at}: below the minimum {}", schema["minimum"]));
         }
-        if schema["maximum"].as_f64().is_some_and(|max| number > max) {
+        if breaks(number, &schema["maximum"], Ordering::Greater) {
             errors.push(format!("{at}: above the maximum {}", schema["maximum"]));
         }
     }
@@ -588,6 +594,27 @@ mod tests {
         ] {
             assert!(parse(&format!(r#"{{"type":"{name}"}}"#)).is_ok(), "{name}");
         }
+    }
+    #[test]
+    fn a_bound_compares_exact_integers_and_fails_a_number_it_cannot_compare() {
+        let outside = [
+            (r#"{"maximum":9007199254740992}"#, "9007199254740993"),
+            (r#"{"maximum":9223372036854775807}"#, "9223372036854775808"),
+            (
+                r#"{"minimum":-9223372036854775808}"#,
+                "-9223372036854775809",
+            ),
+            (r#"{"maximum":1e308}"#, "1e309"),
+            (r#"{"minimum":1}"#, "0.5"),
+        ];
+        assert_eq!(verdicts(&outside), [false; 5]);
+        let inside = [
+            (r#"{"maximum":9007199254740993}"#, "9007199254740993"),
+            (r#"{"minimum":1}"#, "1.0"),
+            (r#"{"maximum":5.5}"#, "5.5"),
+            (r#"{"minimum":-1e2}"#, "-99"),
+        ];
+        assert_eq!(verdicts(&inside), [true; 4]);
     }
     #[test]
     fn a_schema_file_is_read_relative_to_the_path_given() {
