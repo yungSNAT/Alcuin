@@ -1313,6 +1313,62 @@ async fn wait_withholds_an_answer_that_consult_withheld_and_records_a_match() {
     assert_eq!(structured["outputSchema"]["valid"], true, "{structured}");
 }
 #[tokio::test]
+async fn wait_checks_a_partial_answer_too() {
+    // A browser run can end `partial` with an answer saved; `check_session` is shared with
+    // `consult`, which an API run cannot take to `partial`.
+    let home = tempfile::tempdir().unwrap();
+    let (endpoint, _) = stub(vec![
+        (200, api_reply(r#"{"other":1}"#)),
+        (200, api_reply(r#"{"name":"PUBLIC"}"#)),
+    ]);
+    let server = server(home.path(), azure(&endpoint));
+    let cancel = CancellationToken::new();
+    let mut ids = vec![];
+    for prompt in ["PUBLIC partial bad", "PUBLIC partial good"] {
+        let reply = server
+            .invoke(
+                "consult",
+                json!({"prompt":prompt,"engine":"api","outputSchema":NAME_SCHEMA}),
+                &cancel,
+            )
+            .await
+            .unwrap();
+        let id = server
+            .store
+            .list(false)
+            .unwrap()
+            .into_iter()
+            .find(|entry| entry["options"]["prompt"] == prompt);
+        let id = id.unwrap()["id"].as_str().unwrap().to_owned();
+        server
+            .store
+            .update(&id, |_| {
+                Ok(Some(json!({"status":"partial","outputSchema":null})))
+            })
+            .unwrap();
+        assert_eq!(reply.is_error == Some(true), prompt.ends_with("bad"));
+        ids.push(id);
+    }
+    let bad = server
+        .invoke("wait", json!({"id":ids[0]}), &cancel)
+        .await
+        .unwrap();
+    assert_eq!(bad.is_error, Some(true), "{}", text(&bad));
+    assert!(!text(&bad).contains("other"), "{}", text(&bad));
+    assert_eq!(
+        bad.structured_content.unwrap()["outputSchema"]["valid"],
+        false
+    );
+    let good = server
+        .invoke("wait", json!({"id":ids[1]}), &cancel)
+        .await
+        .unwrap();
+    assert_ne!(good.is_error, Some(true), "{}", text(&good));
+    let structured = good.structured_content.unwrap();
+    assert_eq!(structured["status"], "partial");
+    assert_eq!(structured["outputSchema"]["valid"], true, "{structured}");
+}
+#[tokio::test]
 async fn an_unusable_output_schema_is_refused_before_anything_is_sent() {
     let home = tempfile::tempdir().unwrap();
     let (endpoint, seen) = stub(vec![]);

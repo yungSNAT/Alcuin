@@ -324,7 +324,7 @@ pub fn report(schema: &Value, answer: &str) -> Value {
 pub fn check_session(store: &SessionStore, id: &str) -> Result<Option<Value>> {
     let meta = store.require(id)?;
     let schema = &meta["options"]["outputSchema"];
-    if schema.is_null() || meta["status"] != "completed" {
+    if schema.is_null() || !crate::sessions::answered(&meta["status"]) {
         return Ok(None);
     }
     let answer = crate::mcp::saved_answer(store, id, &meta)?;
@@ -707,6 +707,21 @@ mod tests {
                 "{answer:?}: {result}"
             );
         }
+    }
+    #[test]
+    fn a_partial_session_is_checked_like_a_completed_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(dir.path().join("store"));
+        let options = json!({"prompt":"PUBLIC","outputSchema":{"type":"object"}});
+        let id = session(&store, dir.path(), options, Some("[1]"));
+        store
+            .update(&id, |_| Ok(Some(json!({"status":"partial"}))))
+            .unwrap();
+        assert_eq!(check_session(&store, &id).unwrap().unwrap()["valid"], false);
+        store
+            .update(&id, |_| Ok(Some(json!({"status":"error"}))))
+            .unwrap();
+        assert_eq!(check_session(&store, &id).unwrap(), None);
     }
     #[test]
     fn a_schema_file_is_read_relative_to_the_path_given() {
