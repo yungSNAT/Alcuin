@@ -259,3 +259,33 @@ fn known_model_overrides_preserve_source_defaults_validation_and_usage_cost() {
         .is_err()
     );
 }
+#[test]
+fn an_output_schema_goes_to_both_wire_formats_and_a_plain_run_sends_none() {
+    use alcuin::providers::build_request;
+    let schema = json!({"type":"object"});
+    let mut body = build_request(
+        "gpt-6-astra",
+        &json!({"outputSchema":schema}),
+        "PUBLIC",
+        "PUBLIC",
+    )
+    .unwrap();
+    assert_eq!(
+        body["text"],
+        json!({"format":{"type":"json_schema","name":"alcuin_output","schema":schema}})
+    );
+    body["reasoning"].as_object_mut().unwrap().remove("mode");
+    assert_eq!(
+        chat_request(&body).unwrap()["response_format"],
+        json!({"type":"json_schema","json_schema":{"name":"alcuin_output","schema":schema}})
+    );
+    let mut plain = build_request("gpt-6-astra", &json!({}), "PUBLIC", "PUBLIC").unwrap();
+    assert!(plain.get("text").is_none());
+    plain["reasoning"].as_object_mut().unwrap().remove("mode");
+    assert!(
+        chat_request(&plain)
+            .unwrap()
+            .get("response_format")
+            .is_none()
+    );
+}

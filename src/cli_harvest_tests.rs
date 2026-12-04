@@ -280,3 +280,74 @@ async fn a_harvest_to_dev_stdout_returns_no_output_path_and_retains_the_tab() {
         .unwrap();
     assert_eq!(record["disposition"]["decision"], "retained");
 }
+
+/// The exit code of `session <id> <args>` on a session whose run had an output schema, read
+/// from a fake tab that shows `answer`.
+async fn view_tab_under_schema(status: &str, args: &[&str], answer: &str) -> i32 {
+    let page = json!({"targetId":"PUBLIC-own","type":"page","url":URL});
+    let listed = json!([page.clone()]);
+    let text = answer.to_owned();
+    let browser = fake::browser(listed, move |request| match request.method.as_str() {
+        "Target.getTargets" => Reply::Result(json!({"targetInfos":[page.clone()]})),
+        "Target.attachToTarget" => Reply::Result(json!({"sessionId":"PUBLIC-observation"})),
+        "Runtime.evaluate" => Reply::value(json!({"url":URL,"assistantCount":1,
+            "assistantFollowsLatestUser":true,"lastAssistantText":text,
+            "assistantSnapshot":{"text":text},"lastUserText":"PUBLIC prompt",
+            "promptReady":true,"stopExists":false,"completionVisible":true})),
+        _ => Reply::ok(),
+    })
+    .await;
+    let home = tempfile::tempdir().unwrap();
+    let store = SessionStore::new(home.path().join(".oracle"));
+    let schema = json!({"type":"object","required":["x"]});
+    let id = store
+        .create(
+            json!({"prompt":"PUBLIC prompt","model":"gpt-6-pro","mode":"browser","outputSchema":schema}),
+            home.path(),
+            None,
+        )
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let ws = browser.browser_ws();
+    store.update(&id,|_|Ok(Some(json!({"status":status,"mode":"browser","browser":{"config":{"inputTimeoutMs":10_000},"runtime":{
+        "chromeHost":"127.0.0.1","chromePort":browser.port,"chromeBrowserWSEndpoint":ws,
+        "chromeTargetId":"PUBLIC-own","conversationId":"public-conversation","tabUrl":URL}}})))).unwrap();
+    let mut all = vec!["alcuin", "session", &id];
+    all.extend_from_slice(args);
+    let root = parser().try_get_matches_from(all).unwrap();
+    let m = root.subcommand_matches("session").unwrap();
+    inspect_session(&store, &id, &root, m, &Environment::new())
+        .await
+        .unwrap()
+}
+
+/// A harvest of a session that ended in error checks the answer it printed, saved or not.
+#[tokio::test]
+async fn a_harvest_that_saves_nothing_still_checks_the_answer_it_printed() {
+    let code = view_tab_under_schema("error", &["--harvest"], r#"{"y":1}"#).await;
+    assert_eq!(code, 3);
+    let code = view_tab_under_schema("error", &["--harvest"], r#"{"x":1}"#).await;
+    assert_eq!(code, 0);
+}
+
+/// `--browser-tab` names a tab the session never saved, and its answer is checked all the same.
+#[tokio::test]
+async fn a_harvest_of_a_named_tab_checks_the_answer_it_printed() {
+    let args = ["--harvest", "--browser-tab", "PUBLIC-own"];
+    let code = view_tab_under_schema("error", &args, r#"{"y":1}"#).await;
+    assert_eq!(code, 3);
+    let code = view_tab_under_schema("error", &args, r#"{"x":1}"#).await;
+    assert_eq!(code, 0);
+}
+
+/// `--live` on a tab that completes checks the answer it printed whilst the run is still going.
+#[tokio::test]
+async fn a_live_tail_that_completes_checks_the_answer_it_printed() {
+    let args = ["--live", "--browser-tab", "PUBLIC-own"];
+    let code = view_tab_under_schema("running", &args, r#"{"y":1}"#).await;
+    assert_eq!(code, 3);
+    let code = view_tab_under_schema("running", &args, r#"{"x":1}"#).await;
+    assert_eq!(code, 0);
+}

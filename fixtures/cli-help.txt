@@ -83,6 +83,12 @@ Options:
                                         it. A follow-up is kept too, as is an
                                         Azure OpenAI background run; other API
                                         runs are not.
+  --output-schema <file>                JSON Schema file for the answer. API runs
+                                        send it to the provider; browser runs add
+                                        it to the prompt. Every answer is then
+                                        checked locally (exit 3 if it does not
+                                        match) and the result saved with the
+                                        session. Needs a run that waits.
   --http-timeout <ms|s|m|h>             HTTP client timeout for API requests
                                         (default 20m).
   --zombie-timeout <ms|s|m|h>           Override stale-session cutoff used by
@@ -116,6 +122,9 @@ Options:
   --write-output <path>                 Write only the final assistant message
                                         to this file (overwrites; multi-model
                                         appends .<model> before the extension).
+                                        With --output-schema the file is
+                                        written before the check, so an exit 3
+                                        leaves the unmatched answer in it.
   --write-artifacts                     Also export captured browser files
                                         beside --write-output without
                                         overwriting existing files (browser runs

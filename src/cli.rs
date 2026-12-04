@@ -1175,7 +1175,11 @@ async fn root_command(
     }
     if let Some(id) = text(matches, "session") {
         ignored_root_flags(matches)?;
-        return attach(store, id, &attach_view(matches, matches), env).await;
+        return checked(
+            store,
+            id,
+            attach(store, id, &attach_view(matches, matches), env).await,
+        );
     }
     let mut prompt = text(matches, "prompt")
         .filter(|s| !s.is_empty())
@@ -1312,6 +1316,7 @@ async fn root_command(
         }
         wait = true;
     }
+    crate::output_schema::require_wait(&request.options, wait)?;
     request.options["waitPreference"] = json!(wait);
     let (session, route) = if let Some(connection) = &remote {
         (
@@ -1523,6 +1528,9 @@ fn root_input(
     }
     if flag(matches, "store") {
         input["store"] = json!(true);
+    }
+    if let Some(path) = text(matches, "output-schema") {
+        input["outputSchema"] = crate::output_schema::load(&prompts::absolute(cwd, path))?;
     }
     if flag(matches, "browser-inline-files") {
         input["browserAttachments"] = json!("never");
@@ -2137,6 +2145,7 @@ const ROOT_RUN_FLAGS: &[&str] = &[
     "background",
     "no-background",
     "store",
+    "output-schema",
     "http-timeout",
     "preview",
     "dry-run",
@@ -2602,13 +2611,17 @@ async fn session_command(
             "--live"
         };
         let id = id.with_context(|| format!("The {option} flag requires a session ID."))?;
-        return inspect_session(store, id, root, m, env).await;
+        return checked(store, id, inspect_session(store, id, root, m, env).await);
     }
     if let Some(id) = id {
         if !ignored.is_empty() {
             println!("Ignoring flags on session attach: {}", ignored.join(", "));
         }
-        return attach(store, id, &attach_view(root, m), env).await;
+        return checked(
+            store,
+            id,
+            attach(store, id, &attach_view(root, m), env).await,
+        );
     }
     let hours = text(m, "hours")
         .unwrap_or("24")
@@ -2783,8 +2796,8 @@ async fn inspect_session(
             .as_str()
             .or_else(|| tab["lastAssistantText"].as_str())
             .unwrap_or("");
-        let written = (!flag(m, "live") || tab["state"] == "completed")
-            && print_inspected_answer(store, id, root, m, answer, &cancel)?;
+        let shown = !flag(m, "live") || tab["state"] == "completed";
+        let written = shown && print_inspected_answer(store, id, root, m, answer, &cancel)?;
         if cancel.is_cancelled() {
             bail!("Browser inspection cancelled");
         }
@@ -2815,6 +2828,20 @@ async fn inspect_session(
         if let Some(target) = close {
             crate::browser_retirement::close_harvested(store, id, target).await;
         }
+        // The session may not have saved the answer the tab showed (a run still going, one
+        // recovery could not complete, or a --browser-tab), so check the text as shown.
+        let meta = store.require(id)?;
+        let schema = &meta["options"]["outputSchema"];
+        if shown && !schema.is_null() {
+            let result = crate::output_schema::report(schema, answer);
+            if result["valid"] == false {
+                eprintln!(
+                    "\u{2716} {} (session {id})",
+                    crate::output_schema::mismatch(&result)
+                );
+                return Ok(crate::output_schema::MISMATCH_EXIT);
+            }
+        }
         Ok::<_, anyhow::Error>(0)
     }
     .await;
@@ -2837,6 +2864,13 @@ fn cancelled_inspection(result: Result<i32>) -> String {
             format!("{error:#}")
         }
         _ => "Browser inspection cancelled.".to_owned(),
+    }
+}
+/// A session view that printed an answer exits 3 when the answer misses its output schema.
+fn checked(store: &SessionStore, id: &str, shown: Result<i32>) -> Result<i32> {
+    match shown {
+        Ok(0) => crate::output_schema::finish(store, id),
+        other => other,
     }
 }
 async fn attach(

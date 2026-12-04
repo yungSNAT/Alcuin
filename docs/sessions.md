@@ -47,7 +47,7 @@ alcuin session <id> --live
 
 ## Partial answers
 
-A run that saved an answer which may be cut ends as `partial`, with `response.status: incomplete` and the reason in `response.incompleteReason`. `--browser-end-marker` (MCP `browserEndMarker`, config `browser.endMarker`) asks ChatGPT to finish with a line unique to the run, and saves any answer without it as `partial`; the marker stays in the saved answer. It needs one turn and a local browser. Without a marker, a local 1 or 2 character answer to a prompt of 1,000 tokens or more is also `partial`; results from `--remote-host` are not size checked. A foreground or `--wait` run saved as `partial` prints a notice and exits 1; the text is still kept in the session and any `--write-output` file. `alcuin session <id>` shows the same notice and exits 0.
+A run that saved an answer which may be cut ends as `partial`, with `response.status: incomplete` and the reason in `response.incompleteReason`. `--browser-end-marker` (MCP `browserEndMarker`, config `browser.endMarker`) asks ChatGPT to finish with a line unique to the run, and saves any answer without it as `partial`; the marker stays in the saved answer. It needs one turn and a local browser. Without a marker, a local 1 or 2 character answer to a prompt of 1,000 tokens or more is also `partial`; results from `--remote-host` are not size checked. A foreground or `--wait` run saved as `partial` prints a notice and exits 1; the text is still kept in the session and any `--write-output` file. `alcuin session <id>` shows the same notice and exits 0, or 3 when the run had an `--output-schema` the answer does not match.
 
 ## Check an answer's evidence
 

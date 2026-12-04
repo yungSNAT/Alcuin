@@ -2348,6 +2348,11 @@ async fn api_run(extra: &[&str], usage: Value, detached: bool) -> String {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let home = tempfile::tempdir().unwrap();
     fs::write(home.path().join("PUBLIC-source.rs"), "fn public() {}\n").unwrap();
+    fs::write(
+        home.path().join("PUBLIC-schema.json"),
+        r#"{"type":"object"}"#,
+    )
+    .unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let server = tokio::spawn(async move {
@@ -2437,18 +2442,33 @@ async fn api_run(extra: &[&str], usage: Value, detached: bool) -> String {
     .unwrap()
     .unwrap();
     let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    // The synthetic answer is not JSON, so a run with a schema ends with the mismatch code.
+    let schema = extra.contains(&"--output-schema");
     assert_eq!(
         output.status.code(),
-        Some(0),
+        Some(if schema { 3 } else { 0 }),
         "{stdout}{}",
         String::from_utf8_lossy(&output.stderr)
     );
+    if schema {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr
+                .contains("Answer does not match the output schema: the answer is not valid JSON"),
+            "{stderr}"
+        );
+    }
     assert!(!stdout.contains("PUBLIC-synthetic-key"));
     // OpenAI keeps a response whose request omits `store`, so it is always sent.
     let sent_store = |request: Vec<u8>| {
         let end = request.windows(4).position(|b| b == b"\r\n\r\n").unwrap();
         let body: Value = serde_json::from_slice(&request[end + 4..]).unwrap();
         assert_eq!(body["store"], extra.contains(&"--store"), "{body}");
+        assert_eq!(
+            body["text"]["format"]["type"] == "json_schema",
+            schema,
+            "{body}"
+        );
     };
     if !detached {
         sent_store(server.await.unwrap());
@@ -3126,4 +3146,38 @@ async fn inspection_cli_harvest_writes_completed_reopened_answer_and_reports_clo
         "{stderr}"
     );
     assert_eq!(close_calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn an_api_run_whose_answer_misses_its_schema_exits_3() {
+    // `api_run` checks the schema in the request and the exit code.
+    foreground_api_run(&["--output-schema", "PUBLIC-schema.json"], json!({})).await;
+}
+#[test]
+fn an_output_schema_that_cannot_be_used_is_refused_before_a_session_starts() {
+    let home = tempfile::tempdir().unwrap();
+    std::fs::write(home.path().join("bad.json"), r#"{"$ref":"x"}"#).unwrap();
+    std::fs::write(home.path().join("ok.json"), r#"{"type":"object"}"#).unwrap();
+    for (args, reason) in [
+        (
+            &["--output-schema", "missing.json"][..],
+            "Cannot read the output schema",
+        ),
+        (
+            &["--output-schema", "bad.json"],
+            "keyword '$ref' is not supported",
+        ),
+        (
+            &["--output-schema", "ok.json", "--no-wait"],
+            "needs a run that waits",
+        ),
+    ] {
+        let mut all = vec!["-p", "PUBLIC", "--engine", "api"];
+        all.extend_from_slice(args);
+        let output = cli(home.path(), &all);
+        assert_eq!(output.status.code(), Some(1), "{args:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains(reason), "{args:?}: {stderr}");
+    }
+    assert!(!home.path().join("sessions").exists());
 }

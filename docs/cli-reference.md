@@ -46,6 +46,7 @@ A bare argument is the prompt, as `-p` gives it.
 | `--http-timeout <ms\|s\|m\|h>` | HTTP client timeout for API requests (20 minutes by default) |
 | `--background`, `--no-background` | Use or skip the Responses API's background mode for API runs |
 | `--store` | Keep an API run's response at OpenAI for at least 30 days, so `--followup` can continue it. A follow-up is kept too, as is an Azure OpenAI background run (Azure requires it; `--no-background` avoids it); other API runs are not |
+| `--output-schema <file>` | Check the answer against a JSON Schema file ([Output schema](#output-schema)) |
 | `--heartbeat <seconds>` | Print a progress line this often (30 by default; 0 turns it off) |
 | `--zombie-timeout <ms\|s\|m\|h>` | Age after which `alcuin status` treats a running session as stale (60 minutes by default) |
 | `--zombie-last-activity` | Measure that age from the last log activity rather than the start |
@@ -56,11 +57,23 @@ A bare argument is the prompt, as `-p` gives it.
 | `--perf-trace-path <path>` | Write that trace to this path |
 | `--debug-help` | Show the advanced and debug options and exit |
 
+## Output schema
+
+`--output-schema <file>` asks for an answer in a shape you define, and checks that it has it. The file holds a JSON Schema. Alcuin reads it before sending anything and refuses an unreadable file, invalid JSON, a file over 1 MiB, a file whose JSON nests more than 64 levels (data under `const`, `enum`, `default` and `examples` counts), a keyword it cannot check and a keyword whose value has the wrong shape (a `type` that is not one of the 7 JSON type names, a limit that is not a non-negative integer, `enum` that is not an array, an empty `enum` or `anyOf`, a `minimum` or `maximum` that has no finite 64-bit float such as `1e309`). A byte order mark at the start of the file is refused as invalid JSON. It supports `type`, `enum`, `const`, `properties`, `required`, `additionalProperties` (`true` or `false`), `items`, `anyOf`, `minimum`, `maximum`, `minLength`, `maxLength`, `minItems` and `maxItems`, and ignores `$schema`, `title`, `description`, `default`, `examples` and `$comment`.
+
+- An API run sends the schema to the provider as the response format, without `strict`, so the provider only tries to follow it and the local check decides. A browser run has no such parameter, so Alcuin adds the schema to the prompt and nothing enforces it there.
+- When the run ends, Alcuin parses the saved answer as JSON and checks it against the schema on every route, for `restart` and a follow-up as well as a first run. `alcuin session <id>` (and `--session <id>`, `--harvest`, `--live`) check the answer they show, so they too exit 3 on a mismatch, including for a run that was still going when you left it; `--harvest` and `--live` check the answer as read from the tab, saved or not. The answer may sit inside one code fence that holds the whole reply, with an optional language word after the opening fence (`json`); text before or after the fence, 2 fences and a fence that opens on JSON itself are read as they are and fail as not valid JSON. A leading byte order mark is ignored. The saved answer keeps its fence; only the check ignores it. The session records `outputSchema`: the SHA-256 of the schema's compact JSON, `valid` and up to 10 `errors`.
+- An answer that does not match exits 3 and says why on stderr. The answer stays in the session (`alcuin session <id> --render`), and a streamed API answer has already been printed by then.
+- The check runs when the run ends, so the run must wait: with `--no-wait`, or a Pro API run that detaches by default and has no `--wait`, the flag is refused. `alcuin restart <id> --no-wait` of a session that has a schema is refused the same way.
+- `minimum`, `maximum` and `enum` or `const` compare numbers by value (`1`, `1.0` and `1e0` are equal; object key order does not matter). Two integers of up to 38 digits are compared exactly; any other pair is compared as 64-bit floats, and a number that has no finite 64-bit float (such as `1e309`) fails a bound. `minLength`, `maxLength`, `minItems` and `maxItems` accept any whole number, such as `2.0`.
+- `type: integer` accepts a number whose 64-bit float value is whole: `2.0` and `1e-400` count as integers, and so does every number of magnitude 2^53 or more that has a finite 64-bit float, whatever its digits.
+- `--write-output` saves the answer before the check, so a file written by a run that exits 3 holds the answer that did not match; exit 3 is the only guard.
+
 ## Output
 
 | Option | What it does |
 | --- | --- |
-| `--write-output <path>` | Write only the final answer to this file, overwriting it |
+| `--write-output <path>` | Write only the final answer to this file, overwriting it. With `--output-schema` the file is written before the check, so a run that exits 3 leaves the answer that did not match in it: read it only after exit 0 |
 | `--write-artifacts` | Also save files the browser run captured, beside `--write-output`, without overwriting |
 | `--allow-partial` | Exit 0 for a multi-model run when at least one model succeeds |
 | `--partial <mode>` | Multi-model failure policy: `fail` or `ok` |
@@ -134,7 +147,7 @@ Attaches to a session, or lists recent ones without an ID. It takes `--hours`, `
 | `--path` | Print the session's stored paths instead of attaching |
 | `--harvest` | Re-read the session's browser tab and save the latest answer |
 | `--live` | Follow the tab until the answer completes, stalls or detaches |
-| `--write-output <path>` | Write what `--harvest` or `--live` read to this file |
+| `--write-output <path>` | Write what `--harvest` or `--live` read to this file, before any `--output-schema` check, so an exit 3 leaves the unmatched answer in it |
 | `--browser-tab <ref>` | The tab to read, instead of the one saved |
 | `--no-recover` | Do not reopen the saved conversation when no tab is open |
 

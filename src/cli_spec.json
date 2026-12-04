@@ -90,6 +90,9 @@
     "flags": "--store"
   },
   {
+    "flags": "--output-schema <file>"
+  },
+  {
     "flags": "--http-timeout <ms|s|m|h>"
   },
   {

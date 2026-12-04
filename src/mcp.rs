@@ -280,6 +280,14 @@ impl AlcuinMcp {
             .as_f64()
             .map(|n| Duration::from_secs_f64(n / 1000.0));
         let (meta, timed_out) = self.store.wait(id, timeout, cancel).await?;
+        // The answer a consult withheld for missing its schema is withheld here too.
+        let schema_check = crate::output_schema::check_session(&self.store, id)?;
+        if let Some(result) = schema_check
+            .as_ref()
+            .filter(|result| result["valid"] == false)
+        {
+            return schema_refusal(id, result);
+        }
         let output = saved_answer(&self.store, id, &meta)?;
         let log = log_tail(&self.store.log(id)?, 4000);
         let wait_status = if timed_out { "timed_out" } else { "terminal" };
@@ -291,6 +299,9 @@ impl AlcuinMcp {
         );
         let mut structured = json!({"sessionId":meta["id"],"status":meta["status"],"waitStatus":wait_status,"timedOut":timed_out,"cancelled":meta["status"]=="cancelled","output":output,"log":log});
         add_summaries(&mut structured, &meta);
+        if let Some(result) = schema_check {
+            structured["outputSchema"] = result;
+        }
         tool_result(text, structured)
     }
     /// Refuses a configuration file that failed to load: its warning would reach only the
@@ -362,6 +373,13 @@ impl AlcuinMcp {
             }
         }
         self.confine_files(&input)?;
+        if let Some(text) = input["outputSchema"].as_str() {
+            anyhow::ensure!(
+                input["waitForCompletion"] != false,
+                "outputSchema needs a run that waits for its answer: leave waitForCompletion unset."
+            );
+            input["outputSchema"] = crate::output_schema::parse(text)?;
+        }
         let config = self.configured()?;
         input["waitPreference"] = json!(input["waitForCompletion"] != false);
         let request = execution::resolve_mcp(&input, &config, &self.env, &self.cwd)?;
@@ -534,11 +552,21 @@ impl AlcuinMcp {
                 "Session {id} failed: {error}"
             ))]));
         }
+        let schema_check = crate::output_schema::check_session(&self.store, id)?;
+        if let Some(result) = schema_check
+            .as_ref()
+            .filter(|result| result["valid"] == false)
+        {
+            return schema_refusal(id, result);
+        }
         let output = saved_answer(&self.store, id, &meta)?;
         let log = log_tail(&self.store.log(id)?, 4000);
         let mut structured =
             json!({"sessionId":id,"status":meta["status"],"output":output,"log":log});
         add_summaries(&mut structured, &meta);
+        if let Some(result) = schema_check {
+            structured["outputSchema"] = result;
+        }
         let mut response = tool_result(
             format!(
                 "Session {id} ({})\n{}",
@@ -888,6 +916,14 @@ fn tool_result(text: impl Into<String>, structured: Value) -> Result<CallToolRes
         json!({"content":[{"type":"text","text":text.into()}],"structuredContent":structured}),
     )?)
 }
+/// The error for an answer that missed its schema: the reasons and the check result, not the answer.
+fn schema_refusal(id: &str, result: &Value) -> Result<CallToolResult> {
+    let text = format!("Session {id}: {}", crate::output_schema::mismatch(result));
+    let structured = json!({"sessionId":id,"outputSchema":result});
+    let mut refusal = tool_result(text, structured)?;
+    refusal.is_error = Some(true);
+    Ok(refusal)
+}
 fn session_entry(meta: &Value) -> Value {
     select(meta, &["id", "createdAt", "status", "model", "mode"])
 }
@@ -901,7 +937,7 @@ fn session_line(meta: &Value) -> String {
     )
 }
 /// The whole saved answer, or nothing whilst the session has saved none.
-fn saved_answer(store: &SessionStore, id: &str, meta: &Value) -> Result<String> {
+pub(crate) fn saved_answer(store: &SessionStore, id: &str, meta: &Value) -> Result<String> {
     if !(meta["browser"]["capturedAnswer"].is_object() || meta["capturedAnswer"].is_object()) {
         return Ok(String::new());
     }

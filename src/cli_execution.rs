@@ -406,8 +406,37 @@ pub(crate) fn inline_after_launch_error(metadata: &Value, wait: bool) -> bool {
         && metadata.get("dispatch").is_none()
 }
 
+/// Runs a prepared session; a waited run with an output schema then has its answer checked,
+/// which gives exit 3 on a mismatch, so a first run and a restart end the same way.
 #[allow(clippy::too_many_arguments)] // Execution retains the prepared route, session and explicit wait contract.
 pub(crate) async fn run(
+    store: &SessionStore,
+    id: &str,
+    request: &ResolvedRequest,
+    wait: bool,
+    environment: &Environment,
+    route: Option<(Route, Secret)>,
+    connection: Option<Connection>,
+    cancel: &CancellationToken,
+) -> Result<i32> {
+    let exit = run_session(
+        store,
+        id,
+        request,
+        wait,
+        environment,
+        route,
+        connection,
+        cancel,
+    )
+    .await?;
+    if exit == 0 && request.options.get("outputSchema").is_some() {
+        return crate::output_schema::finish(store, id);
+    }
+    Ok(exit)
+}
+#[allow(clippy::too_many_arguments)] // Execution retains the prepared route, session and explicit wait contract.
+async fn run_session(
     store: &SessionStore,
     id: &str,
     request: &ResolvedRequest,
