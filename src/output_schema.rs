@@ -1,8 +1,8 @@
 //! `--output-schema`: a JSON Schema subset the saved answer is checked against.
 use crate::{artifacts::sha256, sessions::SessionStore};
 use anyhow::{Context, Result, bail, ensure};
-use serde_json::{Value, json};
-use std::path::Path;
+use serde_json::{Number, Value, json};
+use std::{cmp::Ordering, path::Path};
 
 /// Exit code of a run whose answer does not match its schema.
 pub const MISMATCH_EXIT: i32 = 3;
@@ -122,6 +122,31 @@ fn is_type(value: &Value, name: &str) -> bool {
         _ => false,
     }
 }
+/// Two numbers by value: exact when both are integers, otherwise as 64-bit floats. `None` when
+/// either has no finite 64-bit float.
+fn compare(a: &Number, b: &Number) -> Option<Ordering> {
+    match (a.to_string().parse::<i128>(), b.to_string().parse::<i128>()) {
+        (Ok(a), Ok(b)) => Some(a.cmp(&b)),
+        _ => a.as_f64()?.partial_cmp(&b.as_f64()?),
+    }
+}
+/// JSON equality: numbers by value, arrays by element, objects by key whatever their order.
+fn equal(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::Number(a_n), Value::Number(b_n)) => {
+            compare(a_n, b_n) == Some(Ordering::Equal) || a_n == b_n
+        }
+        (Value::Array(a), Value::Array(b)) => {
+            a.len() == b.len() && a.iter().zip(b).all(|(a, b)| equal(a, b))
+        }
+        (Value::Object(a), Value::Object(b)) => {
+            a.len() == b.len()
+                && a.iter()
+                    .all(|(key, a)| b.get(key).is_some_and(|b| equal(a, b)))
+        }
+        _ => a == b,
+    }
+}
 fn plural(count: u64) -> String {
     format!("{count} item{}", if count == 1 { "" } else { "s" })
 }
@@ -142,12 +167,12 @@ fn check(value: &Value, schema: &Value, at: &str, errors: &mut Vec<String>) {
         }
     }
     if let Some(allowed) = schema["enum"].as_array()
-        && !allowed.contains(value)
+        && !allowed.iter().any(|option| equal(option, value))
     {
         errors.push(format!("{at}: not one of the allowed values"));
     }
     if let Some(expected) = schema.get("const")
-        && expected != value
+        && !equal(expected, value)
     {
         errors.push(format!("{at}: must equal the required constant"));
     }
@@ -444,6 +469,38 @@ mod tests {
         let result = check_session(&store, &id).unwrap().unwrap();
         assert_eq!(result["valid"], false);
         assert_eq!(finish(&store, &id).unwrap(), MISMATCH_EXIT);
+    }
+    fn verdicts(cases: &[(&str, &str)]) -> Vec<bool> {
+        cases
+            .iter()
+            .map(|(schema, answer)| report(&parse(schema).unwrap(), answer)["valid"] == true)
+            .collect()
+    }
+    #[test]
+    fn enum_and_const_compare_values_not_spellings() {
+        let same = [
+            (r#"{"const":1}"#, "1.0"),
+            (r#"{"type":"integer","enum":[1,2,3]}"#, "2.0"),
+            (r#"{"const":1.0}"#, "1.00"),
+            (r#"{"const":100}"#, "1e2"),
+            (r#"{"const":0}"#, "-0"),
+            (r#"{"const":0.1}"#, "0.10"),
+            (r#"{"const":{"a":1,"b":[2]}}"#, r#"{"b":[2.0],"a":1e0}"#),
+            (r#"{"enum":[[1,2]]}"#, "[1,2.0]"),
+            (r#"{"const":"x"}"#, r#""x""#),
+            (r#"{"const":1e309}"#, "1e309"),
+        ];
+        assert_eq!(verdicts(&same), [true; 10]);
+        let different = [
+            (r#"{"const":1}"#, "2.0"),
+            (r#"{"const":1}"#, "true"),
+            (r#"{"const":[1]}"#, "[1,2]"),
+            (r#"{"const":[1,2]}"#, "[1,3]"),
+            (r#"{"const":{"a":1}}"#, r#"{"a":1,"b":1}"#),
+            (r#"{"const":{"a":1}}"#, r#"{"b":1}"#),
+            (r#"{"const":{"a":1}}"#, r#"{"a":2}"#),
+        ];
+        assert_eq!(verdicts(&different), [false; 7]);
     }
     #[test]
     fn a_schema_file_is_read_relative_to_the_path_given() {
