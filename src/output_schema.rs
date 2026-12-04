@@ -27,10 +27,11 @@ const KEYWORDS: &[&str] = &[
 const TYPES: &[&str] = &[
     "object", "array", "string", "number", "integer", "boolean", "null",
 ];
-/// The largest schema file, and the deepest schema, that are accepted. A schema nested deeper
-/// than the JSON parser allows would break the session record that stores it.
+/// The largest schema file, and the deepest nesting anywhere in it (data under `const` or
+/// `default` included), that are accepted. A schema nested near the JSON parser's limit would
+/// break the session record that stores it.
 const MAX_BYTES: usize = 1 << 20;
-const MAX_DEPTH: usize = 32;
+const MAX_DEPTH: usize = 64;
 const NOTES: &[&str] = &[
     "$schema",
     "title",
@@ -62,8 +63,21 @@ pub fn parse(text: &str) -> Result<Value> {
         schema.is_object(),
         "The output schema must be a JSON object."
     );
-    supported(&schema, "schema", 1)?;
+    ensure!(
+        depth(&schema) <= MAX_DEPTH,
+        "The output schema nests more than {MAX_DEPTH} levels."
+    );
+    supported(&schema, "schema")?;
     Ok(schema)
+}
+/// How many arrays and objects deep the value nests.
+fn depth(value: &Value) -> usize {
+    let children: Vec<usize> = match value {
+        Value::Array(items) => items.iter().map(depth).collect(),
+        Value::Object(entries) => entries.values().map(depth).collect(),
+        _ => return 0,
+    };
+    1 + children.into_iter().max().unwrap_or(0)
 }
 /// A non-negative whole number written in any JSON spelling (`2`, `2.0`, `2e0`).
 fn limit(value: &Value) -> Option<u64> {
@@ -74,11 +88,7 @@ fn limit(value: &Value) -> Option<u64> {
             .map(|n| n as u64)
     })
 }
-fn supported(schema: &Value, at: &str, depth: usize) -> Result<()> {
-    ensure!(
-        depth <= MAX_DEPTH,
-        "{at}: the schema nests more than {MAX_DEPTH} levels"
-    );
+fn supported(schema: &Value, at: &str) -> Result<()> {
     let Some(object) = schema.as_object() else {
         bail!("{at}: a schema must be an object");
     };
@@ -128,7 +138,7 @@ fn supported(schema: &Value, at: &str, depth: usize) -> Result<()> {
                     .as_object()
                     .with_context(|| format!("{at}.properties must be an object"))?;
                 for (name, child) in properties {
-                    supported(child, &format!("{at}.properties.{name}"), depth + 1)?;
+                    supported(child, &format!("{at}.properties.{name}"))?;
                 }
             }
             "anyOf" => {
@@ -136,10 +146,10 @@ fn supported(schema: &Value, at: &str, depth: usize) -> Result<()> {
                     .as_array()
                     .with_context(|| format!("{at}.anyOf must be an array"))?;
                 for (index, child) in options.iter().enumerate() {
-                    supported(child, &format!("{at}.anyOf[{index}]"), depth + 1)?;
+                    supported(child, &format!("{at}.anyOf[{index}]"))?;
                 }
             }
-            "items" => supported(value, &format!("{at}.items"), depth + 1)?,
+            "items" => supported(value, &format!("{at}.items"))?,
             _ => {}
         }
     }
@@ -656,11 +666,23 @@ mod tests {
             }
             text
         };
-        assert!(parse(&nest(32)).is_ok());
-        let error = parse(&nest(33)).unwrap_err().to_string();
-        assert!(error.contains("nests more than 32 levels"), "{error}");
-        let wrapped = json!({"a":{"b":{"c":parse(&nest(32)).unwrap()}}});
+        assert!(parse(&nest(64)).is_ok());
+        let error = parse(&nest(65)).unwrap_err().to_string();
+        assert!(error.contains("nests more than 64 levels"), "{error}");
+        let wrapped = json!({"a":{"b":{"c":parse(&nest(64)).unwrap()}}});
         assert!(serde_json::from_str::<Value>(&wrapped.to_string()).is_ok());
+        // Data under a keyword counts too: it is stored with the session as the schema is.
+        for key in ["const", "enum", "default", "examples"] {
+            let data = format!("{}1{}", "[".repeat(100), "]".repeat(100));
+            let error = parse(&format!(r#"{{"{key}":{data}}}"#))
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains("nests more than 64 levels"),
+                "{key}: {error}"
+            );
+            assert!(parse(&format!(r#"{{"{key}":[[1]]}}"#)).is_ok(), "{key}");
+        }
 
         let big = format!(r#"{{"description":"{}"}}"#, "x".repeat(1 << 20));
         let error = parse(&big).unwrap_err().to_string();
