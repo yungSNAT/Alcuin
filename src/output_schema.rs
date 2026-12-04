@@ -23,6 +23,10 @@ const KEYWORDS: &[&str] = &[
     "minItems",
     "maxItems",
 ];
+/// The JSON type names a schema's `type` may use.
+const TYPES: &[&str] = &[
+    "object", "array", "string", "number", "integer", "boolean", "null",
+];
 const NOTES: &[&str] = &[
     "$schema",
     "title",
@@ -72,12 +76,24 @@ fn supported(schema: &Value, at: &str) -> Result<()> {
             KEYWORDS.join(", ")
         );
         match key.as_str() {
-            "type" => ensure!(
-                value.is_string()
-                    || value
-                        .as_array()
-                        .is_some_and(|v| v.iter().all(Value::is_string)),
-                "{at}.type must be a type name or an array of them"
+            "type" => {
+                let names = value
+                    .as_array()
+                    .filter(|names| !names.is_empty())
+                    .map_or_else(|| vec![value], |names| names.iter().collect());
+                ensure!(
+                    names
+                        .iter()
+                        .all(|name| name.as_str().is_some_and(|name| TYPES.contains(&name))),
+                    "{at}.type must be a type name or an array of them: {}",
+                    TYPES.join(", ")
+                );
+            }
+            "enum" => ensure!(value.is_array(), "{at}.enum must be an array"),
+            "minimum" | "maximum" => ensure!(value.is_number(), "{at}.{key} must be a number"),
+            "minLength" | "maxLength" | "minItems" | "maxItems" => ensure!(
+                limit(value).is_some(),
+                "{at}.{key} must be a non-negative integer"
             ),
             "required" => ensure!(
                 value
@@ -127,8 +143,7 @@ fn is_type(value: &Value, name: &str) -> bool {
         "number" => value.is_number(),
         "integer" => value.as_f64().is_some_and(|n| n.fract() == 0.0),
         "boolean" => value.is_boolean(),
-        "null" => value.is_null(),
-        _ => false,
+        _ => value.is_null(), // `supported` admits only the 7 type names
     }
 }
 /// Two numbers by value: exact when both are integers, otherwise as 64-bit floats. `None` when
@@ -394,9 +409,7 @@ mod tests {
         }
     }
     #[test]
-    fn an_unknown_type_name_matches_nothing_and_an_array_needs_no_items_schema() {
-        let unknown = parse(r#"{"type":"blob"}"#).unwrap();
-        assert_eq!(report(&unknown, "1")["errors"], json!(["$: expected blob"]));
+    fn an_array_needs_no_items_schema() {
         let loose = parse(r#"{"type":"array"}"#).unwrap();
         assert_eq!(report(&loose, "[1,\"a\"]")["valid"], json!(true));
     }
@@ -527,6 +540,54 @@ mod tests {
             (r#"{"minItems":-0}"#, "[]"),
         ];
         assert_eq!(verdicts(&fits), [true; 3]);
+    }
+    #[test]
+    fn a_keyword_value_of_the_wrong_shape_is_refused() {
+        for (text, reason) in [
+            (r#"{"minimum":"5"}"#, "schema.minimum must be a number"),
+            (r#"{"maximum":true}"#, "schema.maximum must be a number"),
+            (r#"{"enum":"a"}"#, "schema.enum must be an array"),
+            (
+                r#"{"maxLength":"1"}"#,
+                "schema.maxLength must be a non-negative integer",
+            ),
+            (
+                r#"{"minItems":-1}"#,
+                "schema.minItems must be a non-negative integer",
+            ),
+            (
+                r#"{"minLength":0.5}"#,
+                "schema.minLength must be a non-negative integer",
+            ),
+            (
+                r#"{"maxItems":1e400}"#,
+                "schema.maxItems must be a non-negative integer",
+            ),
+            (
+                r#"{"type":"blob"}"#,
+                "schema.type must be a type name or an array of them",
+            ),
+            (
+                r#"{"type":"Integer"}"#,
+                "schema.type must be a type name or an array of them",
+            ),
+            (
+                r#"{"type":[]}"#,
+                "schema.type must be a type name or an array of them",
+            ),
+            (
+                r#"{"type":["string","any"]}"#,
+                "schema.type must be a type name or an array of them",
+            ),
+        ] {
+            let error = parse(text).unwrap_err().to_string();
+            assert!(error.contains(reason), "{text}: {error}");
+        }
+        for name in [
+            "object", "array", "string", "number", "integer", "boolean", "null",
+        ] {
+            assert!(parse(&format!(r#"{{"type":"{name}"}}"#)).is_ok(), "{name}");
+        }
     }
     #[test]
     fn a_schema_file_is_read_relative_to_the_path_given() {
