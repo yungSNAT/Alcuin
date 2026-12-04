@@ -49,6 +49,15 @@ pub fn parse(text: &str) -> Result<Value> {
     supported(&schema, "schema")?;
     Ok(schema)
 }
+/// A non-negative whole number written in any JSON spelling (`2`, `2.0`, `2e0`).
+fn limit(value: &Value) -> Option<u64> {
+    value.as_u64().or_else(|| {
+        value
+            .as_f64()
+            .filter(|n| *n >= 0.0 && n.fract() == 0.0)
+            .map(|n| n as u64)
+    })
+}
 fn supported(schema: &Value, at: &str) -> Result<()> {
     let Some(object) = schema.as_object() else {
         bail!("{at}: a schema must be an object");
@@ -195,10 +204,10 @@ fn check(value: &Value, schema: &Value, at: &str, errors: &mut Vec<String>) {
     }
     if let Some(text) = value.as_str() {
         let length = text.chars().count() as u64;
-        if let Some(min) = schema["minLength"].as_u64().filter(|min| length < *min) {
+        if let Some(min) = limit(&schema["minLength"]).filter(|min| length < *min) {
             errors.push(format!("{at}: shorter than {min}"));
         }
-        if let Some(max) = schema["maxLength"].as_u64().filter(|max| length > *max) {
+        if let Some(max) = limit(&schema["maxLength"]).filter(|max| length > *max) {
             errors.push(format!("{at}: longer than {max}"));
         }
     }
@@ -225,10 +234,10 @@ fn check(value: &Value, schema: &Value, at: &str, errors: &mut Vec<String>) {
     }
     if let Some(items) = value.as_array() {
         let count = items.len() as u64;
-        if let Some(min) = schema["minItems"].as_u64().filter(|min| count < *min) {
+        if let Some(min) = limit(&schema["minItems"]).filter(|min| count < *min) {
             errors.push(format!("{at}: fewer than {}", plural(min)));
         }
-        if let Some(max) = schema["maxItems"].as_u64().filter(|max| count > *max) {
+        if let Some(max) = limit(&schema["maxItems"]).filter(|max| count > *max) {
             errors.push(format!("{at}: more than {}", plural(max)));
         }
         if schema.get("items").is_some() {
@@ -501,6 +510,23 @@ mod tests {
             (r#"{"const":{"a":1}}"#, r#"{"a":2}"#),
         ];
         assert_eq!(verdicts(&different), [false; 7]);
+    }
+    #[test]
+    fn a_limit_is_read_as_a_number_whatever_its_spelling() {
+        let cases = [
+            (r#"{"minLength":2.0}"#, r#""a""#),
+            (r#"{"maxLength":1.0}"#, r#""ab""#),
+            (r#"{"minItems":1e0}"#, "[]"),
+            (r#"{"maxItems":1.0}"#, "[1,2]"),
+            (r#"{"minLength":2}"#, r#""a""#),
+        ];
+        assert_eq!(verdicts(&cases), [false; 5]);
+        let fits = [
+            (r#"{"minLength":2.0}"#, r#""ab""#),
+            (r#"{"maxItems":1e0}"#, "[1]"),
+            (r#"{"minItems":-0}"#, "[]"),
+        ];
+        assert_eq!(verdicts(&fits), [true; 3]);
     }
     #[test]
     fn a_schema_file_is_read_relative_to_the_path_given() {
