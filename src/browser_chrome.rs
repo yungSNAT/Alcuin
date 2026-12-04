@@ -4035,11 +4035,12 @@ mod tests {
         let cancel = CancellationToken::new();
         let timeout = Duration::from_secs(10);
         for case in [
+            "clean",
+            "queued-at-teardown",
             "keep",
             "foreign",
             "pre-prompt",
             "pre-prompt-marker",
-            "clean",
             "late",
             "exit-retry",
             "partial-retry",
@@ -4070,17 +4071,17 @@ mod tests {
                     result => break result.unwrap(),
                 }
             };
-            let mut connection = configured.connection;
+            let mut connection = Some(configured.connection);
             let registry = configured.profile;
-            let identity = connection.identity.clone().unwrap();
+            let identity = connection.as_ref().unwrap().identity.clone().unwrap();
             let path = registry.path().to_owned();
             let disposal_store =
                 crate::sessions::SessionStore::new(home.path().join("PUBLIC-disposal-state"));
-            let result = tokio::time::timeout(
-                Duration::from_secs(30),
-                std::panic::AssertUnwindSafe(fresh_profile_case(
+            let mut queued_session = None;
+            let run = async {
+                queued_session = fresh_profile_case(
                     case,
-                    &mut connection,
+                    connection.as_mut().unwrap(),
                     &registry,
                     &path,
                     &disposal_store,
@@ -4090,8 +4091,62 @@ mod tests {
                     &cancel,
                     timeout,
                     &identity,
-                ))
-                .catch_unwind(),
+                )
+                .await?;
+                let Some(id) = queued_session.as_deref() else {
+                    return Ok(());
+                };
+                let before = disposal_store.stored_for_update(id)?;
+                let pending = || {
+                    DEFERRED_FRESH
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .iter()
+                        .any(|(session, _)| session == id)
+                };
+                defer_fresh(id, connection.take().unwrap());
+                if case == "queued-at-teardown" {
+                    anyhow::ensure!(
+                        pending(),
+                        "The fixture connection was not queued for teardown"
+                    );
+                    return Ok(());
+                }
+                crate::browser_runner::settle_deferred_fresh(
+                    &disposal_store,
+                    Some("PUBLIC-other-session"),
+                )
+                .await;
+                let retained = pending()
+                    && identity.liveness() == Liveness::Alive
+                    && path.exists()
+                    && disposal_store
+                        .stored_for_update(id)
+                        .is_ok_and(|current| current == before);
+                crate::browser_runner::settle_deferred_fresh(&disposal_store, Some(id)).await;
+                let saved = disposal_store.stored_for_update(id)?;
+                anyhow::ensure!(
+                    retained,
+                    "An unrelated acknowledgement changed the pending disposal"
+                );
+                anyhow::ensure!(
+                    !pending()
+                        && identity.liveness() == Liveness::Dead
+                        && !path.exists()
+                        && saved["status"] == "completed"
+                        && saved["browser"]["runtime"]["freshProfileDisposal"]["disposition"]
+                            == "removed"
+                        && saved["browser"]["capturedAnswer"]
+                            == before["browser"]["capturedAnswer"]
+                        && crate::browser_runner::captured(&disposal_store, id)?
+                            == b"PUBLIC answer",
+                    "Acknowledgement failed to dispose of its own profile and preserve the saved answer"
+                );
+                Ok(())
+            };
+            let result = tokio::time::timeout(
+                Duration::from_secs(30),
+                std::panic::AssertUnwindSafe(run).catch_unwind(),
             )
             .await
             .map(|caught| {
@@ -4102,10 +4157,21 @@ mod tests {
                 identity.liveness(),
                 result.as_ref().is_ok_and(|result| result.is_ok())
             );
-            let _ = connection
-                .browser
-                .disconnect_and_wait(Duration::from_secs(1))
-                .await;
+            if let Some(id) = queued_session.as_deref() {
+                let mut pending = DEFERRED_FRESH
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if let Some(index) = pending.iter().position(|(session, _)| session == id) {
+                    connection = Some(pending.remove(index).1);
+                }
+            }
+            let recovered = connection.is_some();
+            if let Some(connection) = &connection {
+                let _ = connection
+                    .browser
+                    .disconnect_and_wait(Duration::from_secs(1))
+                    .await;
+            }
             if identity.liveness() == Liveness::Alive {
                 // SAFETY: the fixture launched this isolated process group with setsid.
                 #[cfg(unix)]
@@ -4117,7 +4183,10 @@ mod tests {
                     .args(["/F", "/T", "/PID", &identity.pid.to_string()])
                     .output();
             }
-            if let Some(mut child) = connection.child.take() {
+            if let Some(mut child) = connection
+                .as_mut()
+                .and_then(|connection| connection.child.take())
+            {
                 let _ = child.wait();
             }
             let deadline = std::time::Instant::now() + Duration::from_secs(5);
@@ -4127,6 +4196,12 @@ mod tests {
             assert_eq!(identity.liveness(), Liveness::Dead);
             eprintln!("PUBLIC-fresh-{case}-Chromium-{}=dead", identity.pid);
             result.unwrap().unwrap();
+            if case == "queued-at-teardown" {
+                assert!(
+                    recovered,
+                    "Teardown did not recover the queued fixture connection"
+                );
+            }
         }
     }
     /// One disposal case of a fresh ordinary profile: whether its disposal keeps, refuses or
@@ -4145,11 +4220,13 @@ mod tests {
         cancel: &CancellationToken,
         timeout: Duration,
         identity: &ProcessIdentity,
-    ) -> Result<()> {
-        let disposal_id = if matches!(
-            case,
-            "late" | "clean" | "exit-retry" | "partial-retry" | "headless" | "missing-capability"
-        ) {
+    ) -> Result<Option<String>> {
+        let deferred = matches!(case, "clean" | "queued-at-teardown");
+        let disposal_id = if deferred
+            || matches!(
+                case,
+                "late" | "exit-retry" | "partial-retry" | "headless" | "missing-capability"
+            ) {
             Some(fresh_retirement::saved_disposal_fixture(
                 connection,
                 disposal_store,
@@ -4245,13 +4322,13 @@ mod tests {
             .browser
             .call("Target.getTargets", serde_json::json!({}), timeout, cancel)
             .await?;
+        let startup = connection
+            .fresh
+            .as_ref()
+            .map(|fresh| &fresh.startup_targets);
         eprintln!(
-            "PUBLIC-fresh-{case}-targets={} startup={:?}",
+            "PUBLIC-fresh-{case}-targets={} startup={startup:?}",
             rows["targetInfos"],
-            connection
-                .fresh
-                .as_ref()
-                .map(|fresh| &fresh.startup_targets)
         );
         let blocker = if matches!(case, "foreign" | "late") {
             Some(
@@ -4281,7 +4358,9 @@ mod tests {
             );
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        let settled = if case == "pre-prompt-marker" {
+        let settled = if deferred {
+            return Ok(disposal_id);
+        } else if case == "pre-prompt-marker" {
             fresh_retirement::TEST_DISPOSAL_STOP
                 .scope(
                     "after-pre-prompt-marker",
@@ -4423,7 +4502,7 @@ mod tests {
             eprintln!("PUBLIC-headless-natural-exit-disposition={disposition}");
         } else if matches!(
             case,
-            "clean" | "exit-retry" | "partial-retry" | "survivor" | "pre-prompt"
+            "exit-retry" | "partial-retry" | "survivor" | "pre-prompt"
         ) {
             settled?;
             anyhow::ensure!(
@@ -4438,7 +4517,7 @@ mod tests {
                 "Kept or foreign-tab fresh Chrome was not retained with its profile"
             );
         }
-        Ok(())
+        Ok(None)
     }
     /// The late case: a retained tab keeps the browser through disposal and recovery, recovery
     /// refuses a changed saved owner, and once the tab is gone recovery reclaims the profile.
