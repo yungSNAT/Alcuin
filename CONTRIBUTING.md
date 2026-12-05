@@ -60,3 +60,9 @@ checksums match no release archive). To publish, download the tag's
 `alcuin-<version>.tgz` from the release, check it with
 `gh attestation verify alcuin-<version>.tgz --repo yungSNAT/Alcuin`, then run
 `npm publish alcuin-<version>.tgz --access public`.
+
+After the release publishes, set `version` in `Formula/alcuin.rb` and its 3
+`sha256` lines from the release's `.tar.gz.sha256` files for
+`aarch64-apple-darwin`, `aarch64-unknown-linux-gnu` and `x86_64-unknown-linux-gnu`.
+[homebrew.yml](.github/workflows/homebrew.yml) installs, tests and audits the
+formula on that pull request.
