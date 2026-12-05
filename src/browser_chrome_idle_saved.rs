@@ -823,20 +823,23 @@ async fn saved_borrowed_ack(
         .close_owned_target(&answer, timeout, cancel)
         .await?;
     let deadline = Instant::now() + timeout;
-    while connection
-        .browser
-        .call("Target.getTargets", json!({}), timeout, cancel)
-        .await?["targetInfos"]
-        .as_array()
-        .context("No fixture target inventory")?
-        .iter()
-        .any(|row| row["targetId"] == answer)
-    {
+    // Each pass sleeps before it checks, so every line runs however soon the tab leaves the
+    // inventory and the coverage figure does not depend on timing.
+    let mut gone = false;
+    while !gone {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        gone = !connection
+            .browser
+            .call("Target.getTargets", json!({}), timeout, cancel)
+            .await?["targetInfos"]
+            .as_array()
+            .context("No fixture target inventory")?
+            .iter()
+            .any(|row| row["targetId"] == answer);
         ensure!(
-            Instant::now() < deadline,
+            gone || Instant::now() < deadline,
             "Retired fixture answer tab stayed in the inventory"
         );
-        tokio::time::sleep(Duration::from_millis(25)).await;
     }
     Ok(created)
 }

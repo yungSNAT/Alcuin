@@ -921,7 +921,11 @@ pub(super) async fn retire_last_page_fixture(
             .await?;
     }
     let deadline = tokio::time::Instant::now() + timeout;
-    loop {
+    // Each pass sleeps before it checks, so every line runs however soon the startup targets
+    // close and the coverage figure does not depend on timing.
+    let mut last = false;
+    while !last {
+        tokio::time::sleep(Duration::from_millis(20)).await;
         let before = connection
             .browser
             .call("Target.getTargets", json!({}), timeout, &cancel)
@@ -932,14 +936,11 @@ pub(super) async fn retire_last_page_fixture(
             .iter()
             .filter(|row| row["type"] == "page")
             .collect();
-        if pages.len() == 1 && pages[0]["targetId"] == target.id() {
-            break;
-        }
+        last = pages.len() == 1 && pages[0]["targetId"] == target.id();
         ensure!(
-            tokio::time::Instant::now() < deadline,
+            last || tokio::time::Instant::now() < deadline,
             "Fixture completed page is not the final page: {before}"
         );
-        tokio::time::sleep(Duration::from_millis(20)).await;
     }
     let disposed = crate::browser_retirement::retire_committed(
         store,

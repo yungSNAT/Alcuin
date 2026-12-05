@@ -3703,12 +3703,16 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
         source.child.take().unwrap().wait().unwrap();
-        while !copied_group_absent(Some(source_identity.pid)).unwrap() {
+        // Each pass sleeps before it checks, so every line runs however soon the descendants
+        // exit and the coverage figure does not depend on timing.
+        let mut absent = false;
+        while !absent {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            absent = copied_group_absent(Some(source_identity.pid)).unwrap();
             assert!(
-                Instant::now() < stopped,
+                absent || Instant::now() < stopped,
                 "Synthetic source Chrome descendants remain alive"
             );
-            tokio::time::sleep(Duration::from_millis(25)).await;
         }
         let _ = source
             .browser
@@ -4665,6 +4669,17 @@ mod tests {
             .spawn()
             .unwrap()
     }
+    /// Waits up to 5 seconds for `identity` to die. Each pass sleeps before it checks, so every
+    /// line runs however soon the process dies and the coverage figure does not depend on timing.
+    fn wait_until_dead(identity: &ProcessIdentity, what: &str) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let mut dead = false;
+        while !dead {
+            std::thread::sleep(Duration::from_millis(10));
+            dead = identity.liveness() == Liveness::Dead;
+            assert!(dead || std::time::Instant::now() < deadline, "{what}");
+        }
+    }
     fn failed_fresh_profile(home: &Path, process: ProcessIdentity) -> TemporaryProfile {
         let mut fresh = TemporaryProfile::create(home).unwrap();
         fresh.launched();
@@ -4814,11 +4829,7 @@ mod tests {
         let mut child = synthetic_child(home.path(), false);
         let identity = ProcessIdentity::read(child.id()).unwrap().unwrap();
         child.wait().unwrap();
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        while identity.liveness() != Liveness::Dead {
-            assert!(std::time::Instant::now() < deadline);
-            std::thread::sleep(Duration::from_millis(10));
-        }
+        wait_until_dead(&identity, "Synthetic child survived");
         let dead = failed_fresh_profile(home.path(), identity);
         let path = dead.path().to_owned();
         assert!(dispose_failed_fresh(dead));
@@ -4875,14 +4886,7 @@ mod tests {
             .stderr(Stdio::null())
             .status()
             .unwrap();
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        while identity.liveness() != Liveness::Dead {
-            assert!(
-                std::time::Instant::now() < deadline,
-                "Synthetic kept child survived"
-            );
-            std::thread::sleep(Duration::from_millis(10));
-        }
+        wait_until_dead(&identity, "Synthetic kept child survived");
     }
     #[test]
     fn fresh_disposal_tolerates_only_browser_internal_targets() {
@@ -5855,6 +5859,12 @@ mod tests {
                 "PUBLIC first line | PUBLIC hang reason",
             ),
             (
+                // A recorded endpoint that refuses connections is polled again, never trusted.
+                "printf '1\\n/devtools/browser/PUBLIC-refused\\n' > PUBLIC-profile/DevToolsActivePort\necho 'PUBLIC refused endpoint' >&2\nexec sleep 5\n",
+                "Chrome startup deadline expired",
+                "PUBLIC refused endpoint",
+            ),
+            (
                 // The launch record confirms the parent has captured the child's native identity.
                 r#"echo 'PUBLIC exit reason' >&2
 attempt=0
@@ -6020,11 +6030,7 @@ exit 3
         child.kill().unwrap();
         child.wait().unwrap();
         drop(earlier);
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        while identity.liveness() != Liveness::Dead {
-            assert!(std::time::Instant::now() < deadline);
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
+        wait_until_dead(&identity, "Earlier Chromium survived");
         assert!(grok.join("oracle-chrome-native.json").exists());
         // Another launcher then opens the profile, as the shared Grok browser was.
         let mut owner = foreign_chromium(&grok);

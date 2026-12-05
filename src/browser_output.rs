@@ -1365,6 +1365,28 @@ mod tests {
         );
         verify_saved_file(&existing[0], &cancel).unwrap();
     }
+    #[test]
+    fn a_resumed_export_passes_over_higher_numbered_names_once_it_has_a_lower_one() {
+        // The file system decides directory order. With 998 higher-numbered names, the chance
+        // that none is read after the verified original is about 1 in 1,000.
+        let home = tempfile::tempdir().unwrap();
+        let (answer, receipt) = fixture(home.path());
+        let saved = std::slice::from_ref(&receipt);
+        let cancel = CancellationToken::new();
+        let first = export_files(Some(&answer), saved, &cancel).unwrap();
+        let parent = answer.parent().unwrap();
+        for index in 2..1000 {
+            fs::write(
+                parent.join(format!("public-report-{index}.csv")),
+                b"PUBLIC other",
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            resume_exports(Some(&answer), saved, &cancel, None).unwrap(),
+            first
+        );
+    }
 }
 #[cfg(test)]
 #[path = "browser_output_coverage_tests.rs"]
