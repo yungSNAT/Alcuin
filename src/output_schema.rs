@@ -712,6 +712,58 @@ mod tests {
         ];
         assert_eq!(verdicts(&inside), [true; 4]);
     }
+    /// The edge cases `docs/cli-reference.md` describes: exact integers, 64-bit floats for any
+    /// other pair, a failed bound for a number with no finite float and a float-valued `integer`.
+    #[test]
+    fn a_bound_and_the_integer_type_judge_edge_numbers_as_documented() {
+        let outside = [
+            (r#"{"maximum":2.5}"#, "3"),
+            (r#"{"minimum":2.5}"#, "2"),
+            (r#"{"maximum":2}"#, "2.5"),
+            (r#"{"minimum":-2}"#, "-2.5"),
+            (r#"{"maximum":10}"#, "1e400"),
+            (r#"{"minimum":0}"#, "1e400"),
+            (r#"{"maximum":0}"#, "-1e400"),
+            (r#"{"type":"integer"}"#, "1e400"),
+            (r#"{"type":"integer"}"#, "2.5"),
+            (r#"{"const":9007199254740993}"#, "9007199254740992"),
+        ];
+        assert_eq!(verdicts(&outside), [false; 10]);
+        let inside = [
+            (r#"{"maximum":2.5}"#, "2"),
+            (r#"{"minimum":2.5}"#, "3"),
+            (r#"{"minimum":0}"#, "-0"),
+            (r#"{"minimum":0}"#, "-0.0"),
+            (r#"{"maximum":-0.0}"#, "0"),
+            (r#"{"minimum":0,"maximum":0}"#, "-0e5"),
+            (r#"{"type":"integer"}"#, "-0.0"),
+            (r#"{"type":"number"}"#, "1e400"),
+            (r#"{"minimum":0}"#, "-1e-400"),
+            (r#"{"maximum":9007199254740992.5}"#, "9007199254740993"),
+            (r#"{"type":"integer"}"#, "9007199254740993.5"),
+            (r#"{"type":"integer"}"#, "1e-400"),
+        ];
+        assert_eq!(verdicts(&inside), [true; 12]);
+    }
+    #[test]
+    fn a_keyword_beyond_the_subset_is_refused_whatever_its_number() {
+        for (key, value) in [
+            ("multipleOf", "0.1"),
+            ("multipleOf", "1"),
+            ("exclusiveMinimum", "0"),
+            ("exclusiveMaximum", "1.5"),
+            ("minProperties", "1"),
+            ("maxProperties", "1.5"),
+        ] {
+            let error = parse(&format!(r#"{{"type":"number","{key}":{value}}}"#))
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains(&format!("keyword '{key}' is not supported")),
+                "{key} {value}: {error}"
+            );
+        }
+    }
     #[test]
     fn a_schema_nested_too_deeply_or_too_large_is_refused() {
         let nest = |levels: usize| {
