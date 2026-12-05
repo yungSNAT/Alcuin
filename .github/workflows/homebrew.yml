@@ -1,0 +1,52 @@
+name: Homebrew
+
+# Installs Formula/alcuin.rb from a local tap on macOS (Apple silicon) and Linux (x86_64), runs its
+# test and the release smoke test on the installed binaries, and lints and audits the formula.
+on:
+  push:
+    branches: [main]
+    paths:
+      - Formula/**
+      - .github/workflows/homebrew.yml
+  pull_request:
+    paths:
+      - Formula/**
+      - .github/workflows/homebrew.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  formula:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, ubuntu-latest]
+    timeout-minutes: 20
+    runs-on: ${{ matrix.os }}
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: "1"
+      HOMEBREW_NO_ENV_HINTS: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - if: runner.os == 'Linux'
+        run: echo /home/linuxbrew/.linuxbrew/bin >> "$GITHUB_PATH"
+      - name: Put the formula in a local tap
+        run: |
+          brew tap-new --no-git yungsnat/alcuin
+          cp Formula/alcuin.rb "$(brew --repository yungsnat/alcuin)/Formula/"
+      - run: brew install yungsnat/alcuin/alcuin
+      - run: brew test yungsnat/alcuin/alcuin
+      - name: Smoke-test the installed binaries
+        run: |
+          version=$(brew list --versions alcuin | cut -d ' ' -f 2)
+          cargo run --locked --quiet --manifest-path packaging/smoke/Cargo.toml -- "$(brew --prefix alcuin)/bin" "$version"
+      - run: brew style yungsnat/alcuin/alcuin
+      - run: brew audit --strict --online yungsnat/alcuin/alcuin

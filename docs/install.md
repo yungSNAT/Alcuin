@@ -29,6 +29,17 @@ Both read these environment variables:
 
 The scripts check the checksum published beside the archive, which catches a damaged or swapped download but not a release replaced together with its checksum. The steps below also verify the build provenance attestation with the [GitHub CLI](https://cli.github.com/).
 
+## Homebrew
+
+On macOS (Apple silicon) or Linux (x86_64 or aarch64), this repository is a tap whose formula installs a release's binaries after Homebrew checks the archive's SHA-256 checksum:
+
+```sh
+brew tap yungsnat/alcuin https://github.com/yungSNAT/Alcuin
+brew install yungsnat/alcuin/alcuin
+```
+
+`brew upgrade yungsnat/alcuin/alcuin` updates it once the formula names a newer release; the formula is updated after each release, so it can trail the latest release for a short time. `brew uninstall alcuin` then `brew untap yungsnat/alcuin` removes it and leaves `~/.oracle` as [Remove](#remove) describes.
+
 ## Linux
 
 The release is built for glibc 2.39 or later, such as Ubuntu 24.04. To see your version:
