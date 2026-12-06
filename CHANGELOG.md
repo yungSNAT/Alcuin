@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- The README and the npm launcher's README say that npm 12 and later refuse to install from a tarball URL unless `--allow-remote=all` is added, and name v0.3.0 as the first release with the launcher. The Homebrew formula and the MCP Registry listing in `server.json` now point at v0.3.0.
+
 ## 0.3.0 (2026-12-06)
 
 The first release with an npm launcher package and a Homebrew formula, and the first that can check an answer against a JSON Schema.
