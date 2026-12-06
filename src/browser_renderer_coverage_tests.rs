@@ -526,6 +526,127 @@ async fn effort_picker_outcomes_fail_closed_with_reference_notes() {
     }
 }
 
+/// The final gate checks the observed family and the observed tier independently: each case
+/// below gets one of them wrong or unreadable and keeps the other right, and the pair that
+/// passes keeps the requested and observed family and tier as 4 separate facts.
+#[tokio::test]
+async fn select_pair_checks_observed_family_and_tier_independently() {
+    let cancel = CancellationToken::new();
+    let tier_refused = "Independent thinking-tier observation is missing or incorrect";
+    let family_changed = "Model changed while selecting effort";
+    let family_refused = unverified_picker("selected model does not match");
+    // (level, family before effort, family after effort, observed tier, refusal)
+    let cases: [(&str, Value, Value, Value, Option<&str>); 8] = [
+        ("pro", json!("GPT-6"), json!("GPT-6"), json!("pro"), None),
+        (
+            "extra-high",
+            json!("GPT-6"),
+            json!("GPT-6"),
+            json!("extra-high"),
+            None,
+        ),
+        (
+            "pro",
+            json!("GPT-6"),
+            json!("GPT-6"),
+            json!("extended"),
+            Some(tier_refused),
+        ),
+        (
+            "pro",
+            json!("GPT-6"),
+            json!("GPT-6"),
+            json!("extra-high"),
+            Some(tier_refused),
+        ),
+        (
+            "pro",
+            json!("GPT-6"),
+            json!("GPT-6"),
+            Value::Null,
+            Some(tier_refused),
+        ),
+        (
+            "pro",
+            json!("PUBLIC-other-family"),
+            json!("PUBLIC-other-family"),
+            json!("pro"),
+            Some(family_refused.as_str()),
+        ),
+        (
+            "extra-high",
+            json!("GPT-6"),
+            json!("PUBLIC-other-family"),
+            json!("extra-high"),
+            Some(family_changed),
+        ),
+        (
+            "pro",
+            json!("GPT-6"),
+            Value::Null,
+            json!("pro"),
+            Some(family_changed),
+        ),
+    ];
+    for (level, before, after, tier, refusal) in cases {
+        let case = format!("{level} {before} {after} {tier}");
+        let mut effort_seen = false;
+        let mut owner = scripted(
+            RendererProvider::Chatgpt,
+            DispatchState::NotStarted,
+            move |kind, arg| match kind {
+                Kind::Model => Some(Reply::value(json!({
+                    "status": "already-selected",
+                    "label": if effort_seen { after.clone() } else { before.clone() },
+                    "checkedCount": 1,
+                    "ownerKey": "PUBLIC-owner"
+                }))),
+                Kind::Thinking if arg["inspectionOnly"] == true => Some(Reply::value(json!({
+                    "status": "ready",
+                    "selectedLevel": tier.clone(),
+                    "ownerKey": "PUBLIC-owner",
+                    "basis": "slider-label-and-index"
+                }))),
+                Kind::Thinking => {
+                    effort_seen = true;
+                    Some(Reply::value(json!({"status": "already-selected"})))
+                }
+                _ => None,
+            },
+        )
+        .await;
+        let result = owner
+            .select_pair("select", "GPT-6", level, SHORT, &cancel)
+            .await;
+        assert_eq!(
+            result.as_ref().err().map(ToString::to_string).as_deref(),
+            refusal,
+            "{case}"
+        );
+        if let Ok((model, thinking, effective)) = result {
+            assert_eq!(model.requested_model.as_deref(), Some("GPT-6"), "{case}");
+            assert_eq!(model.extra["observedLabel"], "GPT-6", "{case}");
+            assert_eq!(
+                thinking.requested_level,
+                crate::policy::ThinkingTime::parse(level).unwrap(),
+                "{case}"
+            );
+            assert_eq!(
+                thinking.extra["observation"]["selectedLevel"], level,
+                "{case}"
+            );
+            assert_eq!(thinking.extra["observedModelLabel"], "GPT-6", "{case}");
+            let expected = if level == "pro" {
+                "gpt-6-pro"
+            } else {
+                "gpt-6-astra"
+            };
+            assert_eq!(effective, expected, "{case}");
+        }
+        assert_eq!(owner.state(), DispatchState::NotStarted, "{case}");
+    }
+}
+
 #[tokio::test]
 async fn verify_pair_accepts_slider_evidence_and_rejects_unknown_basis() {
     let cancel = CancellationToken::new();
