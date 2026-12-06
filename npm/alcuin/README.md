@@ -1,6 +1,6 @@
 # alcuin
 
-Ask ChatGPT about the source files you choose, and keep each answer as a durable session. This package installs the `alcuin` CLI and the `alcuin-mcp` server from the [Alcuin](https://github.com/yungSNAT/Alcuin) GitHub release of the same version. Each release from v0.3.0 carries it as `alcuin-<version>.tgz`; install it from the release (npm 12 and later refuse a tarball URL by default, so add `--allow-remote=all` there):
+Ask ChatGPT about the source files you choose, and keep each answer as a durable session. This package installs the `alcuin` CLI and the `alcuin-mcp` server from the [Alcuin](https://github.com/yungSNAT/Alcuin) GitHub release of the same version. Each release from v0.3.0 carries it as `alcuin-<version>.tgz`; install it from the release (npm 12 and later refuse a tarball URL by default, so with them run `npm install -g --allow-remote=all <that URL>`):
 
 ```sh
 npm install -g https://github.com/yungSNAT/Alcuin/releases/download/v<version>/alcuin-<version>.tgz
