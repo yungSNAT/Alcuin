@@ -5,7 +5,7 @@
 > Windows, Linux and macOS on Apple silicon; model labels in ChatGPT do not prove which backend
 > model answered.
 
-Version 0.2.0. Release archives carry both binaries for Linux (x86_64 and aarch64, glibc 2.39 or
+Version 0.3.0. Release archives carry both binaries for Linux (x86_64 and aarch64, glibc 2.39 or
 later), macOS (Apple silicon) and Windows (x86_64), and `alcuin.mcpb` installs the MCP server in
 Claude Desktop on Windows, Linux and macOS (Apple silicon). On macOS no browser run has been checked against live
 ChatGPT. To build instead, use Rust 1.99 or later: `cargo install --locked --path .` in a
