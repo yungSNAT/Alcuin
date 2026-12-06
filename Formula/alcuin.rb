@@ -9,19 +9,19 @@ class Alcuin < Formula
     depends_on arch: :arm64
 
     on_arm do
-      url "https://github.com/yungSNAT/Alcuin/releases/download/v0.2.0/alcuin-aarch64-apple-darwin.tar.gz"
-      sha256 "96ef4026d8577b054165738706429dd6e68a9e7a9e63b781883577ac9f2733c9"
+      url "https://github.com/yungSNAT/Alcuin/releases/download/v0.3.0/alcuin-aarch64-apple-darwin.tar.gz"
+      sha256 "1950c18a5a439b6d75118d38567f52754039eb16b0d0765b3abba1f5d295d43a"
     end
   end
 
   on_linux do
     on_arm do
-      url "https://github.com/yungSNAT/Alcuin/releases/download/v0.2.0/alcuin-aarch64-unknown-linux-gnu.tar.gz"
-      sha256 "f2175762d046fe87027a99bdb7d404d090041578fdc2d5ffe72b87331a4db305"
+      url "https://github.com/yungSNAT/Alcuin/releases/download/v0.3.0/alcuin-aarch64-unknown-linux-gnu.tar.gz"
+      sha256 "23142296b5966dc4f3325b667350c3c84f3c513e5a80d2997de27820600d9bff"
     end
     on_intel do
-      url "https://github.com/yungSNAT/Alcuin/releases/download/v0.2.0/alcuin-x86_64-unknown-linux-gnu.tar.gz"
-      sha256 "78be4b54c5eb4eb3816eff4f89dbd05e5f13df7c353cce0594497571c172151f"
+      url "https://github.com/yungSNAT/Alcuin/releases/download/v0.3.0/alcuin-x86_64-unknown-linux-gnu.tar.gz"
+      sha256 "d95521daebdeba57379173f1c23d7d132a4ccd96e24e0ea1a6deec9720743390"
     end
   end
 

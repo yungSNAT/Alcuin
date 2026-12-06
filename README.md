@@ -45,7 +45,7 @@ brew tap yungsnat/alcuin https://github.com/yungSNAT/Alcuin
 brew install yungsnat/alcuin/alcuin
 ```
 
-With Node.js 20 or later, from the first release after v0.2.0, the release's `alcuin-<version>.tgz` is an npm launcher: `npm install -g https://github.com/yungSNAT/Alcuin/releases/download/v<version>/alcuin-<version>.tgz` installs `alcuin` and `alcuin-mcp` commands that download that release's binaries on first run and check them against checksums shipped inside the package ([npm/alcuin](npm/alcuin/README.md)).
+With Node.js 20 or later, from v0.3.0, the release's `alcuin-<version>.tgz` is an npm launcher: `npm install -g https://github.com/yungSNAT/Alcuin/releases/download/v<version>/alcuin-<version>.tgz` installs `alcuin` and `alcuin-mcp` commands that download that release's binaries on first run and check them against checksums shipped inside the package ([npm/alcuin](npm/alcuin/README.md)). npm 12 and later refuse a tarball URL by default, so with them run `npm install -g --allow-remote=all <that URL>`.
 
 [Install](docs/install.md) covers the scripts' options and, to check each step yourself, including the build provenance, the manual download for each platform from the [latest release](https://github.com/yungSNAT/Alcuin/releases/latest). Keep `alcuin` and `alcuin-mcp` in the same folder: the MCP server starts the CLI beside it for detached runs.
 
