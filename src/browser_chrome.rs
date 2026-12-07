@@ -5117,8 +5117,9 @@ mod tests {
         }
         home.join(root)
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     fn wait_ready(browser: &mut std::process::Child) {
+        use std::io::BufRead;
         let mut ready = String::new();
         std::io::BufReader::new(browser.stdout.take().unwrap())
             .read_line(&mut ready)
@@ -5193,7 +5194,7 @@ mod tests {
         // Whilst starting, a file named by a shorter reading shows nothing, even when held open.
         let log = home.path().join("PUBLIC-log");
         fs::write(&log, "").unwrap();
-        let logged = directory("PUBLIC-log profile");
+        let logged = linux_dir(home.path(), "PUBLIC-log profile");
         let leaked = browser("PUBLIC-leaked", 70, "", &logged, None);
         symlink(&log, leaked.join("70/fd/4")).unwrap();
         assert_eq!(profile_processes_at(&logged, &leaked).unwrap(), vec![70]);
@@ -5259,7 +5260,6 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn browsers_whose_profile_moved_into_the_launched_path_are_owners_on_macos() {
-        use std::io::BufRead;
         let _scans = macos_scan_lock();
         let home = tempfile::tempdir().unwrap();
         let home = fs::canonicalize(home.path()).unwrap();
@@ -5441,7 +5441,6 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn overlong_open_paths_never_hide_a_moved_profile_owner_on_macos() {
-        use std::io::BufRead;
         let _scans = macos_scan_lock();
         let home = tempfile::tempdir().unwrap();
         let home = fs::canonicalize(home.path()).unwrap();
@@ -5547,7 +5546,6 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn browsers_outliving_a_removed_profile_are_placed_by_their_open_files() {
-        use std::os::unix::fs::symlink;
         let home = tempfile::tempdir().unwrap();
         let profile = home.path().join("PUBLIC-profile");
         fs::create_dir(&profile).unwrap();
