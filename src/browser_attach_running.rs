@@ -408,17 +408,24 @@ mod tests {
         .await
         .unwrap()
         .unwrap();
-        match fs::rename(&original, root.join("PUBLIC-old-browser")) {
-            Ok(()) => {
-                metadata(&original, 9222, "PUBLIC-foreign", 2000);
-                assert!(candidate.validate().is_err());
+        // Windows may refuse to rename a directory held open; the candidate then stays valid.
+        #[cfg(windows)]
+        let replaced = match fs::rename(&original, root.join("PUBLIC-old-browser")) {
+            Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => false,
+            renamed => {
+                renamed.unwrap();
+                true
             }
-            #[cfg(windows)]
-            Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
-                candidate.validate().unwrap();
-            }
-            Err(error) => panic!("Fixture directory replacement failed: {error}"),
+        };
+        #[cfg(not(windows))]
+        let replaced = {
+            fs::rename(&original, root.join("PUBLIC-old-browser")).unwrap();
+            true
+        };
+        if replaced {
+            metadata(&original, 9222, "PUBLIC-foreign", 2000);
         }
+        assert_eq!(candidate.validate().is_err(), replaced);
         drop(candidate);
         fs::write(
             original.join("DevToolsActivePort"),

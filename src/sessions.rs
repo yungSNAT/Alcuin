@@ -158,9 +158,12 @@ impl SessionStore {
             .join(format!(".cancel-requested-{}", worker.pid));
         guard.leaf(&path)?;
         let mut file = private_file(&path, true)?;
-        file.write_all(&serde_json::to_vec(
-            &json!({"sessionId":id,"processIdentity":worker}),
-        )?)?;
+        // A JSON value always serialises, so its display form is the same bytes `to_vec` gives.
+        file.write_all(
+            json!({"sessionId":id,"processIdentity":worker})
+                .to_string()
+                .as_bytes(),
+        )?;
         file.sync_all()?;
         let entry = NativeEntry::from_handle(file, false)?;
         entry.require_matches(&path)?;

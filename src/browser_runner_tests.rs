@@ -11568,3 +11568,7 @@ async fn reconciliation_closes_a_finished_run_tab_the_journal_scan_would_not_rea
 }
 #[path = "browser_runner_w4a1_tests.rs"]
 mod w4a1_tests;
+#[path = "browser_runner_w5a1_tests.rs"]
+mod w5a1_tests;
+#[path = "browser_runner_w5a4_tests.rs"]
+mod w5a4_tests;

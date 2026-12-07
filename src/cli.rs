@@ -665,7 +665,8 @@ async fn subcommand(
         "project-sources" => project_sources_command(store, matches, sub, env, cwd).await,
         // Clap yields only the captured commands (checked against COMMANDS by
         // `every_captured_command_is_dispatched_and_keeps_its_own_help`), and every other one
-        // has an arm above, so this is `tui`.
+        // has an arm above, so this is `tui`. That test does not check the arms: a new command
+        // needs its own arm here.
         _ => bail!(
             "alcuin tui is not supported in this build: the terminal UI is not included. Use `alcuin status` and `alcuin session <id>`."
         ),
@@ -3607,3 +3608,6 @@ mod a2_coverage_tests;
 #[cfg(test)]
 #[path = "cli_harvest_tests.rs"]
 mod harvest_tests;
+#[cfg(test)]
+#[path = "cli_w5a3_tests.rs"]
+mod w5a3_tests;

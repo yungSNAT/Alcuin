@@ -117,6 +117,18 @@ fn digest(value: &Value) -> bool {
                 .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
     })
 }
+#[cfg(test)]
+thread_local! {
+    /// Fails this thread's next native identity reads, as an unreadable process record would.
+    static TEST_IDENTITY_READ_FAILURES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+fn read_identity(pid: u32) -> Result<Option<ProcessIdentity>> {
+    #[cfg(test)]
+    if TEST_IDENTITY_READ_FAILURES.with(|left| left.replace(left.get().saturating_sub(1))) > 0 {
+        anyhow::bail!("Unreadable native process record");
+    }
+    ProcessIdentity::read(pid)
+}
 /// The record's exact creating controller is positively dead.
 pub(crate) fn creator_dead(record: &Value) -> bool {
     let creator = &record["creator"];
@@ -133,7 +145,7 @@ pub(crate) fn creator_dead(record: &Value) -> bool {
         creator["controllerPid"]
             .as_u64()
             .and_then(|pid| u32::try_from(pid).ok())
-            .is_some_and(|pid| match ProcessIdentity::read(pid) {
+            .is_some_and(|pid| match read_identity(pid) {
                 Ok(None) => true,
                 Ok(Some(actual)) => creator["controllerStartedAtMs"]
                     .as_f64()
@@ -387,7 +399,7 @@ impl TargetJournal {
             .to_owned())
     }
     pub(crate) fn is_current_completed_owner(&self, record: &Value) -> bool {
-        let Ok(current) = ProcessIdentity::current() else {
+        let Some(current) = read_identity(std::process::id()).ok().flatten() else {
             return false;
         };
         retirable_kind(record["commit"]["kind"].as_str())
@@ -433,7 +445,7 @@ impl TargetJournal {
                 .as_u64()
                 .and_then(|p| u32::try_from(p).ok())
                 .context("Invalid target creator PID")?;
-            match ProcessIdentity::read(pid) {
+            match read_identity(pid) {
                 Ok(None) => true,
                 Ok(Some(actual)) => {
                     creator["controllerStartedAtMs"]
@@ -1574,15 +1586,6 @@ mod tests {
         let commit = json!({"version":1,"kind":"native","allocationId":creator["allocationId"],"claimId":creator["target"]["claimId"],"conversationId":"consult-public","output":{"file":file,"bytes":bytes.len(),"sha256":sha256(bytes)},"committedAt":"PUBLIC first commitment","userMessageId":"user-public","assistantMessageId":"assistant-public","userText":"PUBLIC original source"});
         (journal, creator, commit)
     }
-    async fn never_close(_: Value, _: Instant) -> Result<(String, String)> {
-        panic!("This record cannot issue another close")
-    }
-    fn never_release(_: &Value, _: &Value, _: Instant) -> Result<()> {
-        panic!("A locked record cannot release a lease")
-    }
-    async fn never_retire(_: Value) -> Result<(String, String)> {
-        panic!("An expired budget cannot start retirement")
-    }
     fn abandoned(journal: &TargetJournal, creator: &Value) -> Value {
         let mut record = journal.read(&creator["allocationId"]).unwrap();
         let mut owner: ProcessIdentity =
@@ -1712,30 +1715,36 @@ mod tests {
         .unwrap();
         let visited = std::sync::Mutex::new(vec![]);
         let results = journal
-            .reconcile(never_close, |creator, _, _| {
-                let cursor: Value = serde_json::from_slice(
-                    &fs::read(journal.path.join("reconcile-cursor.json")).unwrap(),
-                )
-                .unwrap();
-                assert_eq!(
-                    cursor["after"],
-                    format!("{}.json", creator["allocationId"].as_str().unwrap())
-                );
-                visited
-                    .lock()
-                    .unwrap()
-                    .push(creator["allocationId"].clone());
-                Ok(())
-            })
+            .reconcile(
+                |_, _| async { panic!("This record cannot issue another close") },
+                |creator, _, _| {
+                    let cursor: Value = serde_json::from_slice(
+                        &fs::read(journal.path.join("reconcile-cursor.json")).unwrap(),
+                    )
+                    .unwrap();
+                    assert_eq!(
+                        cursor["after"],
+                        format!("{}.json", creator["allocationId"].as_str().unwrap())
+                    );
+                    visited
+                        .lock()
+                        .unwrap()
+                        .push(creator["allocationId"].clone());
+                    Ok(())
+                },
+            )
             .await
             .unwrap();
         assert_eq!(results.len(), 4);
         let first = visited.lock().unwrap().clone();
         let next = journal
-            .reconcile(never_close, |creator, _, _| {
-                assert!(!first.contains(&creator["allocationId"]));
-                Ok(())
-            })
+            .reconcile(
+                |_, _| async { panic!("This record cannot issue another close") },
+                |creator, _, _| {
+                    assert!(!first.contains(&creator["allocationId"]));
+                    Ok(())
+                },
+            )
             .await
             .unwrap();
         assert_eq!(next.len(), 2);
@@ -1772,8 +1781,8 @@ mod tests {
         let rows = journal
             .reconcile_until(
                 started + Duration::from_millis(150),
-                &mut never_close,
-                &mut never_release,
+                &mut |_: Value, _| async { panic!("This record cannot issue another close") },
+                &mut |_: &Value, _: &Value, _| panic!("A locked record cannot release a lease"),
             )
             .await
             .unwrap();
@@ -1785,13 +1794,16 @@ mod tests {
         assert_eq!(cursor["after"], names[0]);
         blocked.release().unwrap();
         let rows = journal
-            .reconcile(never_close, |owner, _, _| {
-                assert_eq!(
-                    format!("{}.json", owner["allocationId"].as_str().unwrap()),
-                    names[1]
-                );
-                Ok(())
-            })
+            .reconcile(
+                |_, _| async { panic!("This record cannot issue another close") },
+                |owner, _, _| {
+                    assert_eq!(
+                        format!("{}.json", owner["allocationId"].as_str().unwrap()),
+                        names[1]
+                    );
+                    Ok(())
+                },
+            )
             .await
             .unwrap();
         assert_eq!(rows.len(), 1);
@@ -1804,7 +1816,10 @@ mod tests {
         journal.finalise(&commit).unwrap();
         assert!(
             journal
-                .reconcile(never_close, |_, _, _| Ok(()))
+                .reconcile(
+                    |_, _| async { panic!("This record cannot issue another close") },
+                    |_, _, _| Ok(())
+                )
                 .await
                 .unwrap()
                 .is_empty()
@@ -1815,7 +1830,10 @@ mod tests {
         fs::create_dir(journal.path.join("reconcile-cursor.json")).unwrap();
         assert!(
             journal
-                .reconcile(never_close, |_, _, _| Ok(()))
+                .reconcile(
+                    |_, _| async { panic!("This record cannot issue another close") },
+                    |_, _, _| Ok(())
+                )
                 .await
                 .unwrap()
                 .is_empty()
@@ -1840,15 +1858,18 @@ mod tests {
         let calls = std::cell::Cell::new(0);
         for _ in 0..3 {
             journal
-                .reconcile(never_close, |owner, disposition, _| {
-                    assert_eq!(owner, &creator);
-                    assert_eq!(disposition, &saved["disposition"]);
-                    calls.set(calls.get() + 1);
-                    if calls.get() == 1 {
-                        anyhow::bail!("PUBLIC transient settlement failure");
-                    }
-                    Ok(())
-                })
+                .reconcile(
+                    |_, _| async { panic!("This record cannot issue another close") },
+                    |owner, disposition, _| {
+                        assert_eq!(owner, &creator);
+                        assert_eq!(disposition, &saved["disposition"]);
+                        calls.set(calls.get() + 1);
+                        if calls.get() == 1 {
+                            anyhow::bail!("PUBLIC transient settlement failure");
+                        }
+                        Ok(())
+                    },
+                )
                 .await
                 .unwrap();
         }
@@ -1883,12 +1904,15 @@ mod tests {
         let creator = abandoned(&journal, &creator);
         let releases = std::cell::Cell::new(0);
         let results = journal
-            .reconcile(never_close, |owner, disposed, _| {
-                assert_eq!(owner, &creator);
-                assert_eq!(disposed["absence"], "confirmed-absent");
-                releases.set(releases.get() + 1);
-                Ok(())
-            })
+            .reconcile(
+                |_, _| async { panic!("This record cannot issue another close") },
+                |owner, disposed, _| {
+                    assert_eq!(owner, &creator);
+                    assert_eq!(disposed["absence"], "confirmed-absent");
+                    releases.set(releases.get() + 1);
+                    Ok(())
+                },
+            )
             .await
             .unwrap();
         assert_eq!(results.len(), 1);
@@ -1905,7 +1929,7 @@ mod tests {
             .retire_record_until(
                 &creator,
                 Instant::now() + Duration::from_millis(50),
-                never_retire,
+                |_| async { panic!("An expired budget cannot start retirement") },
             )
             .await;
         assert!(result.is_err());
@@ -2892,3 +2916,6 @@ mod tests {
 #[cfg(test)]
 #[path = "browser_disposition_coverage_tests.rs"]
 mod coverage_tests;
+#[cfg(test)]
+#[path = "browser_disposition_w5a5_tests.rs"]
+mod w5a5_tests;

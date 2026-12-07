@@ -26,17 +26,16 @@ fn capture(path: &Path, directory: bool) -> Result<Vec<Witness>> {
         path.is_absolute(),
         "Chrome cookie source must resolve to an absolute path"
     );
-    let mut current = PathBuf::new();
+    // Every ancestor of an absolute path is rooted; a bare drive prefix is not one.
+    let mut ancestors: Vec<_> = path.ancestors().collect();
+    ancestors.reverse();
     let mut witnesses = vec![];
-    for part in path.components() {
-        current.push(part);
-        if current.has_root() {
-            witnesses.push(Witness {
-                path: current.clone(),
-                entry: NativeEntry::open(&current, current != path || directory)?,
-                stamp: None,
-            });
-        }
+    for current in ancestors {
+        witnesses.push(Witness {
+            path: current.to_path_buf(),
+            entry: NativeEntry::open(current, current != path || directory)?,
+            stamp: None,
+        });
     }
     Ok(witnesses)
 }

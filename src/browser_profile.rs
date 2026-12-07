@@ -1914,13 +1914,12 @@ mod tests {
             .unwrap();
         let before = registry.records().unwrap();
         let cancel = CancellationToken::new();
-        let token = cancel.clone();
-        let acquiring = registry.clone();
-        let task = tokio::spawn(async move {
-            acquiring
-                .acquire_with_limit("PUBLIC-abandoned", 1, Duration::from_secs(60), &token)
-                .await
-        });
+        let mut admission = Box::pin(registry.acquire_with_limit(
+            "PUBLIC-abandoned",
+            1,
+            Duration::from_secs(60),
+            &cancel,
+        ));
         let deadline = std::time::Instant::now() + Duration::from_secs(30);
         loop {
             if unlocked_waiters(home.path()).is_some_and(|rows| {
@@ -1930,10 +1929,15 @@ mod tests {
                 break;
             }
             assert!(std::time::Instant::now() < deadline);
-            tokio::time::sleep(Duration::from_millis(20)).await;
+            // The admission stays pending behind the foreign lease while it registers its waiter.
+            assert!(
+                tokio::time::timeout(Duration::from_millis(20), admission.as_mut())
+                    .await
+                    .is_err()
+            );
         }
-        task.abort();
-        assert!(matches!(task.await, Err(error) if error.is_cancelled()));
+        // Dropping the pending admission abandons it exactly as an aborted task would.
+        drop(admission);
         assert!(!cancel.is_cancelled());
         loop {
             if unlocked_waiters(home.path()).is_some_and(|rows| rows.is_empty()) {
@@ -2776,9 +2780,8 @@ mod tests {
         ));
         let marker = std::env::var_os("ALCUIN_SYNTHETIC_WORKER_MARKER").unwrap();
         atomic_json(Path::new(&marker), &ProcessIdentity::current().unwrap()).unwrap();
-        loop {
-            std::thread::sleep(Duration::from_secs(1));
-        }
+        // The worker lives until its parent closes stdin, then exits so its coverage is kept.
+        std::io::copy(&mut std::io::stdin(), &mut std::io::sink()).unwrap();
     }
     #[test]
     fn actual_child_death_reclaims_capacity_and_preserves_uncertain_submission_recovery() {
@@ -2798,7 +2801,7 @@ mod tests {
             .env("USERPROFILE", home.path())
             .env("ALCUIN_SYNTHETIC_WORKER_MARKER", &marker)
             .current_dir(home.path())
-            .stdin(Stdio::null())
+            .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
@@ -2821,8 +2824,8 @@ mod tests {
             profile.reclaim_dead_capacity().unwrap()["leases"][0]["capacityReleased"],
             true
         );
-        child.kill().unwrap();
-        child.wait().unwrap();
+        drop(child.stdin.take());
+        assert!(child.wait().unwrap().success());
         assert_eq!(identity.liveness(), Liveness::Dead);
         let retained = profile.reclaim_dead_capacity().unwrap();
         assert_eq!(retained["leases"][0]["capacityReleased"], true);

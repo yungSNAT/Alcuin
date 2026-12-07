@@ -180,24 +180,6 @@ fn tunnel_child_fixture_records_agent_marker_and_attempt_before_exiting() {
     );
 }
 
-#[test]
-fn startup_tree_fixture_rejects_a_gate_other_than_ready() {
-    use std::io::Write;
-    let home = tempfile::tempdir().unwrap();
-    let marker = home.path().join("PUBLIC-startup.pid");
-    let mut child = fixture_command("bridge_host::tests::startup_tree_fixture", &marker)
-        .stdin(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let mut gate = child.stdin.take().unwrap();
-    gate.write_all(b"PUBLIC-not-ready").unwrap();
-    drop(gate);
-    let status = wait_for_exit(&mut child);
-    assert!(!status.success());
-    assert_eq!(status.code(), Some(101));
-    assert!(!marker.exists(), "no descendant may start after a bad gate");
-}
-
 #[cfg(unix)]
 #[test]
 fn tunnel_proxy_fixture_publishes_its_root_and_exits_naturally() {

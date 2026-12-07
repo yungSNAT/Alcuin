@@ -398,13 +398,12 @@ pub(crate) fn copy_profile(
     }
     let source = resolved.as_path();
     // Capture every source ancestor before reading any session-bearing file.
-    let mut path = PathBuf::new();
+    // Every ancestor of an absolute path is rooted; a bare drive prefix is not one.
+    let mut chain: Vec<_> = source.ancestors().collect();
+    chain.reverse();
     let mut ancestors = Vec::new();
-    for component in source.components() {
-        path.push(component);
-        if path.has_root() {
-            ancestors.push((path.clone(), NativeEntry::open(&path, true)?));
-        }
+    for path in chain {
+        ancestors.push((path.to_path_buf(), NativeEntry::open(path, true)?));
     }
     let root = &ancestors
         .last()

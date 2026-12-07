@@ -99,6 +99,9 @@ impl ProcessIdentity {
         Self::read(std::process::id())?.context("Unable to establish current process identity")
     }
     pub fn liveness(&self) -> Liveness {
+        self.liveness_with(Self::read)
+    }
+    fn liveness_with(&self, read: impl FnOnce(u32) -> Result<Option<Self>>) -> Liveness {
         if self.pid == 0
             || self.native_start == 0
             || !self.started_at_ms.is_finite()
@@ -106,7 +109,7 @@ impl ProcessIdentity {
         {
             return Liveness::Unknown;
         }
-        match Self::read(self.pid) {
+        match read(self.pid) {
             Ok(Some(actual)) if actual.native_start == self.native_start => Liveness::Alive,
             Ok(_) => Liveness::Dead,
             Err(_) => Liveness::Unknown,
@@ -114,8 +117,12 @@ impl ProcessIdentity {
     }
     #[cfg(target_os = "linux")]
     pub fn read(pid: u32) -> Result<Option<Self>> {
+        Self::read_in(std::path::Path::new("/proc"), pid)
+    }
+    #[cfg(target_os = "linux")]
+    fn read_in(proc: &std::path::Path, pid: u32) -> Result<Option<Self>> {
         use std::fs;
-        let raw = match fs::read_to_string(format!("/proc/{pid}/stat")) {
+        let raw = match fs::read_to_string(proc.join(pid.to_string()).join("stat")) {
             Ok(raw) => raw,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(error.into()),
@@ -133,7 +140,7 @@ impl ProcessIdentity {
         if matches!(fields.first().copied(), Some("Z" | "X")) {
             return Ok(None);
         }
-        let boot: u64 = fs::read_to_string("/proc/stat")?
+        let boot: u64 = fs::read_to_string(proc.join("stat"))?
             .lines()
             .find_map(|line| line.strip_prefix("btime "))
             .context("Missing boot time")?
@@ -262,6 +269,10 @@ fn cli_sibling(executable: &std::path::Path) -> std::path::PathBuf {
     }
     executable.with_file_name(name)
 }
+
+#[cfg(all(test, target_os = "linux"))]
+#[path = "process_w5a6_tests.rs"]
+mod w5a6_tests;
 
 #[cfg(test)]
 mod tests {

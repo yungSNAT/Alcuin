@@ -107,17 +107,18 @@ impl Snapshot {
         let leaf = source
             .file_name()
             .context("Chrome cookie database has no filename")?;
-        let mut current = PathBuf::new();
+        ensure!(
+            !parent
+                .components()
+                .any(|component| matches!(component, Component::ParentDir | Component::CurDir)),
+            "Chrome cookie database path must be normalised"
+        );
+        // Every ancestor of an absolute path is rooted; a bare drive prefix is not one.
+        let mut chain: Vec<_> = parent.ancestors().collect();
+        chain.reverse();
         let mut ancestors = vec![];
-        for component in parent.components() {
-            ensure!(
-                !matches!(component, Component::ParentDir | Component::CurDir),
-                "Chrome cookie database path must be normalised"
-            );
-            current.push(component);
-            if current.has_root() {
-                ancestors.push((current.clone(), NativeEntry::open(&current, true)?));
-            }
+        for current in chain {
+            ancestors.push((current.to_path_buf(), NativeEntry::open(current, true)?));
         }
         let directory = &ancestors
             .last()

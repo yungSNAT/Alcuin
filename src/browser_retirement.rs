@@ -2278,6 +2278,8 @@ pub(crate) mod tests {
         UncertainClose,
         AssistantTurnOnly,
         CopyUnavailable,
+        MalformedFreshOwner,
+        MalformedIdleOwner,
     }
     #[test]
     fn unused_authentication_settlement_preserves_changed_or_live_sessions() {
@@ -2507,10 +2509,34 @@ pub(crate) mod tests {
             port: 9222,
             browser_ws_endpoint: "ws://127.0.0.1:9222/devtools/browser/PUBLIC-browser".into(),
         };
+        // A creator session whose survivor owner receipt cannot be parsed.
+        let receipt = match fault {
+            Fault::MalformedFreshOwner => Some("freshProfileOwner"),
+            Fault::MalformedIdleOwner => Some("persistentBrowserOwner"),
+            _ => None,
+        };
+        let session = receipt.map(|receipt| {
+            let meta = store
+                .create(
+                    json!({"prompt":"PUBLIC survivor","model":"gpt-6-pro","mode":"browser"}),
+                    home.path(),
+                    None,
+                )
+                .unwrap();
+            let id = meta["id"].as_str().unwrap().to_owned();
+            store
+                .update(&id, |current| {
+                    let mut next = current.clone();
+                    next["browser"]["runtime"][receipt] = json!({"version":"PUBLIC-malformed"});
+                    Ok(Some(next))
+                })
+                .unwrap();
+            id
+        });
         let creator = journal.record_creation(&creation,
             &json!({"host":endpoint.host,"port":endpoint.port,"browserWSEndpoint":endpoint.browser_ws_endpoint,
                 "targetId":"PUBLIC-native-target","claimId":Uuid::new_v4().to_string()}),
-            &ProcessIdentity::current().unwrap(), None, None).unwrap();
+            &ProcessIdentity::current().unwrap(), session.as_deref(), None).unwrap();
         let output = home.path().join("PUBLIC-native.md");
         std::fs::write(&output, b"**PUBLIC native answer**").unwrap();
         let commit = json!({"version":1,"kind":"native","allocationId":creator["allocationId"],
@@ -2675,6 +2701,27 @@ pub(crate) mod tests {
         );
     }
     #[tokio::test]
+    async fn an_unreadable_fresh_survivor_receipt_keeps_the_target_but_an_idle_one_only_warns() {
+        // The fresh owner receipt is required, so the conversation target is retained.
+        let (record, requests) = fixture(true, false, Fault::MalformedFreshOwner).await;
+        assert_eq!(record["disposition"]["decision"], "retained");
+        assert_eq!(record["disposition"]["absence"], "unknown");
+        let count = |requests: &[Value], method: &str| {
+            requests
+                .iter()
+                .filter(|request| request["method"] == method)
+                .count()
+        };
+        assert_eq!(count(&requests, "Target.createTarget"), 1);
+        assert_eq!(count(&requests, "Target.closeTarget"), 0);
+        // A missing persistent survivor receipt only keeps the idle browser open.
+        let (record, requests) = fixture_owner(true, false, Fault::MalformedIdleOwner, true).await;
+        assert_eq!(record["disposition"]["decision"], "retired");
+        assert_eq!(record["disposition"]["absence"], "confirmed-absent");
+        assert_eq!(count(&requests, "Target.createTarget"), 1);
+        assert_eq!(count(&requests, "Target.closeTarget"), 1);
+    }
+    #[tokio::test]
     async fn native_retirement_accepts_an_exact_assistant_turn_when_no_message_id_exists() {
         let (record, requests) = fixture_owner(true, false, Fault::AssistantTurnOnly, true).await;
         assert_eq!(record["disposition"]["absence"], "confirmed-absent");
@@ -2836,15 +2883,17 @@ pub(crate) mod tests {
         ));
     }
     pub(crate) fn live_foreign() -> (std::process::Child, ProcessIdentity) {
-        let child = if cfg!(windows) {
-            std::process::Command::new("ping")
-                .args(["-n", "30", "127.0.0.1"])
-                .stdout(std::process::Stdio::null())
-                .spawn()
-        } else {
-            std::process::Command::new("sleep").arg("30").spawn()
-        }
-        .unwrap();
+        #[cfg(windows)]
+        let child = std::process::Command::new("ping")
+            .args(["-n", "30", "127.0.0.1"])
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        #[cfg(not(windows))]
+        let child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
         let identity = ProcessIdentity::read(child.id()).unwrap().unwrap();
         (child, identity)
     }

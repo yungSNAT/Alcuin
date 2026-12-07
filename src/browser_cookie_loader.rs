@@ -296,6 +296,7 @@ mod tests {
     }
     #[test]
     fn queued_extraction_keeps_the_original_deadline_and_never_enters_late_source_work() {
+        use std::sync::atomic::Ordering::SeqCst;
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .max_blocking_threads(1)
@@ -310,16 +311,11 @@ mod tests {
                 held.recv().unwrap();
             });
             running.await.unwrap();
-            let observed = entered.clone();
+            let seen = entered.clone();
             let cancel = CancellationToken::new();
-            let extraction = blocking(
-                Instant::now() + std::time::Duration::from_millis(50),
-                &cancel,
-                move |_| {
-                    observed.store(true, std::sync::atomic::Ordering::SeqCst);
-                    Ok(())
-                },
-            );
+            let deadline = Instant::now() + std::time::Duration::from_millis(50);
+            // Late work would record its entry; the final assertion proves it never ran.
+            let extraction = blocking(deadline, &cancel, move |_| Ok(seen.swap(true, SeqCst)));
             let release_after_expiry = async {
                 tokio::time::sleep(std::time::Duration::from_millis(150)).await;
                 release.send(()).unwrap();

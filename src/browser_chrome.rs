@@ -1066,7 +1066,8 @@ impl ChromeConnection {
             "Launched Chrome (pid {}) on port {}",
             identity.pid, endpoint.port
         );
-        if cfg!(windows) && !fresh && directory.is_none() {
+        #[cfg(windows)]
+        if !fresh && directory.is_none() {
             eprintln!(
                 "[browser] Browser control: Windows Chrome lifecycle detached=true; windowsHide=true."
             );
@@ -3700,12 +3701,11 @@ mod tests {
             .disconnect_and_wait(Duration::from_secs(1))
             .await;
         assert_eq!(source_identity.liveness(), Liveness::Dead);
-        let database = source_path.join("Default/Cookies");
-        let database = if database.exists() {
-            database
-        } else {
-            source_path.join("Default/Network/Cookies")
-        };
+        let database = ["Default/Cookies", "Default/Network/Cookies"]
+            .into_iter()
+            .map(|name| source_path.join(name))
+            .find(|path| path.exists())
+            .unwrap();
         let original = fs::read(&database).unwrap();
         let config = serde_json::json!({"manualLogin":false,"copyProfileSource":source_path,"chromeProfile":"Default","chromePath":executable,"headless":true,"cookieSync":false});
         for abandoned in [false, true] {
@@ -4340,14 +4340,17 @@ mod tests {
             None
         };
         // Chrome may still be starting helpers, or the previous fixture's
-        // processes may be exiting. Begin disposal from a complete scan.
+        // processes may be exiting. Begin disposal from a complete scan. Each pass sleeps
+        // before it scans, so every line runs however soon the inventory settles.
         let scan_deadline = std::time::Instant::now() + Duration::from_secs(5);
-        while !profile_processes(path).is_ok_and(|pids| pids == [identity.pid]) {
+        let mut scanned = false;
+        while !scanned {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            scanned = profile_processes(path).is_ok_and(|pids| pids == [identity.pid]);
             anyhow::ensure!(
-                std::time::Instant::now() < scan_deadline,
+                scanned || std::time::Instant::now() < scan_deadline,
                 "PUBLIC fixture process inventory never settled"
             );
-            tokio::time::sleep(Duration::from_millis(50)).await;
         }
         let settled = if deferred {
             return Ok(disposal_id);
@@ -4481,13 +4484,12 @@ mod tests {
             settled?;
             let saved = disposal_store.stored_for_update(disposal_id.as_deref().unwrap())?;
             let disposition = &saved["browser"]["runtime"]["freshProfileDisposal"]["disposition"];
+            // Either Chrome exited and its profile was removed, or it lives on, retained.
+            let liveness = identity.liveness();
+            let alive = liveness == Liveness::Alive;
+            let expected = if alive { "retained" } else { "removed" };
             anyhow::ensure!(
-                (identity.liveness() == Liveness::Dead
-                    && !path.exists()
-                    && disposition == "removed")
-                    || (identity.liveness() == Liveness::Alive
-                        && path.exists()
-                        && disposition == "retained"),
+                liveness != Liveness::Unknown && path.exists() == alive && disposition == expected,
                 "Headless natural exit was not observed or safely retained"
             );
             eprintln!("PUBLIC-headless-natural-exit-disposition={disposition}");
@@ -4544,24 +4546,23 @@ mod tests {
             .close_owned_target(blocker.unwrap(), Duration::from_secs(1), cancel)
             .await?;
         let absence_deadline = std::time::Instant::now() + timeout;
-        loop {
+        // Each pass sleeps before it checks, so every line runs however soon the tab leaves.
+        let mut absent = false;
+        while !absent {
+            tokio::time::sleep(Duration::from_millis(25)).await;
             let inventory = connection
                 .browser
                 .call("Target.getTargets", serde_json::json!({}), timeout, cancel)
                 .await?;
-            if inventory["targetInfos"]
+            absent = inventory["targetInfos"]
                 .as_array()
                 .context("Missing fixture inventory")?
                 .iter()
-                .all(|row| row["targetId"] != blocker.unwrap())
-            {
-                break;
-            }
+                .all(|row| row["targetId"] != blocker.unwrap());
             anyhow::ensure!(
-                std::time::Instant::now() < absence_deadline,
+                absent || std::time::Instant::now() < absence_deadline,
                 "Fixture blocker close was acknowledged but absence remains unconfirmed"
             );
-            tokio::time::sleep(Duration::from_millis(25)).await;
         }
         let lease = registry
             .acquire("PUBLIC-concurrent-admission", timeout, cancel)
@@ -4862,13 +4863,13 @@ mod tests {
         kept.child = Some(child);
         drop(kept);
         assert_eq!(identity.liveness(), Liveness::Alive);
-        let mut child = Command::new(if cfg!(windows) { "taskkill" } else { "kill" });
-        if cfg!(windows) {
-            child.args(["/F", "/PID", &identity.pid.to_string()]);
-        } else {
-            child.args(["-9", &identity.pid.to_string()]);
-        }
-        child
+        #[cfg(windows)]
+        const KILL: [&str; 3] = ["taskkill", "/F", "/PID"];
+        #[cfg(not(windows))]
+        const KILL: [&str; 2] = ["kill", "-9"];
+        Command::new(KILL[0])
+            .args(&KILL[1..])
+            .arg(identity.pid.to_string())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status()
@@ -5737,16 +5738,13 @@ mod tests {
         assert!(!manual_login_initialised(home.path()));
         fs::create_dir(home.path().join("Profile 1")).unwrap();
         assert!(manual_login_initialised(home.path()));
-        let profile = Path::new(if cfg!(windows) {
-            r"C:\PUBLIC\profile dir"
-        } else {
-            "/PUBLIC/profile dir"
-        });
-        let quoted = if cfg!(windows) {
-            r#""C:\\PUBLIC\\profile dir""#
-        } else {
-            r#""/PUBLIC/profile dir""#
-        };
+        #[cfg(windows)]
+        let (profile, quoted) = (
+            Path::new(r"C:\PUBLIC\profile dir"),
+            r#""C:\\PUBLIC\\profile dir""#,
+        );
+        #[cfg(not(windows))]
+        let (profile, quoted) = (Path::new("/PUBLIC/profile dir"), r#""/PUBLIC/profile dir""#);
         assert_eq!(
             manual_login_not_initialised(profile),
             format!(

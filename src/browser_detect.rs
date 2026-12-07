@@ -26,6 +26,20 @@ fn executable(path: &Path) -> bool {
     }
 }
 pub fn chrome(environment: &Environment) -> Option<PathBuf> {
+    #[cfg(target_os = "linux")]
+    let installed = desktop::chrome;
+    #[cfg(target_os = "macos")]
+    let installed = macos::chrome;
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    let installed = |_: &Environment| None;
+    chrome_with(environment, installed)
+}
+/// `installed` is the platform's own registry of installed browsers, consulted after the
+/// environment overrides and before the fixed candidate paths.
+fn chrome_with(
+    environment: &Environment,
+    installed: impl FnOnce(&Environment) -> Option<PathBuf>,
+) -> Option<PathBuf> {
     if let Some(path) = environment
         .get("CHROME_PATH")
         .map(|path| PathBuf::from(policy::trim(path)))
@@ -40,12 +54,7 @@ pub fn chrome(environment: &Environment) -> Option<PathBuf> {
     {
         return Some(path);
     }
-    #[cfg(target_os = "linux")]
-    if let Some(path) = desktop::chrome(environment) {
-        return Some(path);
-    }
-    #[cfg(target_os = "macos")]
-    if let Some(path) = macos::chrome(environment) {
+    if let Some(path) = installed(environment) {
         return Some(path);
     }
     candidates(environment)
@@ -288,3 +297,6 @@ mod tests {
 #[cfg(test)]
 #[path = "browser_detect_coverage_tests.rs"]
 mod coverage_tests;
+#[cfg(test)]
+#[path = "browser_detect_w5a6_tests.rs"]
+mod w5a6_tests;

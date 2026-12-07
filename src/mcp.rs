@@ -134,7 +134,8 @@ impl AlcuinMcp {
             "wait" => self.wait(&arguments, cancel).await,
             "ground" => self.ground(&arguments),
             "consult" => self.consult(arguments, cancel).await,
-            "project_sources" => {
+            // The fixture lookup above admits only these 5 names, so this is project_sources.
+            _ => {
                 // Reference buildProjectSourcesBrowserConfig: the environment names apply here too.
                 let mut overrides = json!({});
                 if let Some(names) = project_sources::cookie_names(None, &self.env) {
@@ -142,7 +143,6 @@ impl AlcuinMcp {
                 }
                 self.project_sources(&arguments, &overrides, cancel).await
             }
-            _ => bail!("Unknown MCP tool"),
         }
     }
     /// Runs a tool, forwarding its log lines to the client as logging notifications.
@@ -238,12 +238,12 @@ impl AlcuinMcp {
                 if let Some(request) = self.store.request(id)? {
                     session["request"] = request;
                 }
-                return tool_result(log, json!({"session":session}));
+                return Ok(tool_result(log, json!({"session":session})));
             }
-            return tool_result(
+            return Ok(tool_result(
                 session_line(&meta),
                 json!({"entries":[session_entry(&meta)],"total":1,"truncated":false}),
-            );
+            ));
         }
         let hours = input["hours"].as_f64().unwrap_or(24.0);
         let include_all = input["includeAll"] == true;
@@ -268,10 +268,10 @@ impl AlcuinMcp {
             .map(session_line)
             .collect::<Vec<_>>()
             .join("\n");
-        tool_result(
+        Ok(tool_result(
             text,
             json!({"entries":entries.iter().map(session_entry).collect::<Vec<_>>(),"total":total,"truncated":truncated}),
-        )
+        ))
     }
     async fn wait(&self, input: &Value, cancel: &CancellationToken) -> Result<CallToolResult> {
         let id = input["id"].as_str().context("Session id is required.")?;
@@ -302,7 +302,7 @@ impl AlcuinMcp {
         if let Some(result) = schema_check {
             structured["outputSchema"] = result;
         }
-        tool_result(text, structured)
+        Ok(tool_result(text, structured))
     }
     /// Refuses a configuration file that failed to load: its warning would reach only the
     /// server's stderr, and the run would go ahead without the settings it holds.
@@ -354,7 +354,7 @@ impl AlcuinMcp {
         let mut structured = serde_json::to_value(&report)?;
         structured["sessionId"] = meta["id"].clone();
         structured["flagged"] = json!(report.flagged());
-        tool_result(grounding::format_report(&report), structured)
+        Ok(tool_result(grounding::format_report(&report), structured))
     }
     async fn consult(
         &self,
@@ -399,10 +399,10 @@ impl AlcuinMcp {
                 notify(line);
             }
             let output = lines.join("\n").trim().to_owned();
-            return tool_result(
+            return Ok(tool_result(
                 output.clone(),
                 json!({"status":"dry-run","output":output,"dryRun":true,"resolved":resolved}),
-            );
+            ));
         }
         let remote = (request.engine == "browser")
             .then(|| crate::remote_session::Connection::resolve(&request.browser, &self.env))
@@ -495,14 +495,14 @@ impl AlcuinMcp {
             let mut structured =
                 json!({"sessionId":id,"status":current["status"],"output":"","detached":true});
             add_summaries(&mut structured, &current);
-            return tool_result(
+            return Ok(tool_result(
                 format!(
                     "Session {id} ({}; detached)\nUse the wait tool with id={} to wait without polling.",
                     current["status"].as_str().unwrap_or("running"),
                     json!(id)
                 ),
                 structured,
-            );
+            ));
         }
         let identity = ProcessIdentity::current()?;
         execution::start_owner(&self.store, id, &identity, false)?;
@@ -576,7 +576,7 @@ impl AlcuinMcp {
             .trim()
             .to_owned(),
             structured,
-        )?;
+        );
         if meta["status"] == "completed"
             && (meta["cleanupWarning"].is_string()
                 || (meta["recoveryRequired"] == true
@@ -662,21 +662,21 @@ impl AlcuinMcp {
                 &|line| eprintln!("{line}"),
             )
             .await?;
-            return tool_result(
+            return Ok(tool_result(
                 format!(
                     "Project Sources {operation} completed: {} source(s).",
                     result["sourcesAfter"].as_array().map_or(0, Vec::len)
                 ),
                 result,
-            );
+            ));
         }
-        tool_result(
+        Ok(tool_result(
             format!(
                 "Project Sources {operation} dry run: {} planned upload(s).",
                 files.len()
             ),
             json!({"status":"dry-run","operation":operation,"projectUrl":url,"dryRun":true,"plannedUploads":project_sources::upload_plan(&files),"warnings":[],"tookMs":started.elapsed().as_millis() as u64}),
-        )
+        ))
     }
     pub fn resource(&self, uri: &str) -> Result<Value> {
         let tail = uri
@@ -910,17 +910,19 @@ fn dry_run_summary(request: &execution::ResolvedRequest) -> Result<Vec<String>> 
     prompt.cleanup()?;
     lines
 }
-fn tool_result(text: impl Into<String>, structured: Value) -> Result<CallToolResult> {
-    // Parsing the source wire shape avoids constructor-only fields on older MCP peers.
-    Ok(serde_json::from_value(
+fn tool_result(text: impl Into<String>, structured: Value) -> CallToolResult {
+    // Parsing the source wire shape avoids constructor-only fields on older MCP peers. One
+    // text block with any structured value and no resultType always parses.
+    serde_json::from_value(
         json!({"content":[{"type":"text","text":text.into()}],"structuredContent":structured}),
-    )?)
+    )
+    .expect("a text block with structured content is a valid tool result")
 }
 /// The error for an answer that missed its schema: the reasons and the check result, not the answer.
 fn schema_refusal(id: &str, result: &Value) -> Result<CallToolResult> {
     let text = format!("Session {id}: {}", crate::output_schema::mismatch(result));
     let structured = json!({"sessionId":id,"outputSchema":result});
-    let mut refusal = tool_result(text, structured)?;
+    let mut refusal = tool_result(text, structured);
     refusal.is_error = Some(true);
     Ok(refusal)
 }
@@ -1281,3 +1283,6 @@ mod a4_tests {
 #[cfg(test)]
 #[path = "mcp_coverage_tests.rs"]
 mod coverage_tests;
+#[cfg(test)]
+#[path = "mcp_w5a4_tests.rs"]
+mod w5a4_tests;

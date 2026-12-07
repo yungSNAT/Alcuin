@@ -254,3 +254,97 @@ async fn gated_startup_does_not_publish_readiness_without_an_owner_and_commit() 
         }
     }
 }
+
+/// A loopback address whose port was free a moment ago.
+fn free_bind() -> String {
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    format!("127.0.0.1:{port}")
+}
+
+#[tokio::test]
+async fn a_committed_handoff_whose_browser_bootstrap_fails_shuts_the_host_down() {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let home = tempfile::tempdir().unwrap();
+    // A file where the default manual-login profile's parent belongs fails bootstrap before
+    // any Chrome can start, whether or not one is installed.
+    tokio::fs::write(home.path().join(".oracle"), b"PUBLIC-not-a-directory")
+        .await
+        .unwrap();
+    let options = json!({
+        "bind": free_bind(),
+        "respawn": true,
+        "token": PUBLIC_TOKEN,
+        "write-connection": CONNECTION_FILE
+    });
+    let (error, _) = run_gate_fixture(
+        home.path(),
+        &options,
+        |pid| {
+            let mut bytes = identity_line(&ProcessIdentity::read(pid).unwrap().unwrap());
+            bytes.extend_from_slice(b"commit\n");
+            bytes
+        },
+        deadline,
+    )
+    .await;
+    assert!(
+        error.starts_with("Bridge browser bootstrap failed; shutdown: Ok(()): "),
+        "{error}"
+    );
+    assert!(read_json(&home.path().join("bridge-host-owner.json"))["processIdentity"].is_object());
+    assert!(
+        !tokio::fs::try_exists(home.path().join("bridge-host-ready.json"))
+            .await
+            .unwrap()
+    );
+}
+
+#[tokio::test]
+async fn a_tunnel_that_cannot_start_stops_the_foreground_host() {
+    let home = tempfile::tempdir().unwrap();
+    // A remote attachment needs no browser bootstrap, and an empty PATH has no ssh.
+    tokio::fs::write(
+        home.path().join("config.json"),
+        br#"{"browser":{"remoteChrome":{"host":"127.0.0.1","port":1}}}"#,
+    )
+    .await
+    .unwrap();
+    let bin = home.path().join("PUBLIC-empty-bin");
+    tokio::fs::create_dir(&bin).await.unwrap();
+    let env = Environment::from_iter([
+        ("HOME".into(), home.path().to_string_lossy().into_owned()),
+        ("PATH".into(), bin.to_string_lossy().into_owned()),
+    ]);
+    let bind = free_bind();
+    let options = json!({
+        "bind": bind,
+        "ssh": "PUBLIC-user@PUBLIC-host",
+        "token": PUBLIC_TOKEN,
+        "write-connection": CONNECTION_FILE
+    });
+    let error = tokio::time::timeout(
+        Duration::from_secs(10),
+        run(
+            &options,
+            SessionStore::new(home.path()),
+            home.path().into(),
+            env,
+            &CancellationToken::new(),
+        ),
+    )
+    .await
+    .expect("the host outlived its failed tunnel")
+    .unwrap_err();
+    assert_eq!(error.to_string(), "Failed to start reverse SSH tunnel");
+    // The host was ready before its tunnel failed, and is shut down now.
+    assert!(
+        tokio::fs::try_exists(home.path().join("bridge-host-ready.json"))
+            .await
+            .unwrap()
+    );
+    assert!(tokio::net::TcpStream::connect(&bind).await.is_err());
+}

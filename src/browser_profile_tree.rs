@@ -291,12 +291,14 @@ impl Directory {
         #[cfg(unix)]
         {
             use std::os::{fd::AsRawFd, unix::ffi::OsStrExt};
+            // The identity check above opened this path, which std refuses for an interior NUL.
             let name = std::ffi::CString::new(
                 self.path
                     .file_name()
                     .context("Private profile has no name")?
                     .as_bytes(),
-            )?;
+            )
+            .expect("an opened path has no interior NUL");
             // Only an empty directory can be removed; recursive contents use retained descriptors above.
             ensure!(
                 unsafe {

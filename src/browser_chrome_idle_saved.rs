@@ -625,11 +625,13 @@ pub(super) async fn check_native_saved(
                     == "retained",
             "Active borrowed run did not retain the idle browser"
         );
-        let created = store.create(
-            json!({"prompt":"PUBLIC failed borrowed run","model":"gpt-6-pro","engine":"browser"}),
-            connection.profile.as_ref().unwrap().path(),
-            None,
-        )?;
+        let created = store
+            .create(
+                json!({"prompt":"PUBLIC failed borrowed run","model":"gpt-6-pro","engine":"browser"}),
+                connection.profile.as_ref().unwrap().path(),
+                None,
+            )
+            .unwrap();
         failed_borrower = Some((created["id"].as_str().unwrap().to_owned(), borrower));
     }
     let mut remote_ack = None;
@@ -645,11 +647,13 @@ pub(super) async fn check_native_saved(
         let profile = connection.profile.clone().context("No fixture profile")?;
         let run = uuid::Uuid::new_v4().to_string();
         let remote = crate::remote_result::session_id(&run)?;
-        store.create(
-            json!({"prompt":"PUBLIC source","model":"gpt-6-pro","engine":"browser"}),
-            profile.path(),
-            Some(&remote),
-        )?;
+        store
+            .create(
+                json!({"prompt":"PUBLIC source","model":"gpt-6-pro","engine":"browser"}),
+                profile.path(),
+                Some(&remote),
+            )
+            .unwrap();
         let lease = Arc::new(
             profile
                 .acquire_with_limit(&remote, 2, timeout, &cancel)
@@ -716,18 +720,20 @@ pub(super) async fn check_native_saved(
             .browser
             .disconnect_and_wait(Duration::from_secs(1))
             .await;
+        let saved = store.stored_for_update(&id)?;
+        let disposal = &saved["browser"]["runtime"]["persistentBrowserDisposal"];
         ensure!(
             identity.liveness() == Liveness::Dead,
-            "Failed borrowed run did not retry the idle launcher: {}",
-            store.stored_for_update(&id)?["browser"]["runtime"]["persistentBrowserDisposal"]
+            "Failed borrowed run did not retry the idle launcher: {disposal}"
         );
     }
     if let Some(borrowed) = borrowed {
         crate::browser_runner::settle_deferred_fresh(store, Some(&borrowed)).await;
+        let saved = store.stored_for_update(&id)?;
+        let disposal = &saved["browser"]["runtime"]["persistentBrowserDisposal"];
         ensure!(
             identity.liveness() == Liveness::Dead,
-            "Acknowledged borrowed run did not retry the idle launcher: {}",
-            store.stored_for_update(&id)?["browser"]["runtime"]["persistentBrowserDisposal"]
+            "Acknowledged borrowed run did not retry the idle launcher: {disposal}"
         );
     }
     if case == "saved-after-exit" {
@@ -749,13 +755,12 @@ pub(super) async fn check_native_saved(
         "Slow natural exit was not injected"
     );
     let settled = store.stored_for_update(&id)?;
+    let disposal = &settled["browser"]["runtime"]["persistentBrowserDisposal"];
     ensure!(
-        settled["browser"]["runtime"]["persistentBrowserDisposal"]["disposition"] == "exited"
-            && settled["browser"]["runtime"]["persistentBrowserDisposal"]["profileRetained"]
-                == true
+        disposal["disposition"] == "exited"
+            && disposal["profileRetained"] == true
             && identity.liveness() == Liveness::Dead,
-        "Saved persistent launch did not exit: {}",
-        settled["browser"]["runtime"]["persistentBrowserDisposal"]
+        "Saved persistent launch did not exit: {disposal}"
     );
     for key in ["status", "dispatch", "options", "capturedAnswer"] {
         ensure!(
@@ -767,9 +772,11 @@ pub(super) async fn check_native_saved(
         settled["browser"]["capturedAnswer"] == original["browser"]["capturedAnswer"],
         "Saved idle cleanup changed provider capture"
     );
-    if let Some(mut child) = connection.child.take() {
-        tokio::task::spawn_blocking(move || child.wait()).await??;
-    }
+    let mut child = connection
+        .child
+        .take()
+        .context("PUBLIC fixture launch kept no Chrome child")?;
+    tokio::task::spawn_blocking(move || child.wait()).await??;
     Ok(())
 }
 /// A borrowed remote run's answer tab holds the launcher's idle browser open until
@@ -806,11 +813,13 @@ async fn saved_borrowed_ack(
         "Borrowed answer tab did not retain the idle browser"
     );
     let profile = connection.profile.as_ref().unwrap().path().to_owned();
-    let created = store.create(
-        json!({"prompt":"PUBLIC borrowed remote run","model":"gpt-6-pro","engine":"browser"}),
-        &profile,
-        None,
-    )?;
+    let created = store
+        .create(
+            json!({"prompt":"PUBLIC borrowed remote run","model":"gpt-6-pro","engine":"browser"}),
+            &profile,
+            None,
+        )
+        .unwrap();
     let created = created["id"].as_str().unwrap().to_owned();
     store.update(&created, |current| {
         Ok(Some(
@@ -859,28 +868,27 @@ async fn check_remote_ack(
     let acknowledgement = crate::remote_result::commit_acknowledgement(store, record)?;
     let journal = crate::browser_disposition::TargetJournal::open(store)?;
     let committed = journal.read(&creator["allocationId"])?;
+    let pending = &committed["disposition"];
     ensure!(
         committed["commit"].is_object()
             && committed["finalisedAt"].is_string()
-            && committed["disposition"]["decision"] == "pending"
+            && pending["decision"] == "pending"
             && identity.liveness() == Liveness::Alive,
-        "Remote ACK commit closed or retired before its reply: {}",
-        committed["disposition"]
+        "Remote ACK commit closed or retired before its reply: {pending}"
     );
     let completed = store.stored_for_update(remote)?;
     let warning = acknowledgement.finish(store, record).await?;
+    let retired = journal.read(&creator["allocationId"])?;
+    let disposition = &retired["disposition"];
     ensure!(
         warning.is_none(),
-        "Remote ACK cleanup warned: {warning:?}; journal {}",
-        journal.read(&creator["allocationId"])?["disposition"]
+        "Remote ACK cleanup warned: {warning:?}; journal {disposition}"
     );
-    let retired = journal.read(&creator["allocationId"])?;
     ensure!(
-        retired["disposition"]["decision"] == "retired"
-            && retired["disposition"]["absence"] == "confirmed-absent"
+        disposition["decision"] == "retired"
+            && disposition["absence"] == "confirmed-absent"
             && retired["commit"] == committed["commit"],
-        "Remote answer tab retirement differs: {}",
-        retired["disposition"]
+        "Remote answer tab retirement differs: {disposition}"
     );
     let disposal = &store.stored_for_update(id)?["browser"]["runtime"]["persistentBrowserDisposal"];
     ensure!(
