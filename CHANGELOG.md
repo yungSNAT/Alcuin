@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- A browser run whose Send button does not settle now fails with one error, 'Send button did not settle before input timeout.', in place of 2 deadline messages.
 - The README and the npm launcher's README say that npm 12 and later refuse to install from a tarball URL unless `--allow-remote=all` is added, and name v0.3.0 as the first release with the launcher. The Homebrew formula and the MCP Registry listing in `server.json` now point at v0.3.0.
 
 ## 0.3.0 (2026-12-06)
