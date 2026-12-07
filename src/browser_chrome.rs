@@ -4054,9 +4054,15 @@ mod tests {
             "missing-capability",
         ] {
             let config = serde_json::json!({"manualLogin":false,"cookieSync":true,"chromeCookiePath":source,"cookieNames":["PUBLIC-session"],"chromePath":executable,"headless":case=="headless","keepBrowser":case=="keep"});
-            let batch = crate::browser_auth::read_ordinary(&config, &env, home.path(), &cancel)
-                .await
-                .unwrap();
+            let batch = crate::browser_auth::read_ordinary_logged(
+                &config,
+                &env,
+                home.path(),
+                &cancel,
+                &|_| {},
+            )
+            .await
+            .unwrap();
             let mut attempts = 0;
             let configured = loop {
                 match ChromeConnection::configured(&config, &env, home.path(), timeout, &cancel)
@@ -5089,19 +5095,45 @@ mod tests {
         );
     }
     #[cfg(target_os = "linux")]
+    fn linux_dir(home: &Path, name: &str) -> PathBuf {
+        let path = home.join(name);
+        fs::create_dir(&path).unwrap();
+        fs::canonicalize(path).unwrap()
+    }
+    #[cfg(target_os = "linux")]
+    fn linux_fake_browser(
+        home: &Path,
+        root: &str,
+        pid: &str,
+        cmdline: &str,
+        open: Option<PathBuf>,
+    ) -> PathBuf {
+        let process = home.join(root).join(pid);
+        fs::create_dir_all(process.join("fd")).unwrap();
+        std::os::unix::fs::symlink(home.join("chrome"), process.join("exe")).unwrap();
+        fs::write(process.join("cmdline"), cmdline).unwrap();
+        if let Some(open) = open {
+            std::os::unix::fs::symlink(open, process.join("fd/3")).unwrap();
+        }
+        home.join(root)
+    }
+    #[cfg(target_os = "linux")]
+    fn wait_ready(browser: &mut std::process::Child) {
+        let mut ready = String::new();
+        std::io::BufReader::new(browser.stdout.take().unwrap())
+            .read_line(&mut ready)
+            .unwrap();
+        assert_eq!(ready, "ready\n");
+    }
+    #[cfg(target_os = "linux")]
     #[test]
     fn rewritten_chromium_titles_name_their_profile() {
         use std::os::unix::fs::symlink;
         let home = tempfile::tempdir().unwrap();
-        let directory = |name: &str| {
-            let path = home.path().join(name);
-            fs::create_dir(&path).unwrap();
-            fs::canonicalize(path).unwrap()
-        };
         // PUBLIC is a space-separated prefix of PUBLIC profile, so a title naming the longer one has 2 readings.
-        let short = directory("PUBLIC");
-        let profile = directory("PUBLIC profile");
-        let moved = directory("PUBLIC-moved");
+        let short = linux_dir(home.path(), "PUBLIC");
+        let profile = linux_dir(home.path(), "PUBLIC profile");
+        let moved = linux_dir(home.path(), "PUBLIC-moved");
         let removed = home.path().join("PUBLIC-removed");
         // Writes a rewritten title, as Chromium 156 leaves it, and optionally one open profile file.
         let browser = |root: &str, pid: u32, flags: &str, value: &Path, open: Option<&Path>| {
@@ -5178,13 +5210,8 @@ mod tests {
     async fn launch_scans_wait_for_a_chromium_starting_on_another_profile() {
         use std::os::unix::fs::symlink;
         let home = tempfile::tempdir().unwrap();
-        let directory = |name: &str| {
-            let path = home.path().join(name);
-            fs::create_dir(&path).unwrap();
-            fs::canonicalize(path).unwrap()
-        };
-        let other = directory("PUBLIC-other");
-        let profile = directory("PUBLIC-profile");
+        let other = linux_dir(home.path(), "PUBLIC-other");
+        let profile = linux_dir(home.path(), "PUBLIC-profile");
         // Chromium starting on the other profile has rewritten its title but opened no profile file.
         let proc_root = home.path().join("PUBLIC-proc");
         let process = proc_root.join("90");
@@ -5251,11 +5278,7 @@ mod tests {
             .stdout(Stdio::piped())
             .spawn()
             .unwrap();
-        let mut ready = String::new();
-        std::io::BufReader::new(browser.stdout.take().unwrap())
-            .read_line(&mut ready)
-            .unwrap();
-        assert_eq!(ready, "ready\n");
+        wait_ready(&mut browser);
         let profile = home.join("PUBLIC-profile");
         fs::rename(&old, &profile).unwrap();
         fs::create_dir(&old).unwrap();
@@ -5439,11 +5462,7 @@ mod tests {
             .stdout(Stdio::piped())
             .spawn()
             .unwrap();
-        let mut ready = String::new();
-        std::io::BufReader::new(browser.stdout.take().unwrap())
-            .read_line(&mut ready)
-            .unwrap();
-        assert_eq!(ready, "ready\n");
+        wait_ready(&mut browser);
         let profile = home.join("PUBLIC-profile");
         fs::rename(&old, &profile).unwrap();
         fs::create_dir(&old).unwrap();
@@ -5536,16 +5555,6 @@ mod tests {
         // Chromium keeps running after its profile is removed and recreates it later.
         let removed = profile.with_file_name("PUBLIC-removed");
         // One browser per proc root: argv as launched or as a rewritten title, and one open file.
-        let browser = |root: &str, cmdline: String, open: Option<PathBuf>| {
-            let process = home.path().join(root).join("80");
-            fs::create_dir_all(process.join("fd")).unwrap();
-            symlink(home.path().join("chrome"), process.join("exe")).unwrap();
-            fs::write(process.join("cmdline"), cmdline).unwrap();
-            if let Some(open) = open {
-                symlink(open, process.join("fd/3")).unwrap();
-            }
-            home.path().join(root)
-        };
         let argv = format!(
             "chrome\0--user-data-dir={}\0about:blank\0",
             removed.display()
@@ -5556,20 +5565,28 @@ mod tests {
         );
         let deleted = PathBuf::from(format!("{}/Default/History (deleted)", removed.display()));
         for cmdline in [argv, title] {
-            let elsewhere = browser("PUBLIC-elsewhere", cmdline.clone(), Some(deleted.clone()));
+            let elsewhere = linux_fake_browser(
+                home.path(),
+                "PUBLIC-elsewhere",
+                "80",
+                &cmdline,
+                Some(deleted.clone()),
+            );
             assert_eq!(
                 profile_processes_at(&profile, &elsewhere).unwrap(),
                 Vec::<u32>::new(),
                 "{cmdline:?}"
             );
-            let unseen = browser("PUBLIC-unseen", cmdline.clone(), None);
+            let unseen = linux_fake_browser(home.path(), "PUBLIC-unseen", "80", &cmdline, None);
             assert!(
                 profile_processes_at(&profile, &unseen).is_err(),
                 "Without open files a removed profile cannot establish absence: {cmdline:?}"
             );
-            let ours = browser(
+            let ours = linux_fake_browser(
+                home.path(),
                 "PUBLIC-ours",
-                cmdline.clone(),
+                "80",
+                &cmdline,
                 Some(profile.join("Default/History")),
             );
             assert_eq!(
@@ -5585,27 +5602,11 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn browsers_whose_profile_moved_into_the_launched_path_are_placed_by_their_open_files() {
-        use std::os::unix::fs::symlink;
         let home = tempfile::tempdir().unwrap();
-        let directory = |name: &str| {
-            let path = home.path().join(name);
-            fs::create_dir(&path).unwrap();
-            fs::canonicalize(path).unwrap()
-        };
         // The browser started on PUBLIC-old; that folder then moved to PUBLIC-profile, the path
         // being launched, and a new PUBLIC-old took its name. The kernel reports the moved files.
-        let profile = directory("PUBLIC-profile");
-        let reused = directory("PUBLIC-old");
-        let browser = |root: &str, cmdline: &str, open: Option<PathBuf>| {
-            let process = home.path().join(root).join("90");
-            fs::create_dir_all(process.join("fd")).unwrap();
-            symlink(home.path().join("chrome"), process.join("exe")).unwrap();
-            fs::write(process.join("cmdline"), cmdline).unwrap();
-            if let Some(open) = open {
-                symlink(open, process.join("fd/3")).unwrap();
-            }
-            home.path().join(root)
-        };
+        let profile = linux_dir(home.path(), "PUBLIC-profile");
+        let reused = linux_dir(home.path(), "PUBLIC-old");
         let argv = format!(
             "chrome\0--user-data-dir={}\0about:blank\0",
             reused.display()
@@ -5616,8 +5617,10 @@ mod tests {
         );
         // Titles already placed such a browser by its open files; only the argv form was missed.
         for cmdline in [argv.clone(), title] {
-            let moved = browser(
+            let moved = linux_fake_browser(
+                home.path(),
                 "PUBLIC-moved",
+                "90",
                 &cmdline,
                 Some(profile.join("Default/History")),
             );
@@ -5626,8 +5629,10 @@ mod tests {
                 vec![90],
                 "Files held under the launched path make the browser its owner: {cmdline:?}"
             );
-            let unmoved = browser(
+            let unmoved = linux_fake_browser(
+                home.path(),
                 "PUBLIC-unmoved",
+                "90",
                 &cmdline,
                 Some(reused.join("Default/History")),
             );
@@ -5641,7 +5646,7 @@ mod tests {
             }
         }
         // Descriptors that cannot be read whilst the process is present establish nothing.
-        let unreadable = browser("PUBLIC-unreadable", &argv, None);
+        let unreadable = linux_fake_browser(home.path(), "PUBLIC-unreadable", "90", &argv, None);
         fs::remove_dir(unreadable.join("90/fd")).unwrap();
         assert!(profile_processes_at(&profile, &unreadable).is_err());
         // A process gone before its descriptors are read holds none.

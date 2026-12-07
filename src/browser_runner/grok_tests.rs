@@ -109,9 +109,11 @@ pub(crate) async fn native_cases(browser: &Cdp, endpoint: &AttachmentEndpoint) -
             &cancel,
         )?;
         let original_options = prepared.parent["options"].clone();
-        let link = prepared
-            .coordinator
-            .reserve_first_grok(&prepared.environment, &cancel)?;
+        let link = prepared.coordinator.reserve_first_alternate(
+            crate::browser_attempt::Provider::Grok,
+            &prepared.environment,
+            &cancel,
+        )?;
         start_owner(&prepared.store, &link.child_id, &prepared.identity)?;
         let child = prepared.store.require(&link.child_id)?;
         let mut fixture =
@@ -556,7 +558,7 @@ async fn recovery_worker(root: &Path) -> Result<()> {
         .context("Bounded original-target observation expired");
     let link = prepared
         .coordinator
-        .switch_to_grok(&first, &failure, &prepared.environment, &cancel)?
+        .switch_provider(&first, &failure, &prepared.environment, &cancel)?
         .context("PUBLIC provider switch did not start")?;
     start_owner(&prepared.store, &link.child_id, &prepared.identity)?;
     let child = prepared.store.require(&link.child_id)?;

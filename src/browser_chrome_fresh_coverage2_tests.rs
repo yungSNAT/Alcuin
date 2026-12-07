@@ -1,72 +1,8 @@
 #![cfg(target_os = "linux")]
 
+use super::coverage_tests::{absent_process_identity, completed_session, finish_peer};
 use super::*;
 use crate::cdp::fake::{self, Reply};
-
-fn absent_process_identity() -> ProcessIdentity {
-    let mut identity = ProcessIdentity::current().unwrap();
-    // This PID is above Linux's maximum, so the fixture needs no child process.
-    identity.pid = 1 << 30;
-    assert_eq!(identity.liveness(), Liveness::Dead);
-    identity
-}
-
-fn completed_session(store: &SessionStore, parent: &Path) -> FreshOwner {
-    let profile = parent.join(format!("alcuin-browser-{}", uuid::Uuid::new_v4()));
-    fs::create_dir(&profile).unwrap();
-    let meta = store
-        .create(
-            json!({"prompt":"PUBLIC retirement fixture","model":"gpt-6-pro","engine":"browser"}),
-            parent,
-            None,
-        )
-        .unwrap();
-    let id = meta["id"].as_str().unwrap();
-    let controller = ProcessIdentity::current().unwrap();
-    let owner = FreshOwner {
-        version: 1,
-        kind: "fresh-browser-disposal".into(),
-        session_id: id.into(),
-        controller_identity: controller.clone(),
-        profile_identity: NativeEntry::open(&profile, true).unwrap().identity,
-        parent_identity: NativeEntry::open(parent, true).unwrap().identity,
-        profile,
-        process_identity: absent_process_identity(),
-        // The saved browser is already dead; nothing connects to this endpoint.
-        endpoint: AttachmentEndpoint {
-            host: "127.0.0.1".into(),
-            port: 9222,
-            browser_ws_endpoint: "ws://127.0.0.1:9222/devtools/browser/PUBLIC-retirement".into(),
-        },
-        startup_targets: BTreeSet::new(),
-        launch_sha256: sha256(b"PUBLIC launch fixture"),
-    };
-    let journal = crate::browser_disposition::TargetJournal::open(store).unwrap();
-    let creator = journal
-        .record_creation(
-            &crate::browser_disposition::TargetCreation::allocated("PUBLIC-retired"),
-            &json!({
-                "host":owner.endpoint.host,
-                "port":owner.endpoint.port,
-                "browserWSEndpoint":owner.endpoint.browser_ws_endpoint,
-                "targetId":"PUBLIC-retired",
-                "claimId":uuid::Uuid::new_v4().to_string()
-            }),
-            &controller,
-            Some(id),
-            Some(json!({"id":uuid::Uuid::new_v4().to_string(),"profileDir":owner.profile})),
-        )
-        .unwrap();
-    prepare_disposal_fixture(store, id.into(), controller, json!(owner), creator.clone());
-    journal
-        .record_disposition(
-            &creator,
-            "confirmed-absent",
-            "PUBLIC retirement fixture absence",
-        )
-        .unwrap();
-    owner
-}
 
 fn save_observed_processes(store: &SessionStore, id: &str, observed: &[ProcessIdentity]) {
     store
@@ -77,16 +13,6 @@ fn save_observed_processes(store: &SessionStore, id: &str, observed: &[ProcessId
             Ok(Some(changed))
         })
         .unwrap();
-}
-
-async fn finish_peer(browser: Cdp, peer: tokio::task::JoinHandle<Vec<Value>>) -> Vec<Value> {
-    let _ = browser
-        .disconnect_and_wait(Duration::from_millis(200))
-        .await;
-    tokio::time::timeout(Duration::from_millis(500), peer)
-        .await
-        .unwrap()
-        .unwrap()
 }
 
 #[tokio::test]
@@ -169,7 +95,7 @@ async fn missing_profile_parent_prevents_disposal_from_reporting_removal() {
     let parent = home.path().join("PUBLIC-profiles");
     fs::create_dir(&parent).unwrap();
     let store = SessionStore::new(home.path().join("PUBLIC-state"));
-    let owner = completed_session(&store, &parent);
+    let owner = completed_session(&store, &parent, absent_process_identity()).0;
     let saved = store.stored_for_update(&owner.session_id).unwrap();
 
     fs::remove_dir(&owner.profile).unwrap();
@@ -190,7 +116,7 @@ async fn missing_profile_parent_prevents_disposal_from_reporting_removal() {
 async fn disposal_waits_for_helper_exit_and_resumes_without_the_launch_record() {
     let home = tempfile::tempdir().unwrap();
     let store = SessionStore::new(home.path().join("PUBLIC-state"));
-    let owner = completed_session(&store, home.path());
+    let owner = completed_session(&store, home.path(), absent_process_identity()).0;
     let id = &owner.session_id;
     let observed = [owner.process_identity.clone()];
     let marker_path = crate::browser_profile::fresh_disposal_marker(&owner.profile).unwrap();

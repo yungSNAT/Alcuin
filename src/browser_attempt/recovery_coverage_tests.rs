@@ -1,13 +1,6 @@
 use super::*;
 use std::{fs, io::ErrorKind};
 
-fn recovery_store(
-    (root, manifest): (tempfile::TempDir, Value),
-) -> (tempfile::TempDir, SessionStore, Value) {
-    let home = std::path::Path::new(manifest["home"].as_str().unwrap());
-    (root, SessionStore::new(home.join(".oracle")), manifest)
-}
-
 fn write_metadata(store: &SessionStore, id: &str, meta: &Value) {
     crate::storage::atomic_json(&store.directory(id).unwrap().join("meta.json"), meta).unwrap();
 }

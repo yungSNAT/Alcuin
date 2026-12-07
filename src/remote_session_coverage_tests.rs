@@ -135,18 +135,17 @@ fn restart_commits_the_admitted_host_without_persisting_ephemeral_credentials() 
     assert_eq!(store.require(&source).unwrap()["status"], "completed");
 }
 
-fn install_fallback(
+pub(super) fn install_fallback(
     store: &SessionStore,
     id: &str,
-    format: BundleFormat,
-    scope: BundleScope,
+    pending: PendingBundle,
     uploads: &[Value],
 ) -> StagedUploads {
     let staged = StagedUploads::capture_remote(store, id, uploads).unwrap();
     let mut committed = browser_runner::request(store, id).unwrap();
     committed.fallback = Some(browser_runner::BrowserFallback {
         composer_text: "PUBLIC-fallback-prompt".into(),
-        pending_bundle: Some(PendingBundle { format, scope }),
+        pending_bundle: Some(pending),
         text_sources: vec![],
         raw_source: None,
         remote_source: Some(staged.clone()),
@@ -303,8 +302,10 @@ async fn legacy_health_reply_requires_local_fallback_and_retains_both_dispatch_e
         let source = install_fallback(
             &store,
             &id,
-            BundleFormat::Zip,
-            BundleScope::All,
+            PendingBundle {
+                format: BundleFormat::Zip,
+                scope: BundleScope::All,
+            },
             &[wire_file("PUBLIC-source.txt", b"PUBLIC-original-source")],
         );
         mutation

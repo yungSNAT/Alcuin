@@ -37,6 +37,10 @@ pub fn parse_host_port(raw: &str) -> Result<(String, u16)> {
     );
     let segment = policy::trim(port);
     let invalid = || format!("Invalid port: \"{segment}\". Expected a number between 1 and 65535.");
+    let port = parse_port(segment).with_context(invalid)?;
+    Ok((host.into(), port))
+}
+pub(crate) fn parse_port(segment: &str) -> Option<u16> {
     let digits = segment
         .strip_prefix('+')
         .unwrap_or(segment)
@@ -44,12 +48,7 @@ pub fn parse_host_port(raw: &str) -> Result<(String, u16)> {
         .take_while(u8::is_ascii_digit)
         .map(char::from)
         .collect::<String>();
-    let port = digits
-        .parse::<u16>()
-        .ok()
-        .filter(|port| *port > 0)
-        .with_context(invalid)?;
-    Ok((host.into(), port))
+    digits.parse::<u16>().ok().filter(|port| *port > 0)
 }
 pub fn normalise_host_port(host: &str, port: u16) -> String {
     let host = policy::trim(host);
@@ -126,20 +125,15 @@ pub fn read_connection(path: &Path) -> Result<Value> {
     parse_host_port(value["remoteHost"].as_str().unwrap())?;
     Ok(value)
 }
-fn clean(value: Option<&str>) -> Option<String> {
-    value
-        .map(policy::trim)
-        .filter(|value| !value.is_empty())
-        .map(str::to_owned)
-}
 pub fn resolve(config: &Value, env: &Environment) -> Value {
     let mut result = json!({"sources":{}});
     for (field, variable, key) in [
         ("remoteHost", "ORACLE_REMOTE_HOST", "host"),
         ("remoteToken", "ORACLE_REMOTE_TOKEN", "token"),
     ] {
-        let configured = clean(config["browser"][field].as_str());
-        let environment = clean(env.get(variable).map(String::as_str));
+        let configured = policy::nonempty(config["browser"][field].as_str()).map(str::to_owned);
+        let environment =
+            policy::nonempty(env.get(variable).map(String::as_str)).map(str::to_owned);
         let source = if configured.is_some() {
             "config.browser"
         } else if environment.is_some() {
@@ -465,7 +459,7 @@ pub async fn configure_client(
         lines.push(format!("Remote service OK ({host}){version}{transfer}"));
     }
     if options["no-write-config"] != true {
-        let displayed = clean(options["config"].as_str())
+        let displayed = policy::nonempty(options["config"].as_str())
             .map(PathBuf::from)
             .unwrap_or_else(|| store.home().join("config.json"));
         let path = cwd.join(&displayed);

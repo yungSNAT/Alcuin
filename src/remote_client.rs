@@ -653,6 +653,18 @@ async fn response_error(response: reqwest::Response, cancel: &CancellationToken)
     Ok(format!("Remote host responded with status {status}"))
 }
 #[cfg(test)]
+fn test_request(run: &str, recovery: bool) -> Request {
+    Request {
+        payload: json!({"prompt":"PUBLIC fixture","options":{"model":"gpt-6-pro"}}),
+        recover_run_id: recovery.then(|| run.to_owned()),
+        session_id: Some("public-receiver".into()),
+        image_destination: None,
+        cancel: CancellationToken::new(),
+        require_cancellation: false,
+        verbose: false,
+    }
+}
+#[cfg(test)]
 #[path = "remote_client_coverage_tests.rs"]
 mod coverage_tests;
 #[cfg(test)]

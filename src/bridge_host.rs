@@ -16,11 +16,8 @@ use std::{
 };
 use tokio_util::sync::CancellationToken;
 
-fn clean(value: Option<&str>) -> Option<&str> {
-    value.map(policy::trim).filter(|value| !value.is_empty())
-}
 pub fn token(explicit: Option<&str>, respawn: bool, path: &Path) -> String {
-    if let Some(value) = clean(explicit) {
+    if let Some(value) = policy::nonempty(explicit) {
         return if value == "auto" {
             crate::remote_service::access_token()
         } else {
@@ -31,7 +28,7 @@ pub fn token(explicit: Option<&str>, respawn: bool, path: &Path) -> String {
         && let Ok(value) = std::fs::read(path).and_then(|bytes| {
             serde_json::from_slice::<Value>(&bytes).map_err(std::io::Error::other)
         })
-        && let Some(token) = clean(value["remoteToken"].as_str())
+        && let Some(token) = policy::nonempty(value["remoteToken"].as_str())
     {
         return token.into();
     }
@@ -123,13 +120,13 @@ fn ssh_args(options: &Value, remote: u16, local: u16) -> Vec<String> {
         "-o".into(),
         "ServerAliveCountMax=3".into(),
     ];
-    if let Some(path) = clean(options["ssh-identity"].as_str()) {
+    if let Some(path) = policy::nonempty(options["ssh-identity"].as_str()) {
         args.extend(["-i".into(), path.into()]);
     }
-    if let Some(raw) = clean(options["ssh-extra-args"].as_str()) {
+    if let Some(raw) = policy::nonempty(options["ssh-extra-args"].as_str()) {
         args.extend(split_args(raw));
     }
-    args.push(clean(options["ssh"].as_str()).unwrap().into());
+    args.push(policy::nonempty(options["ssh"].as_str()).unwrap().into());
     args
 }
 async fn reverse_tunnel(
@@ -559,7 +556,7 @@ async fn background(
 ) -> Result<()> {
     use std::fs::OpenOptions;
     use std::io::Write;
-    let bind = clean(options["bind"].as_str()).unwrap_or("127.0.0.1:9473");
+    let bind = policy::nonempty(options["bind"].as_str()).unwrap_or("127.0.0.1:9473");
     let log_path = store.home().join("bridge-host.log");
     let pid_path = store.home().join("bridge-host.pid");
     storage::private_dir(store.home())?;
@@ -766,10 +763,10 @@ pub async fn run(
         );
         startup_gate = Some(reader);
     }
-    let bind = clean(options["bind"].as_str()).unwrap_or("127.0.0.1:9473");
+    let bind = policy::nonempty(options["bind"].as_str()).unwrap_or("127.0.0.1:9473");
     let (hostname, port) = bridge::parse_host_port(bind)?;
     let path = cwd.join(
-        clean(options["write-connection"].as_str())
+        policy::nonempty(options["write-connection"].as_str())
             .map(PathBuf::from)
             .unwrap_or_else(|| store.home().join("bridge-connection.json")),
     );
@@ -792,7 +789,7 @@ pub async fn run(
         }
         None => port,
     };
-    let ssh = clean(options["ssh"].as_str());
+    let ssh = policy::nonempty(options["ssh"].as_str());
     let executable = ssh.map(|_| ssh_executable(&env)).transpose()?;
     let client_host = if ssh.is_some() {
         bridge::normalise_host_port("127.0.0.1", remote)
@@ -813,7 +810,7 @@ pub async fn run(
             ("ssh-identity", "identity"),
             ("ssh-extra-args", "extraArgs"),
         ] {
-            if let Some(value) = clean(options[source].as_str()) {
+            if let Some(value) = policy::nonempty(options[source].as_str()) {
                 connection["tunnel"][target] = json!(value);
             }
         }

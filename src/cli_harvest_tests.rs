@@ -13,18 +13,7 @@ async fn run_own_tab_harvest(
     std::path::PathBuf,
     i32,
 ) {
-    let page = json!({"targetId":"PUBLIC-own","type":"page","url":URL});
-    let listed = json!([page.clone()]);
-    let browser = fake::browser(listed, move |request| match request.method.as_str() {
-        "Target.getTargets" => Reply::Result(json!({"targetInfos":[page.clone()]})),
-        "Target.attachToTarget" => Reply::Result(json!({"sessionId":"PUBLIC-observation"})),
-        "Runtime.evaluate" => Reply::value(json!({"url":URL,"assistantCount":1,
-            "assistantFollowsLatestUser":true,"lastAssistantText":"PUBLIC answer",
-            "assistantSnapshot":{"text":"PUBLIC answer"},"lastUserText":"PUBLIC prompt",
-            "promptReady":true,"stopExists":false,"completionVisible":true})),
-        _ => Reply::ok(),
-    })
-    .await;
+    let browser = fake::completed_conversation_browser("PUBLIC-own", URL).await;
     let home = tempfile::tempdir().unwrap();
     let store = SessionStore::new(home.path().join(".oracle"));
     let meta = store

@@ -243,20 +243,6 @@ pub enum CommitObservation {
 fn id(value: &str) -> bool {
     !value.is_empty() && value.chars().map(char::len_utf16).sum::<usize>() <= 256
 }
-/// JavaScript `\s`, which the reference probe's link pattern uses.
-fn js_space(c: char) -> bool {
-    matches!(
-        c,
-        '\t' | '\n' | '\u{b}' | '\u{c}' | '\r' | ' ' | '\u{a0}' | '\u{1680}' | '\u{2000}'
-            ..='\u{200a}'
-                | '\u{2028}'
-                | '\u{2029}'
-                | '\u{202f}'
-                | '\u{205f}'
-                | '\u{3000}'
-                | '\u{feff}'
-    )
-}
 fn unescape_punctuation(text: &[char]) -> String {
     let mut out = String::new();
     let mut index = 0;
@@ -284,8 +270,20 @@ fn link_part(value: &[char], start: usize, excluded: &[char], close: char) -> Op
     // Every backslash starts a two-character escape, so the greedy scan is the only parse.
     loop {
         match value.get(index) {
-            Some('\\') if value.get(index + 1).is_some_and(|c| !js_space(*c)) => index += 2,
-            Some(c) if *c != '\\' && !excluded.contains(c) && !js_space(*c) => index += 1,
+            Some('\\')
+                if value
+                    .get(index + 1)
+                    .is_some_and(|c| !crate::policy::javascript_whitespace(*c)) =>
+            {
+                index += 2
+            }
+            Some(c)
+                if *c != '\\'
+                    && !excluded.contains(c)
+                    && !crate::policy::javascript_whitespace(*c) =>
+            {
+                index += 1
+            }
             _ => break,
         }
     }
@@ -295,7 +293,9 @@ fn autolink_end(value: &[char], mut index: usize) -> bool {
     loop {
         match value.get(index).copied() {
             None => return true,
-            Some(c) if js_space(c) || ")]}'\"".contains(c) => return true,
+            Some(c) if crate::policy::javascript_whitespace(c) || ")]}'\"".contains(c) => {
+                return true;
+            }
             Some('\\') if value.get(index + 1).is_some_and(char::is_ascii_punctuation) => {
                 index += 1;
             }
@@ -317,7 +317,7 @@ fn complete_literal_link(text: &str) -> bool {
             return false;
         }
         let tail = &rest[label_end + 2..];
-        tail.find(|c| js_space(c) || c == '(' || c == ')')
+        tail.find(|c| crate::policy::javascript_whitespace(c) || c == '(' || c == ')')
             .is_some_and(|end| end > 0 && tail[end..].starts_with(')'))
     })
 }
@@ -344,7 +344,8 @@ fn markdown_source_text(value: &str) -> Option<String> {
         if let Some((label, end)) = link {
             let destination = unescape_punctuation(&value[label + 2..end]);
             if unescape_punctuation(&value[index + 1..label]) == destination
-                && previous.is_none_or(|c| js_space(c) || "([{\"'".contains(c))
+                && previous
+                    .is_none_or(|c| crate::policy::javascript_whitespace(c) || "([{\"'".contains(c))
                 && autolink_end(&value, end + 1)
                 && (destination.starts_with("https://") || destination.starts_with("http://"))
                 && reqwest::Url::parse(&destination).is_ok_and(|url| url.has_host())

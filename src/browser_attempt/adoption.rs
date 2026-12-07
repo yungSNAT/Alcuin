@@ -571,17 +571,6 @@ impl Parent {
     }
 
     #[cfg(test)]
-    pub(crate) fn capture_only_for_test(
-        &mut self,
-        child_id: &str,
-        cancel: &CancellationToken,
-    ) -> Result<()> {
-        let witness =
-            ExecutionWitness::capture(&self.store, child_id, &ProcessIdentity::current()?)?;
-        self.capture_with_witness(child_id, &witness, false, cancel, |_| Ok(()))
-    }
-
-    #[cfg(test)]
     pub(crate) fn capture_until_for_test(
         &mut self,
         child_id: &str,

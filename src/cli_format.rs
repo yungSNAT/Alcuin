@@ -1,24 +1,8 @@
 //! Plain CLI text that mirrors the reference Commander and display helpers.
+use crate::cli::COMMANDS;
 use crate::policy::nonempty;
 use serde_json::Value;
 use std::{borrow::Cow, ffi::OsString};
-
-const SUBCOMMANDS: &[&str] = &[
-    "perf-summary",
-    "browser-health",
-    "recover-native",
-    "serve",
-    "recover-remote",
-    "project-sources",
-    "bridge",
-    "tui",
-    "doctor",
-    "docs",
-    "session",
-    "status",
-    "restart",
-    "ground",
-];
 
 fn spec_options(spec: &Value) -> impl Iterator<Item = &str> {
     spec["options"]
@@ -71,7 +55,7 @@ fn command_path(args: &[OsString]) -> Vec<String> {
             continue;
         }
         if path.is_empty() {
-            if !SUBCOMMANDS.contains(&arg) {
+            if !COMMANDS.contains(&arg) {
                 return path;
             }
             path.push(arg.to_owned());
@@ -303,7 +287,7 @@ pub(crate) fn hoist_root_options(args: Vec<OsString>) -> Result<Vec<OsString>, S
         }
         // An unknown option before any operand, or a first operand that is not a command,
         // leaves the program to run the root action.
-        if maybe_option(&arg) || !SUBCOMMANDS.contains(&arg.as_str()) {
+        if maybe_option(&arg) || !COMMANDS.contains(&arg.as_str()) {
             return Ok(args);
         }
         command = Some((token, arg));

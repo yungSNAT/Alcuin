@@ -278,16 +278,8 @@ fn format_tabs(endpoint: &AttachmentEndpoint, tabs: &[Value], metas: &[Value]) -
             tab["targetId"].as_str().unwrap_or(""),
             tab["state"].as_str().unwrap_or("detached"),
             tab["assistantCount"].as_f64().unwrap_or(0.0),
-            if tab["stopExists"] == true {
-                "yes"
-            } else {
-                "no"
-            },
-            if tab["sendExists"] == true {
-                "yes"
-            } else {
-                "no"
-            },
+            yes_no(&tab["stopExists"]),
+            yes_no(&tab["sendExists"]),
             text(&tab["title"]).unwrap_or("(untitled)"),
             tab["url"].as_str().unwrap_or("")
         ));
@@ -460,22 +452,18 @@ pub fn harvest_summary(id: &str, snapshot: &HarvestSnapshot) -> String {
     }
     summary.push_str(&format!(
         "Signals: stop={} send={}\n",
-        if tab["stopExists"] == true {
-            "yes"
-        } else {
-            "no"
-        },
-        if tab["sendExists"] == true {
-            "yes"
-        } else {
-            "no"
-        }
+        yes_no(&tab["stopExists"]),
+        yes_no(&tab["sendExists"])
     ));
     if let Some(user) = text(&tab["lastUserSnippet"]) {
         summary.push_str(&format!("Last user: {user}\n"));
     }
     summary.push_str("---\n");
     summary
+}
+
+fn yes_no(value: &Value) -> &'static str {
+    if value == true { "yes" } else { "no" }
 }
 
 #[cfg(test)]

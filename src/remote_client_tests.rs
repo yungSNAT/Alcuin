@@ -136,15 +136,7 @@ impl Host {
     }
 }
 fn request(recovery: bool) -> Request {
-    Request {
-        payload: json!({"prompt":"PUBLIC fixture","options":{"model":"gpt-6-pro"}}),
-        recover_run_id: recovery.then(|| RUN.into()),
-        session_id: Some("public-receiver".into()),
-        image_destination: None,
-        cancel: CancellationToken::new(),
-        require_cancellation: false,
-        verbose: false,
-    }
+    test_request(RUN, recovery)
 }
 fn accepted_result() -> Value {
     json!({"answerText":"PUBLIC answer","answerMarkdown":"PUBLIC answer",

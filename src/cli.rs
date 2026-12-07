@@ -16,7 +16,7 @@ use std::{
 use tokio_util::sync::CancellationToken;
 
 /// Every captured top-level command; `run_command` has a dispatch arm for each.
-const COMMANDS: &[&str] = &[
+pub(crate) const COMMANDS: &[&str] = &[
     "perf-summary",
     "browser-health",
     "recover-native",

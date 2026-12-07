@@ -1,46 +1,9 @@
+use super::test_helpers::{LEGACY_BANNER, RECOVERY_DIAGNOSTIC, dead_worker, fixture, lifecycle};
 use super::*;
 use std::{collections::BTreeSet, io, path::PathBuf};
 
 const TEST_LIMIT: Duration = Duration::from_secs(2);
-const LEGACY_BANNER: &str = "Attempting to reattach to the existing Chrome session...";
-const RECOVERY_DIAGNOSTIC: &str = "Browser recovery is incomplete:";
 const OUTPUT_ERROR: &str = "PUBLIC-output refused";
-
-fn fixture() -> (tempfile::TempDir, SessionStore, String) {
-    let home = tempfile::tempdir().unwrap();
-    let store = SessionStore::new(home.path());
-    let meta = store
-        .create(
-            json!({
-                "prompt": "PUBLIC-coverage prompt",
-                "model": "PUBLIC-a",
-                "models": ["PUBLIC-a", "PUBLIC-b"]
-            }),
-            home.path(),
-            None,
-        )
-        .unwrap();
-    let id = meta["id"].as_str().unwrap().to_owned();
-    (home, store, id)
-}
-
-fn dead_worker() -> ProcessIdentity {
-    let mut worker = ProcessIdentity::current().unwrap();
-    // A positive PID outside Linux's allocatable range.
-    worker.pid = 2_147_483_647;
-    worker.started_at_ms = 1.0;
-    assert_eq!(worker.liveness(), Liveness::Dead);
-    worker
-}
-
-fn lifecycle(worker: &ProcessIdentity) -> Value {
-    json!({
-        "detached": true,
-        "processIdentity": worker,
-        "workerPid": worker.pid,
-        "workerProcessStartedAtMs": worker.started_at_ms
-    })
-}
 
 struct RefuseText<'a> {
     needle: &'a str,

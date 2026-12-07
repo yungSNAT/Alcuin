@@ -8,19 +8,52 @@ use serde_json::{Value, json};
 const LARGE_PRO_FAST_INPUT_TOKENS: u64 = 25_000;
 const LARGE_PRO_FAST_ELAPSED_MS: u64 = 120_000;
 
-fn clean(value: &Value) -> Option<&str> {
-    value
-        .as_str()
-        .map(crate::policy::trim)
-        .filter(|text| !text.is_empty())
-}
 /// JavaScript template interpolation: a missing field prints as "undefined".
-fn field(value: &Value) -> String {
+pub(crate) fn field(value: &Value) -> String {
     match value {
         Value::String(text) => text.clone(),
         Value::Null => "undefined".into(),
         other => other.to_string(),
     }
+}
+pub(crate) fn model_selection_evidence(meta: &Value, model: &Value) -> String {
+    format!(
+        "requestedKey={}; target={}; resolvedLabel={}; status={}; strategy={}; verified={}; source={}; capturedAt={}",
+        crate::policy::nonempty(meta["model"].as_str()).unwrap_or("(none)"),
+        crate::policy::nonempty(model["requestedModel"].as_str()).unwrap_or("(none)"),
+        crate::policy::nonempty(model["resolvedLabel"].as_str()).unwrap_or("(unavailable)"),
+        field(&model["status"]),
+        model["strategy"].as_str().unwrap_or("(default)"),
+        if model["verified"] == true {
+            "yes"
+        } else {
+            "no"
+        },
+        field(&model["source"]),
+        field(&model["capturedAt"]),
+    )
+}
+pub(crate) fn thinking_effort_evidence(thinking: &Value) -> String {
+    format!(
+        "requestedLevel={}; status={}; resolvedLabel={}; verified={}; failClosed={}; targetModelKind={}; observedModelKind={}; source={}; capturedAt={}",
+        field(&thinking["requestedLevel"]),
+        field(&thinking["status"]),
+        crate::policy::nonempty(thinking["resolvedLabel"].as_str()).unwrap_or("(none)"),
+        if thinking["verified"] == true {
+            "yes"
+        } else {
+            "no"
+        },
+        if thinking["strictFailClosed"] == true {
+            "yes"
+        } else {
+            "no"
+        },
+        thinking["targetModelKind"].as_str().unwrap_or("(none)"),
+        thinking["observedModelKind"].as_str().unwrap_or("(none)"),
+        field(&thinking["source"]),
+        field(&thinking["capturedAt"]),
+    )
 }
 fn grouped(value: u64) -> String {
     crate::cli::grouped(usize::try_from(value).unwrap_or(usize::MAX))
@@ -116,7 +149,7 @@ pub(crate) fn prints(meta: &Value, line: &str) -> bool {
 }
 /// Reference describeBrowserControlPlan and formatBrowserControlPlan.
 fn control_plan(config: &Value) -> Vec<String> {
-    let tab = clean(&config["browserTabRef"]);
+    let tab = crate::policy::nonempty(config["browserTabRef"].as_str());
     let mut guidance = vec![];
     let (summary, focus) = if config["attachRunning"] == true {
         guidance.push(match tab {
@@ -215,7 +248,8 @@ fn remote_chrome_note(config: &Value) -> Option<String> {
         (config["hideWindow"] == true, "--browser-hide-window"),
         (config["keepBrowser"] == true, "--browser-keep-browser"),
         (
-            config["attachRunning"] != true && clean(&config["chromePath"]).is_some(),
+            config["attachRunning"] != true
+                && crate::policy::nonempty(config["chromePath"].as_str()).is_some(),
             "--browser-chrome-path",
         ),
     ]
@@ -301,12 +335,12 @@ pub(crate) fn header(meta: &Value, request: &BrowserRequest) -> Option<String> {
             "Packed {count} files into 1 bundle (contents counted in token estimate)."
         ));
     }
-    let requested = clean(&meta["model"]).unwrap_or("n/a");
+    let requested = crate::policy::nonempty(meta["model"].as_str()).unwrap_or("n/a");
     let target = match config["modelStrategy"].as_str() {
         Some(strategy @ ("current" | "ignore")) => {
             format!("picker={strategy}; requested={requested}")
         }
-        _ => match clean(&config["desiredModel"]) {
+        _ => match crate::policy::nonempty(config["desiredModel"].as_str()) {
             Some(target) => format!("target={target}; requested={requested}"),
             None => requested.into(),
         },
@@ -471,7 +505,7 @@ pub(crate) fn archive(meta: &Value) -> (Value, String) {
         .as_str()
         .filter(|mode| matches!(*mode, "always" | "never"))
         .unwrap_or("auto");
-    let url = clean(&meta["browser"]["runtime"]["tabUrl"]);
+    let url = crate::policy::nonempty(meta["browser"]["runtime"]["tabUrl"].as_str());
     let reason = match (mode, url) {
         ("never", _) => "disabled",
         (_, None) => "missing-conversation-url",
@@ -508,30 +542,15 @@ pub(crate) fn completion(
     let model = model_evidence(meta);
     if model.is_object() {
         lines.push(format!(
-            "[browser] Model selection evidence: requestedKey={}; target={}; resolvedLabel={}; status={}; strategy={}; verified={}; source={}; capturedAt={}",
-            clean(&meta["model"]).unwrap_or("(none)"),
-            clean(&model["requestedModel"]).unwrap_or("(none)"),
-            clean(&model["resolvedLabel"]).unwrap_or("(unavailable)"),
-            field(&model["status"]),
-            model["strategy"].as_str().unwrap_or("(default)"),
-            if model["verified"] == true { "yes" } else { "no" },
-            field(&model["source"]),
-            field(&model["capturedAt"]),
+            "[browser] Model selection evidence: {}",
+            model_selection_evidence(meta, &model)
         ));
     }
     let thinking = thinking_evidence(meta);
     if thinking.is_object() {
         lines.push(format!(
-            "[browser] Thinking effort evidence: requestedLevel={}; status={}; resolvedLabel={}; verified={}; failClosed={}; targetModelKind={}; observedModelKind={}; source={}; capturedAt={}",
-            field(&thinking["requestedLevel"]),
-            field(&thinking["status"]),
-            clean(&thinking["resolvedLabel"]).unwrap_or("(none)"),
-            if thinking["verified"] == true { "yes" } else { "no" },
-            if thinking["strictFailClosed"] == true { "yes" } else { "no" },
-            thinking["targetModelKind"].as_str().unwrap_or("(none)"),
-            thinking["observedModelKind"].as_str().unwrap_or("(none)"),
-            field(&thinking["source"]),
-            field(&thinking["capturedAt"]),
+            "[browser] Thinking effort evidence: {}",
+            thinking_effort_evidence(thinking)
         ));
     }
     for warning in warnings {
@@ -549,9 +568,11 @@ pub(crate) fn completion(
     let input = input_tokens(request).unwrap_or(0);
     let output = estimate_tokens(text);
     let verified = (model["verified"] == true)
-        .then(|| clean(&model["resolvedLabel"]))
+        .then(|| crate::policy::nonempty(model["resolvedLabel"].as_str()))
         .flatten();
-    let name = verified.or_else(|| clean(&meta["model"])).unwrap_or("n/a");
+    let name = verified
+        .or_else(|| crate::policy::nonempty(meta["model"].as_str()))
+        .unwrap_or("n/a");
     let tokens = [input, output, 0, input + output].map(|value| token_count(value as usize));
     lines.push(
         [
