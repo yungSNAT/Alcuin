@@ -15,6 +15,8 @@ thread_local! {
     /// The sessions read whole between marking a completed target and closing it.
     static RETIREMENT_READS: std::cell::RefCell<Option<Vec<String>>> =
         const { std::cell::RefCell::new(None) };
+    /// The live foreign process that a retirement fault names as a controller.
+    static FOREIGN_CONTROLLER: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -26,6 +28,10 @@ enum Fault {
     None,
     /// Unrelated sessions appear once the completed target is marked for retirement.
     CrowdedRetirement,
+    /// Once the completed target is marked, another session naming it has a live controller.
+    ForeignSessionAtRetirement,
+    /// Once the completed target is marked, this session names a live foreign controller.
+    ForeignOwnerAtRetirement,
     MarkedAnswer,
     TinyAnswer,
     CookieBootstrap,
@@ -154,6 +160,8 @@ enum Fault {
     PreDispatchLeaseReplacement,
     PreDispatchQuarantineFailed,
     PreDispatchCloseRefused,
+    /// The owned tab is the browser's only page until pre-dispatch disposal opens a survivor.
+    PreDispatchLonePage,
     CancelPickerDefault,
     CancelPickerKeep,
     CancelPickerKeepClose,
@@ -1184,7 +1192,7 @@ impl Exchange {
         if self.pro_model_checked() {
             return json!({"status":"already-selected","label":"Pro","checkedCount":1,"ownerKey":"model-trigger-public"});
         }
-        json!({"status":"already-selected","label":if matches!(self.fault, Fault::WrongModel|Fault::FollowupWrongModel|Fault::PreDispatchForeignMarker|Fault::PreDispatchLeaseReplacement|Fault::PreDispatchQuarantineFailed|Fault::PreDispatchCloseRefused|Fault::CancelPickerDefault|Fault::CancelPickerKeep|Fault::CancelPickerKeepClose|Fault::CancelPickerRefuse) {"GPT-5.6 Sol"} else {"GPT-6"},"checkedCount":1,"ownerKey":"model-trigger-public"})
+        json!({"status":"already-selected","label":if matches!(self.fault, Fault::WrongModel|Fault::FollowupWrongModel|Fault::PreDispatchForeignMarker|Fault::PreDispatchLeaseReplacement|Fault::PreDispatchQuarantineFailed|Fault::PreDispatchCloseRefused|Fault::PreDispatchLonePage|Fault::CancelPickerDefault|Fault::CancelPickerKeep|Fault::CancelPickerKeepClose|Fault::CancelPickerRefuse) {"GPT-5.6 Sol"} else {"GPT-6"},"checkedCount":1,"ownerKey":"model-trigger-public"})
     }
     /// The fake page's reply to `alcuin-dom:thinking`.
     fn reply_thinking(&mut self, cfg: &Value) -> Value {
@@ -1540,6 +1548,18 @@ impl Exchange {
             "submission"
         })
     }
+    /// Whether a lone-page run has asked for a second, survivor page.
+    fn survivor_created(&self) -> bool {
+        matches!(self.fault, Fault::PreDispatchLonePage)
+            && self
+                .trace
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|request| request["method"] == "Target.createTarget")
+                .count()
+                > 1
+    }
     /// The fake page's reply to `alcuin-dom:retire`.
     fn reply_retire(&mut self, expression: &str, cfg: &Value) -> Value {
         let accepted = !matches!(self.fault, Fault::ForeignRetirement)
@@ -1569,6 +1589,34 @@ impl Exchange {
                 .unwrap();
             }
             crate::sessions::READ_SESSIONS.take();
+        }
+        if matches!(self.fault, Fault::ForeignSessionAtRetirement) {
+            let pid = FOREIGN_CONTROLLER
+                .get()
+                .expect("the test names a live foreign process");
+            let runtime = self.store.require(&self.id).unwrap()["browser"]["runtime"].clone();
+            let id = "public-foreign-controller";
+            let directory = self.store.root().join(id);
+            std::fs::create_dir_all(&directory).unwrap();
+            crate::storage::atomic_json(
+                &directory.join("meta.json"),
+                &json!({"id":id,"status":"running","createdAt":"PUBLIC earlier",
+                    "browser":{"runtime":{"chromeTargetId":runtime["chromeTargetId"],
+                    "chromePort":runtime["chromePort"],"chromeHost":runtime["chromeHost"],
+                    "controllerPid":pid}}}),
+            )
+            .unwrap();
+        }
+        if matches!(self.fault, Fault::ForeignOwnerAtRetirement) {
+            let pid = FOREIGN_CONTROLLER
+                .get()
+                .expect("the test names a live foreign process");
+            self.store
+                .update(&self.id, |current| {
+                    Ok(Some(json!({"browser":merge_object(&current["browser"],&json!({
+                        "runtime":merge_object(&current["browser"]["runtime"],&json!({"controllerPid":pid}))}))})))
+                })
+                .unwrap();
         }
         json!(accepted)
     }
@@ -1713,7 +1761,11 @@ impl Exchange {
                 "Target.createTarget" => {
                     assert!(!self.borrowed(), "A borrowed tab run created a target");
                     assert_eq!(request["params"]["url"], "about:blank");
-                    json!({"targetId":"TARGET-PUBLIC"})
+                    if self.survivor_created() {
+                        json!({"targetId":"SURVIVOR-PUBLIC"})
+                    } else {
+                        json!({"targetId":"TARGET-PUBLIC"})
+                    }
                 }
                 "Target.attachToTarget" => {
                     assert_eq!(request["params"]["flatten"], true);
@@ -1852,6 +1904,15 @@ impl Exchange {
                         json!({"targetInfos":[{"targetId":"FOREIGN-PUBLIC","type":"page"}]})
                     } else if self.borrowed() {
                         json!({"targetInfos":[{"targetId":"TARGET-PUBLIC","type":"page","url":self.url},{"targetId":"FOREIGN-PUBLIC","type":"page"}]})
+                    } else if matches!(self.fault, Fault::PreDispatchLonePage) {
+                        let mut pages = vec![];
+                        if !self.closed {
+                            pages.push(json!({"targetId":"TARGET-PUBLIC","type":"page"}));
+                        }
+                        if self.survivor_created() {
+                            pages.push(json!({"targetId":"SURVIVOR-PUBLIC","type":"page"}));
+                        }
+                        json!({"targetInfos":pages})
                     } else {
                         json!({"targetInfos":if self.closed {vec![json!({"targetId":"FOREIGN-PUBLIC","type":"page"})]} else {vec![json!({"targetId":"TARGET-PUBLIC","type":"page"}),json!({"targetId":"FOREIGN-PUBLIC","type":"page"})]}})
                     }
@@ -4229,6 +4290,40 @@ async fn retirement_authority_reads_only_sessions_naming_the_target() {
         "{read:?}"
     );
     stop(f).await;
+}
+/// A live controller other than this worker, on another session naming the target or on this
+/// session, keeps the marked target open and leaves the saved answer for recovery. A foreign
+/// controller on this session also changes its controller incarnation, so the worker's witness
+/// refuses the late cleanup warning and the record keeps the new owner.
+#[tokio::test]
+async fn a_live_foreign_controller_at_retirement_keeps_the_completed_target_open() {
+    for fault in [
+        Fault::ForeignSessionAtRetirement,
+        Fault::ForeignOwnerAtRetirement,
+    ] {
+        let (mut child, foreign) = crate::browser_retirement::tests::live_foreign();
+        FOREIGN_CONTROLLER.set(Some(foreign.pid));
+        let f = fixture(fault, false).await;
+        let result = run(&f).await;
+        FOREIGN_CONTROLLER.set(None);
+        let _ = child.kill();
+        let _ = child.wait();
+        let result = result.unwrap();
+        assert_eq!(result["status"], "completed", "{fault:?}: {result}");
+        assert_eq!(result["recoveryRequired"], true, "{fault:?}: {result}");
+        if matches!(fault, Fault::ForeignOwnerAtRetirement) {
+            assert!(result["cleanupWarning"].is_null(), "{fault:?}: {result}");
+            assert_eq!(
+                result["browser"]["runtime"]["controllerPid"], foreign.pid,
+                "{fault:?}: {result}"
+            );
+        } else {
+            assert!(result["cleanupWarning"].is_string(), "{fault:?}: {result}");
+        }
+        assert!(!captured(&f.store, &f.id).unwrap().is_empty());
+        assert_eq!(f.closes.load(Ordering::SeqCst), 0, "{fault:?}");
+        stop(f).await;
+    }
 }
 #[tokio::test]
 async fn a_run_without_the_option_keeps_its_prompt_and_completes_unmarked() {
@@ -8714,6 +8809,44 @@ async fn pre_dispatch_refused_close_reuses_its_durable_marker_without_sending() 
             .unwrap()
             .is_empty()
     );
+    stop(f).await;
+}
+/// Closing the browser's only page would quit Chrome, so pre-dispatch disposal opens a blank
+/// survivor page before it closes the owned tab.
+#[tokio::test]
+async fn pre_dispatch_disposal_of_the_only_page_opens_a_survivor_first() {
+    let f = fixture(Fault::PreDispatchLonePage, false).await;
+    let error = run(&f).await.unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "Picker selection is unverified (selected model does not match); refusing to submit."
+    );
+    assert_eq!(f.sends.load(Ordering::SeqCst), 0);
+    assert_eq!(f.closes.load(Ordering::SeqCst), 1);
+    let methods: Vec<String> = f
+        .trace
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|request| request["method"].as_str().map(str::to_owned))
+        .filter(|method| method == "Target.createTarget" || method == "Target.closeTarget")
+        .collect();
+    assert_eq!(
+        methods,
+        [
+            "Target.createTarget",
+            "Target.createTarget",
+            "Target.closeTarget"
+        ]
+    );
+    let saved = f.store.require(&f.id).unwrap();
+    let creator = &saved["browser"]["runtime"]["ownedRecoveryTarget"]["creator"];
+    let record = TargetJournal::open(&f.store)
+        .unwrap()
+        .read(&creator["allocationId"])
+        .unwrap();
+    assert_eq!(record["disposition"]["decision"], "retired");
+    assert_eq!(record["disposition"]["reason"], "settled-pre-dispatch");
     stop(f).await;
 }
 #[tokio::test]

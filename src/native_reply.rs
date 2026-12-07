@@ -380,16 +380,13 @@ pub(crate) async fn recover(
         // A retired reply tab may have been the last page holding a hinted idle launch open.
         crate::browser_runner::settle_profile_idle(store, &profile, None, true).await;
     }
-    match (result, cleanup) {
-        (Ok(count), Ok(())) => Ok(count),
-        (Err(error), Ok(())) => Err(error),
-        (Ok(_), Err(error)) => {
-            Err(error.context("Native reply saved; browser disconnection failed"))
-        }
-        (Err(error), Err(cleanup)) => {
-            Err(error.context(format!("Browser disconnection also failed: {cleanup:#}")))
-        }
-    }
+    crate::session_attach::with_cleanup(
+        result,
+        cleanup,
+        Some("Native reply saved; browser disconnection failed"),
+        "Browser disconnection also failed",
+    )
+    .map(|(count, ())| count)
 }
 
 async fn recover_connected(
@@ -415,19 +412,13 @@ async fn recover_connected(
         matching.len() <= 1,
         "More than one tab matches the request; no answer was written."
     );
-    let journal = matching
-        .is_empty()
-        .then(|| TargetJournal::open(store))
-        .transpose()?;
     let mut owned = None;
     let mut creator = None;
     let mut heartbeat = None;
     let target = if let Some(tab) = matching.into_iter().next() {
         tab
     } else {
-        let journal = journal
-            .as_ref()
-            .context("Missing native creation journal")?;
+        let journal = TargetJournal::open(store)?;
         let admission = store
             .home()
             .join("native-reply-admission")
@@ -447,7 +438,7 @@ async fn recover_connected(
             .context("Native reply target has no actual creation evidence")?;
         lease.update(&json!({"targetDispositionAllocationId":creation.allocation_id()}))?;
         let identity = json!({"host":endpoint.host,"port":endpoint.port,"targetId":target.id(),"browserWSEndpoint":endpoint.browser_ws_endpoint,"claimId":uuid::Uuid::new_v4().to_string()});
-        creator = Some(journal.record_creation(creation, &identity, &ProcessIdentity::current()?, None, Some(json!({"profileDir":crate::native_fs::canonical_wire_path(&admission)?,"id":lease.id(),"admissionId":admission_id})))?);
+        creator = Some((journal.record_creation(creation, &identity, &ProcessIdentity::current()?, None, Some(json!({"profileDir":crate::native_fs::canonical_wire_path(&admission)?,"id":lease.id(),"admissionId":admission_id})))?, journal));
         target.require(COMMAND, cancel).await?;
         target
             .page()
@@ -475,10 +466,7 @@ async fn recover_connected(
     )
     .await?;
     let answer = validate_reply(request, &capture)?;
-    if let Some(owner) = &creator {
-        let journal = journal
-            .as_ref()
-            .context("Missing native creation journal")?;
+    if let Some((owner, journal)) = &creator {
         let target = owned
             .as_ref()
             .context("Native creator lost its allocation")?;
@@ -496,16 +484,13 @@ async fn recover_connected(
     }
     let output = output_receipt(answer, output_path, cancel)?;
     check(cancel)?;
-    if let Some(creator) = creator {
-        let journal = journal
-            .as_ref()
-            .context("Missing native creation journal")?;
+    if let Some((creator, journal)) = creator {
         let finalise = async {
             let user_id = capture["lastUserMessageId"].as_str().filter(|s| !s.is_empty()).context("Native completion identity is incomplete.")?;
             let assistant_id = capture["lastAssistantMessageId"].as_str().filter(|s| !s.is_empty()).or_else(|| capture["lastAssistantTurnId"].as_str()).filter(|s| !s.is_empty()).context("Native completion identity is incomplete.")?;
             let commit = journal.commit(&creator, &json!({"version":1,"kind":"native","allocationId":creator["allocationId"],"claimId":creator["target"]["claimId"],"conversationId":request.chat_id,"userMessageId":user_id,"assistantMessageId":assistant_id,"userText":capture["lastUserText"],"output":output,"committedAt":timestamp()}))?;
             journal.finalise(&commit)?;
-            let disposed = crate::browser_retirement::retire_committed(store, journal, browser, endpoint, &creator).await?;
+            let disposed = crate::browser_retirement::retire_committed(store, &journal, browser, endpoint, &creator).await?;
             if disposed["absence"] != "confirmed-absent" { eprintln!("Native reply saved; browser target retained: {}", disposed["reason"].as_str().unwrap_or("unconfirmed")); }
             Ok::<(), anyhow::Error>(())
         }.await;
@@ -520,6 +505,66 @@ async fn recover_connected(
     Ok(answer.encode_utf16().count())
 }
 
+#[cfg(test)]
+mod a4_tests {
+    use super::*;
+
+    async fn recover_with(home: &Path, environment: &Environment) -> anyhow::Error {
+        let request = home.join("PUBLIC-request.json");
+        std::fs::write(
+            &request,
+            json!({"chatId":"PUBLIC-conversation","label":"PUBLIC-label-1234"}).to_string(),
+        )
+        .unwrap();
+        let store = SessionStore::new(home.join(".oracle"));
+        let output = home.join("PUBLIC-answer.md");
+        let cancel = CancellationToken::new();
+        let error = recover(&store, environment, home, &request, &output, &cancel)
+            .await
+            .unwrap_err();
+        assert!(!output.exists());
+        error
+    }
+
+    #[tokio::test]
+    async fn a_refused_default_profile_stops_recovery_before_chrome() {
+        let home = tempfile::tempdir().unwrap();
+        let environment = Environment::from([
+            (
+                if cfg!(windows) { "USERPROFILE" } else { "HOME" }.to_owned(),
+                home.path().to_string_lossy().into_owned(),
+            ),
+            (
+                crate::config::REFUSE_DEFAULT_PROFILE_ENV.to_owned(),
+                "1".to_owned(),
+            ),
+        ]);
+        let error = recover_with(home.path(), &environment).await;
+        assert!(
+            error
+                .to_string()
+                .contains("refuses the default signed-in browser profile"),
+            "{error:#}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_unreadable_profile_endpoint_is_not_treated_as_a_closed_chrome() {
+        let home = tempfile::tempdir().unwrap();
+        let profile = home.path().join("PUBLIC-profile");
+        std::fs::write(&profile, b"PUBLIC not a directory").unwrap();
+        let environment = Environment::from([(
+            "ORACLE_BROWSER_PROFILE_DIR".to_owned(),
+            profile.to_string_lossy().into_owned(),
+        )]);
+        let error = recover_with(home.path(), &environment).await;
+        assert_eq!(
+            format!("{error:#}"),
+            "Unable to inspect Alcuin's Chrome endpoint."
+        );
+    }
+}
 #[cfg(test)]
 #[path = "native_reply_coverage_tests.rs"]
 mod coverage_tests;

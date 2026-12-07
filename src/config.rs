@@ -511,20 +511,11 @@ pub fn resolve_existing_prefix(path: &Path) -> Result<PathBuf> {
     loop {
         match fs::canonicalize(prefix) {
             Ok(mut resolved) => {
+                // Canonical paths and `file_name` segments contain no `.` or `..` components.
                 for segment in tail.iter().rev() {
                     resolved.push(segment);
                 }
-                let mut normalised = PathBuf::new();
-                for component in resolved.components() {
-                    match component {
-                        std::path::Component::CurDir => {}
-                        std::path::Component::ParentDir => {
-                            normalised.pop();
-                        }
-                        _ => normalised.push(component),
-                    }
-                }
-                return Ok(normalised);
+                return Ok(resolved);
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 if fs::symlink_metadata(prefix).is_ok_and(|m| m.is_symlink()) {

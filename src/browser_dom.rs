@@ -534,14 +534,13 @@ impl PreparedPrompt {
         };
         self.check(reservation, call(deadline), cancel).await?;
         let attachments = self.has_attachments();
-        let mut found = false;
         loop {
             let focus = reservation
                 .evaluate_mutation(SEND_FOCUS, self.cfg.clone(), call(deadline), cancel)
                 .await?;
             match focus["status"].as_str() {
                 Some("focused") => break,
-                Some("unavailable") => found = true,
+                Some("unavailable") => {}
                 Some("absent") if attachments => {}
                 _ => bail!("Exact send control is not ready; refusing dispatch"),
             }
@@ -552,8 +551,7 @@ impl PreparedPrompt {
                         budget.as_secs_f64().ceil()
                     );
                 }
-                anyhow::ensure!(!found, "Send button did not settle before input timeout.");
-                bail!("Exact send control is not ready; refusing dispatch");
+                bail!("Send button did not settle before input timeout.");
             }
             tokio::select! {
                 biased;

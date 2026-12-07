@@ -153,20 +153,9 @@ async fn reverse_tunnel(
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
+        // Each attempt owns its process group, including OpenSSH proxy helpers.
         #[cfg(unix)]
-        {
-            use std::os::unix::process::CommandExt;
-            // Each attempt owns its process group, including OpenSSH proxy helpers.
-            unsafe {
-                command.pre_exec(|| {
-                    if libc::setsid() < 0 {
-                        Err(std::io::Error::last_os_error())
-                    } else {
-                        Ok(())
-                    }
-                });
-            }
-        }
+        crate::process::new_session(&mut command);
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
@@ -598,19 +587,7 @@ async fn background(
         .stdout(log.try_clone()?)
         .stderr(log);
     #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        // SAFETY: setsid is async-signal-safe and touches no parent memory.
-        unsafe {
-            command.pre_exec(|| {
-                if libc::setsid() < 0 {
-                    Err(std::io::Error::last_os_error())
-                } else {
-                    Ok(())
-                }
-            });
-        }
-    }
+    crate::process::new_session(&mut command);
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -1424,6 +1401,7 @@ mod tests {
             ])
             .env_clear()
             .envs(std::env::var_os("LLVM_PROFILE_FILE").map(|value| ("LLVM_PROFILE_FILE", value)))
+            .envs(std::env::var_os("SystemRoot").map(|root| ("SystemRoot", root)))
             .env(
                 "ALCUIN_PUBLIC_TUNNEL_MARKER",
                 std::env::var_os("ALCUIN_PUBLIC_TUNNEL_MARKER").unwrap(),
@@ -1431,9 +1409,6 @@ mod tests {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
-        if let Some(root) = std::env::var_os("SystemRoot") {
-            child.env("SystemRoot", root);
-        }
         let mut child = child.spawn().unwrap();
         std::thread::sleep(Duration::from_secs(30));
         let _ = child.wait();
@@ -1457,13 +1432,11 @@ mod tests {
             ])
             .env_clear()
             .envs(std::env::var_os("LLVM_PROFILE_FILE").map(|value| ("LLVM_PROFILE_FILE", value)))
+            .envs(std::env::var_os("SystemRoot").map(|root| ("SystemRoot", root)))
             .env("ALCUIN_PUBLIC_TUNNEL_MARKER", &marker)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
-        if let Some(root) = std::env::var_os("SystemRoot") {
-            command.env("SystemRoot", root);
-        }
         let mut child = command.spawn().unwrap();
         if std::env::var_os("ALCUIN_PUBLIC_TUNNEL_NATURAL").is_some() {
             std::thread::sleep(Duration::from_millis(500));
@@ -1483,9 +1456,7 @@ mod tests {
             if natural {
                 env.insert("ALCUIN_PUBLIC_TUNNEL_NATURAL".into(), "1".into());
             }
-            if let Ok(root) = std::env::var("SystemRoot") {
-                env.insert("SystemRoot".into(), root);
-            }
+            env.extend(std::env::var("SystemRoot").map(|root| ("SystemRoot".to_owned(), root)));
             let cancel = CancellationToken::new();
             let _cancel_on_failure = cancel.clone().drop_guard();
             let task = tokio::spawn(reverse_tunnel(
@@ -1543,9 +1514,7 @@ mod tests {
             ("ALCUIN_PUBLIC_TUNNEL_EXIT".into(), "1".into()),
             ("SSH_AUTH_SOCK".into(), "PUBLIC-exiting-agent".into()),
         ]));
-        if let Ok(root) = std::env::var("SystemRoot") {
-            env.insert("SystemRoot".into(), root);
-        }
+        env.extend(std::env::var("SystemRoot").map(|root| ("SystemRoot".to_owned(), root)));
         let cancel = CancellationToken::new();
         let _cancel_on_failure = cancel.clone().drop_guard();
         let task = tokio::spawn(reverse_tunnel(
@@ -1614,26 +1583,15 @@ mod tests {
             ])
             .env_clear()
             .envs(std::env::var_os("LLVM_PROFILE_FILE").map(|value| ("LLVM_PROFILE_FILE", value)))
+            .envs(std::env::var_os("SystemRoot").map(|root| ("SystemRoot", root)))
             .env("ALCUIN_PUBLIC_TUNNEL_MARKER", &marker)
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
-        if let Some(root) = std::env::var_os("SystemRoot") {
-            command.env("SystemRoot", root);
-        }
+        // Its own process group, as the background host's, without a pre-exec hook whose
+        // coverage counters the exec discards.
         #[cfg(unix)]
-        {
-            use std::os::unix::process::CommandExt;
-            unsafe {
-                command.pre_exec(|| {
-                    if libc::setsid() < 0 {
-                        Err(std::io::Error::last_os_error())
-                    } else {
-                        Ok(())
-                    }
-                });
-            }
-        }
+        std::os::unix::process::CommandExt::process_group(&mut command, 0);
         #[cfg(windows)]
         let job = startup_job::Job::new().unwrap();
         let mut owner = StartingHost {
@@ -1680,9 +1638,7 @@ mod tests {
             marker.to_string_lossy().into_owned(),
         )]);
         env.insert("SSH_AUTH_SOCK".into(), "PUBLIC-agent-socket".into());
-        if let Ok(root) = std::env::var("SystemRoot") {
-            env.insert("SystemRoot".into(), root);
-        }
+        env.extend(std::env::var("SystemRoot").map(|root| ("SystemRoot".to_owned(), root)));
         let cancel = CancellationToken::new();
         let task = tokio::spawn(reverse_tunnel(
             std::env::current_exe().unwrap(),

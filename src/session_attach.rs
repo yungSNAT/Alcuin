@@ -240,13 +240,27 @@ async fn recover_native(
     let cleanup = browser
         .disconnect_and_wait(Duration::from_millis(500))
         .await;
+    const UNCONFIRMED: &str = "Recovery connection cleanup is unconfirmed";
+    with_cleanup(result, cleanup, Some(UNCONFIRMED), UNCONFIRMED).map(|_| ())
+}
+
+/// Joins an operation's result with its cleanup's. The operation's error wins
+/// and carries a cleanup failure as `{also}: {cleanup:#}`; after success, a
+/// cleanup failure is the error, with `after_success` as its context if given.
+pub(crate) fn with_cleanup<T, U>(
+    result: Result<T>,
+    cleanup: Result<U>,
+    after_success: Option<&'static str>,
+    also: &str,
+) -> Result<(T, U)> {
     match (result, cleanup) {
-        (Ok(_), Ok(())) => Ok(()),
-        (Err(error), Ok(())) => Err(error),
-        (Ok(_), Err(cleanup)) => Err(cleanup.context("Recovery connection cleanup is unconfirmed")),
-        (Err(error), Err(cleanup)) => Err(error.context(format!(
-            "Recovery connection cleanup is unconfirmed: {cleanup:#}"
-        ))),
+        (Ok(value), Ok(cleaned)) => Ok((value, cleaned)),
+        (Err(error), Ok(_)) => Err(error),
+        (Ok(_), Err(cleanup)) => Err(match after_success {
+            Some(context) => cleanup.context(context),
+            None => cleanup,
+        }),
+        (Err(error), Err(cleanup)) => Err(error.context(format!("{also}: {cleanup:#}"))),
     }
 }
 async fn recover_legacy(
@@ -663,24 +677,14 @@ mod tests {
     }
     #[test]
     fn a_failed_diagnostic_write_preserves_the_original_recovery_and_cleanup_errors() {
-        struct Broken;
-        impl Write for Broken {
-            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
-                Err(std::io::Error::new(
-                    std::io::ErrorKind::BrokenPipe,
-                    "PUBLIC closed pipe",
-                ))
-            }
-            fn flush(&mut self) -> std::io::Result<()> {
-                Ok(())
-            }
-        }
+        // A full buffer fails every write with `WriteZero`.
+        let mut full: &mut [u8] = &mut [];
         let error = anyhow::anyhow!("PUBLIC original recovery error")
             .context("PUBLIC observation cleanup error");
-        let error = report_recovery_error(&mut Broken, error).unwrap_err();
+        let error = report_recovery_error(&mut full, error).unwrap_err();
         let text = format!("{error:#}");
         for message in [
-            "PUBLIC closed pipe",
+            "failed to write whole buffer",
             "PUBLIC original recovery error",
             "PUBLIC observation cleanup error",
         ] {

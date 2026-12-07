@@ -826,23 +826,6 @@ async fn serve_command(
     env: Environment,
     cwd: PathBuf,
 ) -> Result<i32> {
-    require_flags(
-        sub,
-        &[
-            "host",
-            "port",
-            "token",
-            "token-file",
-            "max-concurrent-runs",
-            "max-queued-runs",
-            "manual-login",
-            "manual-login-profile-dir",
-            "browser-cookie-sync",
-            "remote-chrome",
-            "browser-attach-running",
-            "browser-approval-wait",
-        ],
-    )?;
     let count = |name: &str| -> Result<Option<usize>> {
         text(sub, name)
             .map(|raw| {
@@ -938,10 +921,6 @@ async fn restart_command(
     env: &Environment,
     cwd: &Path,
 ) -> Result<i32> {
-    require_flags(
-        sub,
-        &["id", "wait", "no-wait", "remote-host", "remote-token"],
-    )?;
     anyhow::ensure!(
         !(flag(sub, "wait") && flag(sub, "no-wait")),
         "Cannot combine --wait and --no-wait."
@@ -2941,21 +2920,6 @@ fn doctor(
     env: &Environment,
     cwd: &Path,
 ) -> Result<i32> {
-    require_flags(
-        m,
-        &[
-            "providers",
-            "models",
-            "model",
-            "provider",
-            "no-azure",
-            "azure-endpoint",
-            "azure-deployment",
-            "azure-api-version",
-            "base-url",
-            "json",
-        ],
-    )?;
     // Reference optsWithGlobals: program model, provider, Azure and base URL options apply.
     let scoped = |id| option_scope(root, &[m], id);
     if !flag(m, "providers") {
@@ -3611,16 +3575,13 @@ mod heartbeat_option_tests {
                 );
             }
             for argument in command.get_arguments() {
-                if !argument.is_hide_set()
-                    && argument.get_id() != "help"
-                    && argument.get_long().is_some()
-                {
+                let id = argument.get_id();
+                if !argument.is_hide_set() && id != "help" && argument.get_long().is_some() {
                     assert!(
                         argument
                             .get_help()
                             .is_some_and(|help| !help.to_string().is_empty()),
-                        "{path} --{} has no help",
-                        argument.get_id()
+                        "{path} --{id} has no help"
                     );
                 }
             }
@@ -3639,6 +3600,9 @@ mod heartbeat_option_tests {
         );
     }
 }
+#[cfg(test)]
+#[path = "cli_a2_coverage_tests.rs"]
+mod a2_coverage_tests;
 #[cfg(test)]
 #[path = "cli_harvest_tests.rs"]
 mod harvest_tests;

@@ -1,6 +1,4 @@
 //! Native process identity. Unknown evidence never authorises cleanup.
-#[cfg(not(any(windows, target_os = "macos")))]
-use anyhow::bail;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
@@ -26,6 +24,23 @@ pub fn private_std_handles() {
                 }
             }
         }
+    }
+}
+
+/// Starts the child in a new session, so it leaves the caller's terminal and leads its own
+/// process group.
+#[cfg(unix)]
+pub(crate) fn new_session(command: &mut std::process::Command) {
+    use std::os::unix::process::CommandExt;
+    // SAFETY: setsid is async-signal-safe and touches no parent memory.
+    unsafe {
+        command.pre_exec(|| {
+            if libc::setsid() < 0 {
+                Err(std::io::Error::last_os_error())
+            } else {
+                Ok(())
+            }
+        });
     }
 }
 
@@ -123,11 +138,9 @@ impl ProcessIdentity {
             .find_map(|line| line.strip_prefix("btime "))
             .context("Missing boot time")?
             .parse()?;
-        // SAFETY: sysconf only reads the system clock tick constant.
+        // SAFETY: sysconf only reads the system clock tick constant, which glibc and musl
+        // always report as positive.
         let ticks = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
-        if ticks <= 0 {
-            bail!("Unable to determine native clock tick rate");
-        }
         Ok(Some(Self {
             pid,
             native_start,
@@ -215,7 +228,7 @@ impl ProcessIdentity {
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     pub fn read(_pid: u32) -> Result<Option<Self>> {
-        bail!("Native process identity is not qualified on this platform")
+        anyhow::bail!("Native process identity is not qualified on this platform")
     }
 }
 

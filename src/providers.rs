@@ -375,14 +375,15 @@ pub struct ModelSettings {
     pub input_limit: u64,
     pub pricing: Option<(f64, f64)>,
 }
+/// GPT-6 Astra's standard input and output rates per 1M tokens on
+/// https://platform.openai.com/docs/pricing, read 15 November 2026.
+pub(crate) const DEFAULT_PRICING: (f64, f64) = (10.0 / 1_000_000.0, 50.0 / 1_000_000.0);
 pub fn model_settings(model: &str, options: &Value) -> Result<ModelSettings> {
     let mut settings = ModelSettings {
         api_model: model.into(),
         reasoning_effort: Some("xhigh".into()),
         input_limit: 272000,
-        // GPT-6 Astra's standard input and output rates per 1M tokens on
-        // https://platform.openai.com/docs/pricing, read 15 November 2026.
-        pricing: Some((10.0 / 1_000_000.0, 50.0 / 1_000_000.0)),
+        pricing: Some(DEFAULT_PRICING),
     };
     if model == "gpt-6-astra"
         && let Some(overrides) = options["modelOverrides"][model].as_object()

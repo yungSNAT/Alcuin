@@ -585,8 +585,7 @@ mod tests {
                     }
                     produced.artifacts.as_array_mut().unwrap().push(duplicate);
                 }
-                "omitted" => produced.artifacts = json!([]),
-                _ => unreachable!(),
+                _ => produced.artifacts = json!([]), // "omitted"
             }
             let cancel = CancellationToken::new();
             save(

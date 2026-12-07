@@ -119,12 +119,9 @@ pub fn stored_zip(entries: &[ZipEntry<'_>]) -> Result<Vec<u8>> {
         u32_at(&mut central, 42, offset);
         archive.extend_from_slice(&central);
         archive.extend_from_slice(&name);
-        zip32(archive.len(), "ZIP central directory size")?;
     }
-    let central_size = zip32(
-        archive.len() - central_offset as usize,
-        "ZIP central directory size",
-    )?;
+    // The archive only grows, so its final length bounds every earlier one.
+    let central_size = zip32(archive.len(), "ZIP central directory size")? - central_offset;
     let mut footer = [0u8; 22];
     u32_at(&mut footer, 0, 0x06054b50);
     u16_at(&mut footer, 8, entries.len() as u16);

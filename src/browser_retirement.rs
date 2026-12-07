@@ -588,7 +588,7 @@ pub(crate) async fn close_failed_targets(
             eprintln!("Failed-run sweep cursor was not saved: {error:#}");
         }
         let budget = deadline.min(Instant::now() + FAILED_TARGET_BUDGET);
-        match close_failed(store, &journal, browser, &record, budget).await {
+        match close_failed(store, &journal, browser, endpoint, &record, budget).await {
             Ok(Some(disposed)) => closed.push(disposed),
             Ok(None) => {}
             Err(error) => errors.push(format!(
@@ -739,6 +739,7 @@ async fn close_failed(
     store: &SessionStore,
     journal: &TargetJournal,
     browser: &Cdp,
+    endpoint: &AttachmentEndpoint,
     record: &Value,
     deadline: Instant,
 ) -> Result<Option<Value>> {
@@ -789,6 +790,7 @@ async fn close_failed(
                 close_exact(
                     store,
                     browser,
+                    endpoint,
                     &record,
                     provider,
                     expected,
@@ -1119,9 +1121,11 @@ async fn attach_owned_failed_page(
     Ok(Some((id.to_owned(), page)))
 }
 /// Closes exactly the record's target, preserving the browser's final page.
+#[allow(clippy::too_many_arguments)]
 async fn close_exact(
     store: &SessionStore,
     browser: &Cdp,
+    endpoint: &AttachmentEndpoint,
     record: &Value,
     provider: crate::browser_attempt::Provider,
     expected_conversation: Option<&str>,
@@ -1145,18 +1149,8 @@ async fn close_exact(
     else {
         return Ok("failed-run-already-absent".into());
     };
-    let _last_page = last_page_lock(
-        store,
-        creator["target"]["host"]
-            .as_str()
-            .context("Creator endpoint is missing")?,
-        u16::try_from(
-            creator["target"]["port"]
-                .as_u64()
-                .context("Creator port is missing")?,
-        )?,
-        operation_deadline,
-    )?;
+    // The candidate filter proved the creator's target is on `endpoint`.
+    let _last_page = last_page_lock(store, &endpoint.host, endpoint.port, operation_deadline)?;
     let rows = targets(browser, operation_deadline).await?;
     if rows.iter().all(|row| row["targetId"] != id) {
         return Ok("failed-run-already-absent".into());
@@ -2067,12 +2061,11 @@ async fn retire(
             .connect(remaining(operation_deadline)?, &CancellationToken::new())
             .await
         {
-            Ok(browser) => browser,
             // The old browser instance, and with it every target it created, has exited.
             Err(_) if restarted(target, endpoint, existing) => {
                 return Ok(("confirmed-absent".into(), "browser-restarted".into()));
             }
-            Err(error) => return Err(error),
+            connected => connected?,
         }
     };
     let rows = targets(&browser, operation_deadline).await?;
@@ -2158,19 +2151,14 @@ async fn retire(
                 cancel,
             )
             .await?;
-        ensure!(
-            replacement["targetId"]
-                .as_str()
-                .is_some_and(crate::browser_target::valid_id)
-                && replacement["targetId"] != id,
-            "Unable to preserve the browser's final page"
-        );
+        let replacement = replacement["targetId"]
+            .as_str()
+            .filter(|target| crate::browser_target::valid_id(target) && *target != id)
+            .context("Unable to preserve the browser's final page")?;
         crate::browser_chrome::record_fresh_survivor(
             store,
             &record,
-            replacement["targetId"]
-                .as_str()
-                .context("Fresh survivor target is missing")?,
+            replacement,
             operation_deadline,
         )?;
         // A missing persistent survivor receipt only retains the idle browser; it must not
@@ -2178,9 +2166,7 @@ async fn retire(
         if let Err(error) = crate::browser_chrome::record_idle_survivor(
             store,
             &record,
-            replacement["targetId"]
-                .as_str()
-                .context("Persistent survivor target is missing")?,
+            replacement,
             operation_deadline,
         ) {
             eprintln!(
@@ -2290,6 +2276,9 @@ fn retirement_marker(
     ))
 }
 
+#[cfg(test)]
+#[path = "browser_retirement_a2_tests.rs"]
+mod a2_tests;
 #[cfg(test)]
 #[path = "browser_retirement_legacy_tests.rs"]
 mod legacy_tests;
@@ -2588,11 +2577,8 @@ pub(crate) mod tests {
             let mut closed = false;
             let mut replacement = false;
             let mut copies = 0;
-            while let Some(Ok(frame)) = peer.next().await {
-                if !frame.is_text() {
-                    break;
-                }
-                let request: Value = serde_json::from_str(frame.to_text().unwrap()).unwrap();
+            while let Some(Ok(Message::Text(text))) = peer.next().await {
+                let request: Value = serde_json::from_str(&text).unwrap();
                 seen.lock().unwrap().push(request.clone());
                 let result = match request["method"].as_str().unwrap() {
                     "Target.getTargets" => {
@@ -2877,11 +2863,8 @@ pub(crate) mod tests {
         if !last_page {
             pages.push(("PUBLIC-user-page".into(), "page"));
         }
-        while let Some(Ok(frame)) = peer.next().await {
-            if !frame.is_text() {
-                break;
-            }
-            let request: Value = serde_json::from_str(frame.to_text().unwrap()).unwrap();
+        while let Some(Ok(Message::Text(text))) = peer.next().await {
+            let request: Value = serde_json::from_str(&text).unwrap();
             seen.lock().unwrap().push(request.clone());
             let result = match request["method"].as_str().unwrap() {
                 "Target.getTargets" => {
@@ -3777,12 +3760,8 @@ pub(crate) mod tests {
         });
         close_failed_consultation(&store, &parent).await;
         // Without per-browser handling nothing connects; fail instead of waiting forever.
-        if tokio::time::timeout(Duration::from_secs(2), &mut server)
-            .await
-            .is_err()
-        {
-            server.abort();
-        }
+        let _ = tokio::time::timeout(Duration::from_secs(2), &mut server).await;
+        server.abort();
         let record = journal.read(&creator["allocationId"]).unwrap();
         assert_eq!(record["disposition"]["reason"], "failed-run-closed");
         assert_eq!(
@@ -3865,12 +3844,8 @@ pub(crate) mod tests {
             .await;
         });
         close_failed_consultation(&store, &parent).await;
-        if tokio::time::timeout(Duration::from_secs(2), &mut server)
-            .await
-            .is_err()
-        {
-            server.abort();
-        }
+        let _ = tokio::time::timeout(Duration::from_secs(2), &mut server).await;
+        server.abort();
         let record = journal.read(&creator["allocationId"]).unwrap();
         assert_eq!(record["disposition"]["reason"], "failed-run-closed");
         assert_eq!(
@@ -3985,39 +3960,10 @@ pub(crate) mod tests {
             WebSocketStream::from_raw_socket(client, Role::Client, None).await,
             Duration::from_secs(1),
         );
-        let mut peer = WebSocketStream::from_raw_socket(server, Role::Server, None).await;
-        let worker = tokio::spawn(async move {
-            let mut pages = targets;
-            pages.push("PUBLIC-user-page".into());
-            while let Some(Ok(frame)) = peer.next().await {
-                if !frame.is_text() {
-                    break;
-                }
-                let request: Value = serde_json::from_str(frame.to_text().unwrap()).unwrap();
-                let result = match request["method"].as_str().unwrap() {
-                    "Target.getTargets" => {
-                        json!({"targetInfos":pages.iter().map(|id| json!({"targetId":id,"type":"page"})).collect::<Vec<_>>()})
-                    }
-                    "Target.attachToTarget" => json!({"sessionId":"PUBLIC-attachment"}),
-                    "Runtime.evaluate" => {
-                        json!({"result":{"value":json!({"claimed":true,"own":true,"url":"https://chatgpt.com/","stopExists":false,"submission":null,"inspection":null})}})
-                    }
-                    "Target.closeTarget" => {
-                        pages.retain(|id| *id != request["params"]["targetId"]);
-                        json!({"success":true})
-                    }
-                    method => panic!("Unexpected command {method}"),
-                };
-                peer.send(Message::Text(
-                    json!({"id":request["id"],"result":result})
-                        .to_string()
-                        .into(),
-                ))
-                .await
-                .unwrap();
-            }
-            pages
-        });
+        let peer = WebSocketStream::from_raw_socket(server, Role::Server, None).await;
+        let mut pages = targets;
+        pages.push("PUBLIC-user-page".into());
+        let worker = tokio::spawn(serve_pages(peer, pages, Arc::default()));
         let mut errors = vec![];
         let sweep = Instant::now();
         let closed = close_failed_targets(
@@ -4061,18 +4007,17 @@ pub(crate) mod tests {
         )
     }
     /// Fake browser listing `pages`; it never answers attachment to a page named `*stall*`.
+    /// Returns the pages left open.
     async fn serve_pages<S>(
         mut peer: WebSocketStream<S>,
         mut pages: Vec<String>,
         seen: Arc<Mutex<Vec<Value>>>,
-    ) where
+    ) -> Vec<String>
+    where
         S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
     {
-        while let Some(Ok(frame)) = peer.next().await {
-            if !frame.is_text() {
-                break;
-            }
-            let request: Value = serde_json::from_str(frame.to_text().unwrap()).unwrap();
+        while let Some(Ok(Message::Text(text))) = peer.next().await {
+            let request: Value = serde_json::from_str(&text).unwrap();
             seen.lock().unwrap().push(request.clone());
             let result = match request["method"].as_str().unwrap() {
                 "Target.getTargets" => {
@@ -4104,10 +4049,15 @@ pub(crate) mod tests {
             .await
             .unwrap();
         }
+        pages
     }
     async fn fake_browser(
         pages: Vec<String>,
-    ) -> (Cdp, tokio::task::JoinHandle<()>, Arc<Mutex<Vec<Value>>>) {
+    ) -> (
+        Cdp,
+        tokio::task::JoinHandle<Vec<String>>,
+        Arc<Mutex<Vec<Value>>>,
+    ) {
         let (client, server) = tokio::io::duplex(262144);
         let cdp = Cdp::from_socket(
             WebSocketStream::from_raw_socket(client, Role::Client, None).await,
@@ -4193,12 +4143,8 @@ pub(crate) mod tests {
             .await;
         });
         close_failed_consultation(&store, &parent).await;
-        if tokio::time::timeout(Duration::from_secs(2), &mut server)
-            .await
-            .is_err()
-        {
-            server.abort();
-        }
+        let _ = tokio::time::timeout(Duration::from_secs(2), &mut server).await;
+        server.abort();
         held.abort();
         let record = journal.read(&healthy["allocationId"]).unwrap();
         assert_eq!(record["disposition"]["reason"], "failed-run-closed");
@@ -5220,6 +5166,7 @@ pub(crate) mod tests {
             let result = close_exact(
                 &store,
                 &cdp,
+                &record_endpoint(&record).unwrap(),
                 &record,
                 crate::browser_attempt::Provider::Chatgpt,
                 None,
@@ -5294,12 +5241,14 @@ pub(crate) mod tests {
         })
         .await;
         let deadline = Instant::now() + Duration::from_millis(500);
-        let (store_ref, cdp_ref) = (&store, &cdp);
+        let endpoint = record_endpoint(&record).unwrap();
+        let (store_ref, cdp_ref, endpoint_ref) = (&store, &cdp, &endpoint);
         let result = journal
             .retire_uncommitted(&record["creator"], deadline, |locked| async move {
                 close_exact(
                     store_ref,
                     cdp_ref,
+                    endpoint_ref,
                     &locked,
                     crate::browser_attempt::Provider::Chatgpt,
                     None,

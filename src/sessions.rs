@@ -1446,13 +1446,10 @@ mod deadline_tests {
         let before = fs::read(store.directory(id).unwrap().join("meta.json")).unwrap();
         let lock = store.transaction(id).unwrap();
         let start = Instant::now();
-        let called = std::cell::Cell::new(false);
         let result = store.update_until(id, start + Duration::from_millis(40), |_| {
-            called.set(true);
-            Ok(Some(json!({"marker":"PUBLIC should not publish"})))
+            unreachable!("ran without the lock")
         });
         assert!(result.is_err());
-        assert!(!called.get());
         assert!(start.elapsed() < Duration::from_secs(1));
         assert_eq!(
             fs::read(store.directory(id).unwrap().join("meta.json")).unwrap(),

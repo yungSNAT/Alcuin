@@ -1,5 +1,5 @@
 //! JSON.stringify bytes for maintained remote delivery digests, including UTF-16 surrogates.
-use anyhow::{Result, bail, ensure};
+use anyhow::{Result, ensure};
 use serde::{
     Deserialize, Deserializer,
     de::{MapAccess, Visitor},
@@ -152,7 +152,8 @@ fn emit(raw: &RawValue, depth: usize, output: &mut Vec<u8>) -> Result<()> {
             output.push(b'}');
         }
         b'n' | b't' | b'f' => output.extend_from_slice(text.as_bytes()),
-        b'-' | b'0'..=b'9' => {
+        // Otherwise a number: serde_json strips leading whitespace from a raw value.
+        _ => {
             let number = text.parse::<f64>()?;
             if number.is_finite() {
                 output.extend_from_slice(ryu_js::Buffer::new().format_finite(number).as_bytes());
@@ -160,7 +161,6 @@ fn emit(raw: &RawValue, depth: usize, output: &mut Vec<u8>) -> Result<()> {
                 output.extend_from_slice(b"null");
             }
         }
-        _ => bail!("Invalid remote JSON value"),
     }
     Ok(())
 }
@@ -174,7 +174,8 @@ pub fn result_digest(run_id: &str, result: &Value, artifacts: &Value) -> Result<
     ensure!(artifacts.is_array(), "Remote descriptors must be an array");
     let raw = serde_json::to_string(
         &serde_json::json!({"runId":run_id,"result":result,"artifacts":artifacts}),
-    )?;
+    )
+    .expect("a JSON value serialises");
     Ok(crate::artifacts::sha256(&stringify(&raw)?))
 }
 pub(crate) fn field<'a>(raw: &'a RawValue, name: &str) -> Result<Option<&'a RawValue>> {

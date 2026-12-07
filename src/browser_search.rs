@@ -359,17 +359,13 @@ mod tests {
                     "keyDown" | "keyUp" => json!({}),
                     _ => json!(true),
                 };
-                if peer
+                let _ = peer
                     .send(Message::Text(
                         json!({"id":request["id"],"result":{"result":{"value":value}}})
                             .to_string()
                             .into(),
                     ))
-                    .await
-                    .is_err()
-                {
-                    break;
-                }
+                    .await;
             }
         });
         let mut reservation = RendererReservation::acquire(

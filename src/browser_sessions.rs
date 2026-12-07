@@ -708,6 +708,44 @@ mod tests {
             .contains("no confirmed submitted")
         );
     }
+    #[tokio::test]
+    async fn tab_status_skips_an_unreachable_saved_endpoint_and_says_none_were_found() {
+        let home = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(home.path().join(".oracle"));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        let id = store
+            .create(json!({"prompt":"PUBLIC prompt"}), home.path(), None)
+            .unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let socket = format!("ws://127.0.0.1:{port}/devtools/browser/PUBLIC-saved");
+        store
+            .update(&id, |_| {
+                Ok(Some(json!({"browser":{"runtime":{"chromeHost":"127.0.0.1",
+                    "chromePort":port,"chromeBrowserWSEndpoint":socket.as_str()}}})))
+            })
+            .unwrap();
+        let output = tabs_status(&store, &CancellationToken::new())
+            .await
+            .unwrap();
+        assert!(!output.contains(&format!(":{port}")), "{output}");
+        // A developer's own Chrome on the default port may list tabs; otherwise none are found.
+        if !output.contains("127.0.0.1:9222") {
+            assert_eq!(
+                output,
+                "No live ChatGPT tabs found on known Chrome DevTools endpoints.\n"
+            );
+        }
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        assert_eq!(
+            tabs_status(&store, &cancel).await.unwrap_err().to_string(),
+            "Browser tab listing cancelled"
+        );
+    }
 }
 #[cfg(test)]
 mod stale_harvest_tests {

@@ -329,7 +329,8 @@ pub async fn inspect(
     let level = serde_json::to_value(
         ThinkingTime::parse(ThinkingTime::setting(&input["thinkingTime"])?.unwrap_or("pro"))
             .context("Unknown browser thinking time")?,
-    )?;
+    )
+    .expect("a unit variant serialises");
     let home = environment
         .get(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
         .context("Browser health has no user home")?;

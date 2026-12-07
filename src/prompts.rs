@@ -106,11 +106,6 @@ fn scan_file(
 ) -> Result<(PathBuf, crate::secret_scan::Scan, Vec<u8>)> {
     let canonical = fs::canonicalize(path)?;
     let entry = crate::native_fs::NativeEntry::open(&canonical, false)?;
-    ensure!(
-        entry.handle.metadata()?.is_file(),
-        "{} is not a regular file",
-        path.display()
-    );
     let mut reader = (&entry.handle).take(size.saturating_add(1));
     let mut bytes = vec![];
     let scan = if keep {

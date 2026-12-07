@@ -74,3 +74,37 @@ fn current_files_skips_non_text_files_and_lists_changed_ones() {
         "Session \"session-2\" has no valid creation time."
     );
 }
+
+#[test]
+fn a_browser_request_without_staged_uploads_grounds_only_a_prompt_that_sent_no_files() {
+    let home = tempfile::tempdir().unwrap();
+    let store = SessionStore::new(home.path());
+    let meta = store
+        .create(json!({"prompt":"PUBLIC browser prompt"}), home.path(), None)
+        .unwrap();
+    let id = meta["id"].as_str().unwrap();
+    let prompt = "PUBLIC browser prompt";
+    let request = json!({
+        "version": 1,
+        "sessionId": id,
+        "reservationId": "PUBLIC-reservation",
+        "prompt": prompt,
+        "promptSha256": crate::artifacts::sha256(prompt.as_bytes()),
+        "optionsSha256": crate::artifacts::sha256(&serde_json::to_vec(&meta["options"]).unwrap()),
+        "uploadPaths": []
+    });
+    fs::write(
+        store.directory(id).unwrap().join("browser-request.json"),
+        serde_json::to_vec(&request).unwrap(),
+    )
+    .unwrap();
+
+    let (files, skipped) = saved_files(&store, id, &meta).unwrap().unwrap();
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0].path, PROMPT);
+    assert_eq!(files[0].text, prompt);
+    assert!(skipped.is_empty());
+    // A run that named files but kept no staged copy cannot show what it sent.
+    let with_files = json!({"options":{"file":["PUBLIC-notes.txt"]}});
+    assert!(saved_files(&store, id, &with_files).unwrap().is_none());
+}

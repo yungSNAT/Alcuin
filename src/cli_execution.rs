@@ -237,13 +237,9 @@ pub(crate) fn finish_lines_for(
     };
     let line1 = [
         Some(elapsed_compact(elapsed_ms)),
-        usage["cost"].as_f64().map(|cost| {
-            if cost.is_finite() {
-                format!("${}", to_fixed(cost, 4))
-            } else {
-                "n/a".into()
-            }
-        }),
+        usage["cost"]
+            .as_f64()
+            .map(|cost| format!("${}", to_fixed(cost, 4))),
         (!id.to_lowercase().contains(&model.to_lowercase())).then_some(label),
         Some(format!(
             "\u{2191}{} \u{2193}{} \u{21bb}{} \u{394}{}",
@@ -892,6 +888,55 @@ mod lifecycle_tests {
             "Models: 1"
         );
         assert!(lifecycle_block(&json!({"id":"public-run","model":"gpt-6-astra"})).is_empty());
+    }
+}
+#[cfg(test)]
+mod a4_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn finish_lines_name_a_model_without_reasoning_and_an_exact_estimate() {
+        let body = json!({"input":[{"content":[{"text":"PUBLIC finish prompt"}]}]});
+        let estimated = crate::tokenizer::estimate_request(&body).unwrap();
+        let committed = execution::CommittedRequest {
+            version: 1,
+            reservation_id: "PUBLIC-reservation".into(),
+            session_id: "PUBLIC-session".into(),
+            route: crate::providers::Route {
+                model: "gpt-6-astra".into(),
+                provider_label: "OpenAI".into(),
+                base_url: "https://api.openai.com/v1".into(),
+                key_source: "PUBLIC_API_KEY".into(),
+                azure_deployment_name: None,
+                transport: crate::providers::ApiTransport::Responses,
+            },
+            body,
+            body_sha256: "PUBLIC-sha".into(),
+        };
+        let options = json!({"verbose":true,"modelOverrides":{"gpt-6-astra":{"reasoning":null}}});
+        let response = json!({"usage":{"input_tokens":estimated}});
+        let lines = finish_lines_for(
+            "PUBLIC-session",
+            &options,
+            &committed,
+            &json!({}),
+            0,
+            &response,
+        )
+        .unwrap();
+        let grouped = crate::cli::grouped(estimated);
+        assert_eq!(
+            lines,
+            [
+                String::new(),
+                format!(
+                    "{} \u{b7} gpt-6-astra \u{b7} \u{2191}0 \u{2193}0* \u{21bb}0* \u{394}0* \u{b7} sid=PUBLIC-session",
+                    elapsed_compact(0)
+                ),
+                format!("est\u{2192}actual={grouped}\u{2192}{grouped}"),
+            ]
+        );
     }
 }
 #[cfg(test)]

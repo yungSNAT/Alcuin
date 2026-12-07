@@ -254,13 +254,7 @@ where
                         Reply::Close => break,
                     };
                     for value in std::iter::once(frame).chain(events) {
-                        if socket
-                            .send(Message::Text(value.to_string().into()))
-                            .await
-                            .is_err()
-                        {
-                            return;
-                        }
+                        let _ = socket.send(Message::Text(value.to_string().into())).await;
                     }
                 }
             });

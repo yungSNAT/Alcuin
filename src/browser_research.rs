@@ -965,17 +965,13 @@ mod tests {
                     }
                     other => panic!("Unexpected research operation {other}"),
                 };
-                if peer
+                let _ = peer
                     .send(Message::Text(
                         json!({"id":request["id"],"result":result})
                             .to_string()
                             .into(),
                     ))
-                    .await
-                    .is_err()
-                {
-                    break;
-                }
+                    .await;
             }
             trace
         });

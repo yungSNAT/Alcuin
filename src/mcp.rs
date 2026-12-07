@@ -1249,5 +1249,38 @@ mod initialize_tests {
     }
 }
 #[cfg(test)]
+mod a4_tests {
+    use super::*;
+
+    #[test]
+    fn a_request_resource_without_saved_options_serves_the_raw_request_file() {
+        let home = tempfile::tempdir().unwrap();
+        let server = AlcuinMcp {
+            store: SessionStore::new(home.path()),
+            cwd: home.path().to_path_buf(),
+            env: Environment::default(),
+        };
+        let id = server
+            .store
+            .create(json!({"prompt":"PUBLIC-raw-request"}), &server.cwd, None)
+            .unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let directory = server.store.directory(&id).unwrap();
+        let meta_path = directory.join("meta.json");
+        let mut meta: Value = serde_json::from_slice(&std::fs::read(&meta_path).unwrap()).unwrap();
+        meta.as_object_mut().unwrap().remove("options");
+        std::fs::write(&meta_path, serde_json::to_vec(&meta).unwrap()).unwrap();
+        // Not JSON, so the stored request has no options to project.
+        std::fs::write(directory.join("request.json"), "PUBLIC raw request\n").unwrap();
+        assert_eq!(server.store.request(&id).unwrap(), None);
+        let resource = server
+            .resource(&format!("oracle-session://{id}/request"))
+            .unwrap();
+        assert_eq!(resource["contents"][0]["text"], "PUBLIC raw request\n");
+    }
+}
+#[cfg(test)]
 #[path = "mcp_coverage_tests.rs"]
 mod coverage_tests;

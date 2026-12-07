@@ -640,9 +640,7 @@ impl Writer {
         self.last = Some(std::time::Instant::now());
         self.count += 1;
         let payload = serde_json::json!({"version":env!("CARGO_PKG_VERSION"),"argv":self.argv,"cwd":self.cwd,"pid":std::process::id(),"runtime":"rust","timeOrigin":self.origin_ms,"totalMs":millis(self.origin.elapsed()),"complete":complete,"checkpointCount":self.count,"events":self.events});
-        let Ok(mut bytes) = serde_json::to_vec_pretty(&payload) else {
-            return false;
-        };
+        let mut bytes = serde_json::to_vec_pretty(&payload).expect("a JSON value serialises");
         bytes.push(b'\n');
         crate::storage::atomic_bytes(&self.path, &bytes).is_ok()
     }

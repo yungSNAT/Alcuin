@@ -241,3 +241,33 @@ fn project_sources_prints_dry_runs_and_completed_operations() {
         "Project Sources remove completed\nProject: PUBLIC-p\nBefore: 1\nAfter: 0"
     );
 }
+
+#[test]
+fn an_unroutable_openai_plan_reports_the_routing_error_against_the_openai_defaults() {
+    let env = crate::config::Environment::from([(
+        "OPENAI_API_KEY".to_owned(),
+        "sk-PUBLIC-fixture-key-0000000000".to_owned(),
+    )]);
+    let options = serde_json::json!({"provider": "PUBLIC-unknown"});
+    let plan = route_plan("gpt-6-astra", &options, &env).unwrap();
+    assert_eq!(plan["ok"], false);
+    assert_eq!(plan["provider"], "openai");
+    assert_eq!(plan["providerLabel"], "OpenAI");
+    assert_eq!(plan["base"], "api.openai.com");
+    assert_eq!(plan["keySource"], "OPENAI_API_KEY");
+    assert_eq!(plan["keyPresent"], true);
+    assert_eq!(plan["error"], "Provider must be auto, openai or azure.");
+    assert!(plan.get("azureDeploymentName").is_none(), "{plan}");
+
+    let options = serde_json::json!({
+        "provider": "PUBLIC-unknown",
+        "baseUrl": "https://PUBLIC-gateway.example.invalid/v1"
+    });
+    let plan = route_plan("gpt-6-astra", &options, &crate::config::Environment::new()).unwrap();
+    assert_eq!(
+        plan["base"],
+        crate::providers::route_target("https://PUBLIC-gateway.example.invalid/v1")
+    );
+    assert_eq!(plan["keySource"], "OPENAI_API_KEY");
+    assert_eq!(plan["keyPreview"], "missing");
+}

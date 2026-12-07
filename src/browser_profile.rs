@@ -355,9 +355,6 @@ impl ProfileRegistry {
                     let records = waiters["waiters"].as_array_mut().unwrap();
                     records.retain(|w| !leases.iter().any(|l| l["waiterId"] == w["id"] && same_admission(l, w))
                         && (fresh(w, jiff::Timestamp::now().as_millisecond()) || record_liveness(w) != Liveness::Dead));
-                    if let Some(prior) = leases.iter().find(|l| l["id"] == lease_id && l["waiterId"] == waiter_id && l["processIdentity"] == json!(process) && l["sessionId"] == session_id) {
-                        return Ok((Some(prior.clone()), 1, false));
-                    }
                     let index = records.iter().position(|w| w["id"] == waiter_id && w["processIdentity"] == json!(process) && w["sessionId"] == session_id);
                     let index = match index {
                         Some(i) => { records[i]["updatedAt"] = json!(timestamp()); i },
@@ -2430,6 +2427,77 @@ mod tests {
                 .unwrap()
         );
     }
+    #[tokio::test]
+    async fn a_historical_receipt_without_a_native_owner_releases_only_for_an_allowed_current_creator()
+     {
+        use crate::{
+            browser_disposition::{TargetCreation, TargetJournal},
+            sessions::SessionStore,
+        };
+        let home = tempfile::tempdir().unwrap();
+        let registry = ProfileRegistry::open(&home.path().join("PUBLIC-profile")).unwrap();
+        let lease = registry
+            .acquire(
+                "PUBLIC-session",
+                // A hang guard: the slot is free, so admission never waits for it.
+                Duration::from_secs(30),
+                &CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        let store = SessionStore::new(home.path().join(".oracle"));
+        let journal = TargetJournal::open(&store).unwrap();
+        let creation = TargetCreation::allocated("PUBLIC-target");
+        lease.update(&json!({"chromeHost":"127.0.0.1","chromePort":9222,"chromeTargetId":"PUBLIC-target","targetDispositionPending":true,"targetDispositionAllocationId":creation.allocation_id()})).unwrap();
+        let creator = journal.record_creation(&creation,
+            &json!({"host":"127.0.0.1","port":9222,"targetId":"PUBLIC-target","claimId":Uuid::new_v4().to_string()}),
+            &ProcessIdentity::current().unwrap(), Some("PUBLIC-session"),
+            Some(json!({"id":lease.id(),"profileDir":registry.path()}))).unwrap();
+        let disposed = journal
+            .record_disposition(&creator, "confirmed-absent", "PUBLIC independently absent")
+            .unwrap();
+        // Records written before native owner identities carry only the creator's pid and start.
+        let mut record = journal.read(&creator["allocationId"]).unwrap();
+        record
+            .as_object_mut()
+            .unwrap()
+            .remove("nativeOwnerIdentity");
+        atomic_json(
+            &store.home().join("target-dispositions").join(format!(
+                "{}.json",
+                creator["allocationId"].as_str().unwrap()
+            )),
+            &record,
+        )
+        .unwrap();
+        // A bound only: neither release waits for it.
+        let deadline = || std::time::Instant::now() + Duration::from_secs(30);
+        let live = registry
+            .release_disposed(&journal, &creator, &disposed, deadline(), false)
+            .unwrap_err();
+        assert!(
+            live.to_string().contains("remains live or unverified"),
+            "{live:#}"
+        );
+        assert_eq!(
+            registry.records().unwrap()["leases"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(
+            registry
+                .release_disposed(&journal, &creator, &disposed, deadline(), true)
+                .unwrap()
+        );
+        assert!(
+            registry.records().unwrap()["leases"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+    }
     #[test]
     fn a_live_legacy_worker_retains_capacity_at_the_reference_timestamp_resolution() {
         let home = tempfile::tempdir().unwrap();
@@ -2888,19 +2956,6 @@ mod tests {
             native_start: 1_234_567,
         }
     }
-    fn live_foreign() -> (std::process::Child, ProcessIdentity) {
-        let child = if cfg!(windows) {
-            std::process::Command::new("ping")
-                .args(["-n", "30", "127.0.0.1"])
-                .stdout(std::process::Stdio::null())
-                .spawn()
-        } else {
-            std::process::Command::new("sleep").arg("30").spawn()
-        }
-        .unwrap();
-        let identity = ProcessIdentity::read(child.id()).unwrap().unwrap();
-        (child, identity)
-    }
     fn released(id: &str, owner: &ProcessIdentity, port: u16, target: &str) -> Value {
         json!({"id":id,"waiterId":Uuid::new_v4().to_string(),"pid":owner.pid,"processStartedAtMs":owner.started_at_ms,"processIdentity":owner,"sessionId":"public-reaped","chromeHost":"127.0.0.1","chromePort":port,"chromeTargetId":target,"targetDispositionPending":true,"capacityReleased":true,"promptSubmitted":true,"createdAt":"2000-01-01T00:00:00Z","updatedAt":"2000-01-01T00:00:00Z"})
     }
@@ -2927,7 +2982,7 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         let registry = ProfileRegistry::open(home.path()).unwrap();
         let dead = exited_identity();
-        let (mut child, live) = live_foreign();
+        let (mut child, live) = crate::browser_retirement::tests::live_foreign();
         let absent = released("PUBLIC-absent", &dead, 9301, "PUBLIC-GONE");
         let listed = released("PUBLIC-listed", &dead, 9301, "PUBLIC-PRESENT");
         let live_owner = released("PUBLIC-live", &live, 9301, "PUBLIC-GONE");

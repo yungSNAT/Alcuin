@@ -4,13 +4,13 @@ use serde_json::Value;
 use tiktoken_rs::CoreBPE;
 
 pub fn estimate_request(body: &Value) -> Result<usize> {
-    tokenizer()?.estimate(body, 200)
+    tokenizer().estimate(body, 200)
 }
 pub fn estimate_chat(system: &str, user: &str) -> Result<usize> {
     count_chat(&[("system", system), ("user", user)])
 }
 pub fn count_chat(messages: &[(&str, &str)]) -> Result<usize> {
-    let tokenizer = tokenizer()?;
+    let tokenizer = tokenizer();
     Ok(messages
         .iter()
         .map(|(role, content)| 3 + tokenizer.count(role) + tokenizer.count(content))
@@ -18,15 +18,12 @@ pub fn count_chat(messages: &[(&str, &str)]) -> Result<usize> {
         + 3)
 }
 pub fn count_text(text: &str) -> Result<usize> {
-    Ok(tokenizer()?.count(text))
+    Ok(tokenizer().count(text))
 }
-fn tokenizer() -> Result<&'static Tokenizer> {
-    static TOKENIZER: std::sync::OnceLock<Result<Tokenizer, String>> = std::sync::OnceLock::new();
-    let tokenizer = TOKENIZER.get_or_init(|| Tokenizer::new().map_err(|error| error.to_string()));
-    match tokenizer {
-        Ok(tokenizer) => Ok(tokenizer),
-        Err(error) => anyhow::bail!("Tokenizer initialisation failed: {error}"),
-    }
+fn tokenizer() -> &'static Tokenizer {
+    static TOKENIZER: std::sync::OnceLock<Tokenizer> = std::sync::OnceLock::new();
+    // The ranks are compiled in, so a parse failure is a build defect.
+    TOKENIZER.get_or_init(|| Tokenizer::new().expect("bundled o200k ranks parse"))
 }
 
 // Match gpt-tokenizer 4.0.0's o200k_base split pattern and JavaScript whitespace.

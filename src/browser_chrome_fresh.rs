@@ -1342,6 +1342,58 @@ mod tests {
             );
         }
     }
+    #[tokio::test]
+    async fn disposal_owner_is_absent_without_a_fresh_profile_or_when_the_browser_is_kept() {
+        use tokio_tungstenite::{WebSocketStream, tungstenite::protocol::Role};
+        let home = tempfile::tempdir().unwrap();
+        let controller = ProcessIdentity::current().unwrap();
+        for (fresh, keep_browser, expected) in [
+            (false, false, None),
+            (true, true, None),
+            (
+                true,
+                false,
+                Some("A fresh disposal capability requires its actual child"),
+            ),
+        ] {
+            let (client, _server) = tokio::io::duplex(4096);
+            let socket = WebSocketStream::from_raw_socket(client, Role::Client, None).await;
+            let connection = ChromeConnection {
+                endpoint: AttachmentEndpoint {
+                    host: "127.0.0.1".into(),
+                    port: 1,
+                    browser_ws_endpoint: "ws://127.0.0.1:1/devtools/browser/PUBLIC-fresh".into(),
+                },
+                browser: Cdp::from_socket(socket, Duration::from_secs(1)),
+                profile: None,
+                child: None,
+                identity: None,
+                keep_browser,
+                bootstrap_lock: None,
+                bootstrap_admission: None,
+                temporary_profile: None,
+                copied_group: None,
+                #[cfg(windows)]
+                copied_job: None,
+                fresh: fresh.then(|| {
+                    Box::new(FreshProfile {
+                        profile: TemporaryProfile::create(home.path()).unwrap(),
+                        startup_targets: BTreeSet::new(),
+                    })
+                }),
+                idle_startup: None,
+                attachment: None,
+            };
+            let result = connection.fresh_disposal_owner("PUBLIC-session", &controller);
+            match expected {
+                None => assert!(
+                    result.unwrap().is_none(),
+                    "fresh={fresh} keep={keep_browser}"
+                ),
+                Some(message) => assert_eq!(result.unwrap_err().to_string(), message),
+            }
+        }
+    }
 }
 #[cfg(test)]
 #[path = "browser_chrome_fresh_coverage2_tests.rs"]

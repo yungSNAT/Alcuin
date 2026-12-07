@@ -990,19 +990,7 @@ impl ChromeConnection {
                 false,
             )?));
         #[cfg(unix)]
-        {
-            use std::os::unix::process::CommandExt;
-            // SAFETY: setsid is async-signal-safe and only detaches the newly spawned child.
-            unsafe {
-                command.pre_exec(|| {
-                    if libc::setsid() < 0 {
-                        Err(std::io::Error::last_os_error())
-                    } else {
-                        Ok(())
-                    }
-                });
-            }
-        }
+        crate::process::new_session(&mut command);
         anyhow::ensure!(
             !cancel.is_cancelled(),
             "Chrome launch cancelled before process creation"
@@ -3473,16 +3461,9 @@ mod tests {
         let path = profile.path().to_owned();
         let mut command = Command::new("/bin/sh");
         command.env_clear().args(["-c", "(: > \"$1/PUBLIC-descendant-started\"; /bin/sleep 0.2; /bin/mkdir -p -- \"$1\"; : > \"$1/PUBLIC-late\") & exit 0", "PUBLIC-copy-child"]).arg(&path).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
-        // SAFETY: setsid only detaches this fresh synthetic child before exec.
-        unsafe {
-            command.pre_exec(|| {
-                if libc::setsid() < 0 {
-                    Err(std::io::Error::last_os_error())
-                } else {
-                    Ok(())
-                }
-            });
-        }
+        // Its own process group, as a launched browser's, without a pre-exec hook whose
+        // coverage counters the exec discards.
+        command.process_group(0);
         let mut child = command.spawn().unwrap();
         let pid = child.id();
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
@@ -6087,12 +6068,10 @@ exit 3
             .arg("--list")
             .env_clear()
             .envs(std::env::var_os("LLVM_PROFILE_FILE").map(|value| ("LLVM_PROFILE_FILE", value)))
+            .envs(std::env::var_os("SystemRoot").map(|root| ("SystemRoot", root)))
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
-        if let Some(root) = std::env::var_os("SystemRoot") {
-            command.env("SystemRoot", root);
-        }
         let child = command.spawn().unwrap();
         tokio::time::timeout(Duration::from_secs(5), reap_persistent(child))
             .await
@@ -6214,6 +6193,9 @@ exit 3
         );
     }
 }
+#[cfg(test)]
+#[path = "browser_chrome_a3_tests.rs"]
+mod a3_tests;
 #[cfg(test)]
 #[path = "browser_chrome_coverage2_tests.rs"]
 mod coverage2_tests;

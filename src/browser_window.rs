@@ -374,9 +374,7 @@ mod tests {
                     .unwrap()
                     .unwrap()
                     .unwrap();
-                let Message::Text(frame) = frame else {
-                    panic!("Expected CDP request")
-                };
+                let frame = frame.into_text().unwrap();
                 let request: Value = serde_json::from_str(&frame).unwrap();
                 assert_eq!(request["method"], method);
                 assert_eq!(request["params"], params);

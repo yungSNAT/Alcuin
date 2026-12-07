@@ -667,6 +667,12 @@ fn witness_refusal(submission: &Value) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    pub(super) fn committed(observation: CommitObservation) -> Box<CommitReceipt> {
+        match observation {
+            CommitObservation::Committed(receipt) => receipt,
+            other => panic!("Expected a commit: {other:?}"),
+        }
+    }
     fn owner() -> SubmissionOwner {
         SubmissionOwner {
             claim_id: "controller-public".into(),
@@ -774,9 +780,7 @@ turn [url]\(url) back into url
             (observed_prompt, observed_source),
             (link_text_prompt, link_text_source),
         ] {
-            let CommitObservation::Committed(receipt) = receipt_for(prompt, source) else {
-                panic!("Escaped source must commit: {source}");
-            };
+            let receipt = committed(receipt_for(prompt, source));
             assert_eq!(
                 receipt.message_fingerprint,
                 prompt_fingerprint(source, "new-user")
@@ -1056,10 +1060,7 @@ Web search",
             ),
             "new-user",
         );
-        let CommitObservation::Committed(receipt) = observe_once(&owner, &before, value.clone())
-        else {
-            panic!("Qualified creation must commit");
-        };
+        let receipt = committed(observe_once(&owner, &before, value.clone()));
         let mut sealed = before.clone();
         sealed.seal_witness(&receipt).unwrap();
         let restored: CommitSnapshot =
@@ -1139,10 +1140,7 @@ Web search",
             vec!["old-turn", "new-turn"],
             &expected,
         );
-        let CommitObservation::Committed(receipt) = observe_once(&owner, &before, after.clone())
-        else {
-            panic!("Complete native source must commit");
-        };
+        let receipt = committed(observe_once(&owner, &before, after.clone()));
         assert_eq!(
             receipt.message_fingerprint,
             prompt_fingerprint(&expected, "new-user")
@@ -1321,19 +1319,19 @@ mod wire_tests {
                 web_search: false,
             })
             .unwrap();
-        let CommitObservation::Committed(receipt) = read_receipt(
-            &cdp,
-            &owner,
-            &snapshot,
-            prompt,
-            Duration::from_secs(1),
-            &cancel,
-            &mut None,
-        )
-        .await
-        .unwrap() else {
-            panic!("Complete synthetic source must commit");
-        };
+        let receipt = super::tests::committed(
+            read_receipt(
+                &cdp,
+                &owner,
+                &snapshot,
+                prompt,
+                Duration::from_secs(1),
+                &cancel,
+                &mut None,
+            )
+            .await
+            .unwrap(),
+        );
         assert_eq!(
             receipt.message_fingerprint,
             prompt_fingerprint(prompt, "public-user")

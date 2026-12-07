@@ -1289,18 +1289,18 @@ async fn heartbeat(
     active: impl Fn() -> bool,
     message: impl Fn(Duration) -> String,
 ) {
-    let (Some(output), Some(interval)) = (output, interval) else {
-        return std::future::pending().await;
-    };
-    let start = tokio::time::Instant::now();
-    let mut ticks = tokio::time::interval_at(start + interval, interval);
-    loop {
-        ticks.tick().await;
-        if !active() {
-            return std::future::pending().await;
+    if let (Some(output), Some(interval)) = (output, interval) {
+        let start = tokio::time::Instant::now();
+        let mut ticks = tokio::time::interval_at(start + interval, interval);
+        loop {
+            ticks.tick().await;
+            if !active() {
+                break;
+            }
+            let _ = output.log(&message(start.elapsed()));
         }
-        let _ = output.log(&message(start.elapsed()));
     }
+    std::future::pending().await
 }
 pub async fn execute(
     store: &SessionStore,
@@ -1708,12 +1708,12 @@ async fn execute_issued(
                     Err(error) if background && providers::retryable_retrieval(&error) => {
                         let delay = Duration::from_secs((3u64 << retries.min(3)).min(15));
                         retries = retries.saturating_add(1);
-                        let described = error
-                            .downcast_ref::<providers::ProviderError>()
-                            .map_or_else(
-                                || error.to_string(),
-                                |failure| providers::describe(failure, Some(timeout)),
-                            );
+                        let described = providers::describe(
+                            error
+                                .downcast_ref::<providers::ProviderError>()
+                                .expect("retryable retrieval errors are ProviderError"),
+                            Some(timeout),
+                        );
                         notice(format!(
                             "{described} Retrying in {}...",
                             format_elapsed(delay)
@@ -1876,19 +1876,7 @@ pub(crate) async fn launch_detached_with_bootstrap(
         .stdout(Stdio::null())
         .stderr(Stdio::null());
     #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        // SAFETY: setsid is async-signal-safe and does not access parent memory.
-        unsafe {
-            command.pre_exec(|| {
-                if libc::setsid() < 0 {
-                    Err(std::io::Error::last_os_error())
-                } else {
-                    Ok(())
-                }
-            });
-        }
-    }
+    crate::process::new_session(&mut command);
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -2124,6 +2112,9 @@ mod provider_tests {
         }
     }
 }
+#[cfg(test)]
+#[path = "execution_a3_tests.rs"]
+mod a3_tests;
 #[cfg(test)]
 #[path = "execution_coverage2_tests.rs"]
 mod coverage2_tests;

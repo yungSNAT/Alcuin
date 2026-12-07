@@ -27,7 +27,8 @@ pub(super) struct VerifiedArtifact {
     canonical_root: PathBuf,
     stamp: ReadStamp,
     expected: u64,
-    hash: String,
+    /// The descriptor's digest, which the file is verified against.
+    pub(super) hash: String,
 }
 impl VerifiedArtifact {
     pub(super) fn open(
@@ -264,8 +265,7 @@ mod tests {
                     file.write_all(b"PUBLIC replacement").unwrap();
                     file.sync_all().unwrap();
                 }
-                "cancel" => cancel.cancel(),
-                _ => unreachable!(),
+                _ => cancel.cancel(), // "cancel"
             }
             let mut total = first.len();
             let mut hash = Sha256::new();

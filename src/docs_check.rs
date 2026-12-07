@@ -431,6 +431,32 @@ mod tests {
             ]
         );
     }
+    #[test]
+    fn locale_compare_puts_non_ascii_after_ascii_letters() {
+        let mut names = vec!["é.md", "z.md", "Ω.md", "a.md"];
+        names.sort_by(|a, b| super::locale_compare(a, b));
+        assert_eq!(names, ["a.md", "z.md", "é.md", "Ω.md"]);
+    }
+    #[test]
+    fn default_paths_fall_back_to_the_readme_without_a_docs_directory() {
+        let cwd = tempfile::tempdir().unwrap();
+        assert_eq!(super::default_paths(cwd.path()).unwrap(), ["README.md"]);
+        std::fs::write(cwd.path().join("docs"), "PUBLIC not a directory").unwrap();
+        assert_eq!(super::default_paths(cwd.path()).unwrap(), ["README.md"]);
+    }
+    #[cfg(unix)]
+    #[test]
+    fn default_paths_report_an_unreadable_docs_directory() {
+        let cwd = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink("docs", cwd.path().join("docs")).unwrap();
+        let error = super::default_paths(cwd.path()).unwrap_err();
+        assert_eq!(
+            error
+                .downcast_ref::<std::io::Error>()
+                .and_then(std::io::Error::raw_os_error),
+            Some(libc::ELOOP)
+        );
+    }
 }
 #[cfg(test)]
 #[path = "docs_check_coverage_tests.rs"]

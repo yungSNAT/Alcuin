@@ -175,3 +175,36 @@ fn required_image_delivery_allows_file_warnings_but_not_image_warnings() {
         );
     }
 }
+
+#[test]
+fn captured_result_carries_saved_warnings_only_when_present() {
+    let home = tempfile::tempdir().unwrap();
+    let store = SessionStore::new(home.path().join(".oracle"));
+    let id = session_id(RUN_ID).unwrap();
+    store
+        .create(json!({"prompt": "PUBLIC-warnings"}), home.path(), Some(&id))
+        .unwrap();
+    let answer = "PUBLIC captured answer";
+    let cancel = CancellationToken::new();
+    let receipt =
+        artifacts::capture(&store, &id, "PUBLIC-answer.md", answer.as_bytes(), &cancel).unwrap();
+    store
+        .update(&id, |_| {
+            Ok(Some(json!({"browser": {
+                "capturedAnswer": receipt,
+                "runtime": {"acceptedObservation": {"providerText": answer}}
+            }})))
+        })
+        .unwrap();
+    let plain = captured(&store, &id).unwrap();
+    assert_eq!(plain["answerText"], answer);
+    assert!(plain.get("warnings").is_none(), "{plain}");
+
+    let warnings = json!(["PUBLIC-cleanup-warning"]);
+    store
+        .update(&id, |_| Ok(Some(json!({"warnings": warnings}))))
+        .unwrap();
+    let warned = captured(&store, &id).unwrap();
+    assert_eq!(warned["warnings"], warnings);
+    assert_eq!(warned["answerMarkdown"], answer);
+}

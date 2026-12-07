@@ -618,14 +618,9 @@ pub(crate) async fn settle_deferred_fresh(store: &SessionStore, session: Option<
     let mut handled = std::collections::BTreeSet::new();
     for (id, mut connection) in crate::browser_chrome::take_deferred_fresh(session) {
         handled.insert(id.clone());
-        if settle_completed_idle(store, &id, &mut connection, grace).await {
-            let _ = connection
-                .browser
-                .disconnect_and_wait(Duration::from_secs(1))
-                .await;
-            continue;
-        }
-        if settle_completed_fresh(store, &id, &mut connection).await {
+        if settle_completed_idle(store, &id, &mut connection, grace).await
+            || settle_completed_fresh(store, &id, &mut connection).await
+        {
             let _ = connection
                 .browser
                 .disconnect_and_wait(Duration::from_secs(1))
@@ -2969,28 +2964,25 @@ async fn run_owned(
         let text = text.as_str();
         answer = text.to_owned();
         if capture.deferred() {
-            match capture {
-                CaptureBoundary::Remote(hook) => {
-                    let mut captured = None;
-                    outcome_witness.update(store,id,witness,cancel,|current| {
-                        let run=current["browser"]["remoteDelivery"]["runId"].as_str().context("Remote producer has no delivery identity")?;
-                        anyhow::ensure!(crate::remote_result::session_id(run)?==id
-                            && current["browser"]["remoteDelivery"]["acknowledged"]!=true
-                            && current["browser"]["remoteDelivery"]["captureIssued"]!=true,
-                            "Remote producer delivery identity changed before capture");
-                        captured=Some(crate::remote_protocol::captured(store,id)?);
-                        Ok(Some(json!({"browser":merge_object(&current["browser"],&json!({"remoteDelivery":merge_object(&current["browser"]["remoteDelivery"],&json!({"captureIssued":true}))}))})))
-                    })?;
-                    // A failed or interrupted callback is a durable barrier. It runs outside
-                    // the child transaction so parent adoption cannot invert write locks.
-                    hook(captured.context("Remote capture snapshot missing")?)?;
-                }
-                CaptureBoundary::ParentAttempt => {
-                    crate::browser_attempt::require_child(store,id,cancel)?;
-                    outcome_witness.require(&store.require(id)?,witness,None,cancel)?;
-                    crate::remote_protocol::captured(store,id)?;
-                }
-                CaptureBoundary::Direct => unreachable!(),
+            if let CaptureBoundary::Remote(hook) = capture {
+                let mut captured = None;
+                outcome_witness.update(store,id,witness,cancel,|current| {
+                    let run=current["browser"]["remoteDelivery"]["runId"].as_str().context("Remote producer has no delivery identity")?;
+                    anyhow::ensure!(crate::remote_result::session_id(run)?==id
+                        && current["browser"]["remoteDelivery"]["acknowledged"]!=true
+                        && current["browser"]["remoteDelivery"]["captureIssued"]!=true,
+                        "Remote producer delivery identity changed before capture");
+                    captured=Some(crate::remote_protocol::captured(store,id)?);
+                    Ok(Some(json!({"browser":merge_object(&current["browser"],&json!({"remoteDelivery":merge_object(&current["browser"]["remoteDelivery"],&json!({"captureIssued":true}))}))})))
+                })?;
+                // A failed or interrupted callback is a durable barrier. It runs outside
+                // the child transaction so parent adoption cannot invert write locks.
+                hook(captured.context("Remote capture snapshot missing")?)?;
+            } else {
+                // `ParentAttempt`: `deferred()` excludes `Direct`.
+                crate::browser_attempt::require_child(store,id,cancel)?;
+                outcome_witness.require(&store.require(id)?,witness,None,cancel)?;
+                crate::remote_protocol::captured(store,id)?;
             }
             #[cfg(test)]
             if let Some(crash) = TEST_BEFORE_ATTEMPT_RELEASE.take() {
@@ -5742,22 +5734,6 @@ fn require_retirement_authority(
     );
     Ok(())
 }
-async fn retire_recovered_target(
-    target: &mut OwnedTarget,
-    reservation: &mut RendererReservation,
-    conversation: &str,
-    timeout: Duration,
-) -> Result<()> {
-    mark_recovered_target(
-        target,
-        reservation,
-        conversation,
-        &Uuid::new_v4().to_string(),
-        timeout,
-    )
-    .await?;
-    target.close_observed(timeout).await
-}
 async fn mark_recovered_target(
     target: &OwnedTarget,
     reservation: &mut RendererReservation,
@@ -5779,16 +5755,21 @@ async fn mark_recovered_target(
     Ok(marker.to_owned())
 }
 #[allow(clippy::too_many_arguments)] // Recovery keeps the same durable creator, renderer and target proof.
-async fn retire_recovered_journaled(
+async fn retire_recovered(
     store: &SessionStore,
     id: &str,
     target: &mut OwnedTarget,
     reservation: &mut RendererReservation,
     conversation: &str,
-    journal: &TargetJournal,
-    creator: &Value,
+    authority: Option<(&TargetJournal, &Value)>,
     timeout: Duration,
 ) -> Result<()> {
+    let Some((journal, creator)) = authority else {
+        let marker = Uuid::new_v4().to_string();
+        mark_recovered_target(target, reservation, conversation, &marker, timeout).await?;
+        target.close_observed(timeout).await?;
+        return target.release_retired_lease();
+    };
     let completed = store.require(id)?;
     let commit = journal.commit(creator, &journal.session_commit(creator, &completed)?)?;
     journal.finalise(&commit)?;
@@ -6276,12 +6257,7 @@ async fn recover_existing_inner(
             let accepted=&runtime["acceptedObservation"];
             anyhow::ensure!(observed["lastAssistantMessageId"]==accepted["lastAssistantMessageId"]&&observed["lastAssistantTurnId"]==accepted["lastAssistantTurnId"]&&observed["report"]==accepted["report"]&&observed["text"]==accepted["text"],"Completed answer changed before cleanup");
             anyhow::ensure!(store.stored_for_update(id)?==saved_raw,"Completed recovery metadata changed before cleanup");
-            if let (Some(journal),Some(creator))=(&journal,&creator) {
-                retire_recovered_journaled(store,id,&mut target,&mut reservation,&conversation,journal,creator,limits.command).await?;
-            }else{
-                retire_recovered_target(&mut target,&mut reservation,&conversation,limits.command).await?;
-                target.release_retired_lease()?;
-            }
+            retire_recovered(store,id,&mut target,&mut reservation,&conversation,journal.as_ref().zip(creator.as_ref()),limits.command).await?;
             retire_inputs(store,id,&committed)?;
             store.update(id,|meta| {
                 anyhow::ensure!(meta==&saved_raw,"Completed recovery metadata changed during cleanup");
@@ -6340,12 +6316,7 @@ async fn recover_existing_inner(
         },&json!({"modelSelection":selection["modelSelection"],"thinkingSelection":selection["thinkingSelection"]}),&text,cancel)?;
         // Positive durable capture permits exact quarantine disposal without releasing/replaying
         // the old uncertain submission or deleting its recovery evidence first.
-        if let (Some(journal),Some(creator))=(&journal,&creator) {
-            retire_recovered_journaled(store,id,&mut target,&mut reservation,&conversation,journal,creator,limits.command).await?;
-        }else{
-            retire_recovered_target(&mut target,&mut reservation,&conversation,limits.command).await?;
-            target.release_retired_lease()?;
-        }
+        retire_recovered(store,id,&mut target,&mut reservation,&conversation,journal.as_ref().zip(creator.as_ref()),limits.command).await?;
         retire_inputs(store,id,&committed)?;
         store.update(id,|meta| {witness.require(meta)?;Ok(Some(json!({"recoveryRequired":false,"browser":merge_object(&meta["browser"],&json!({"runtime":merge_object(&meta["browser"]["runtime"],&json!({"targetDispositionPending":false,"targetRetiredAt":timestamp()}))}))})))})?;
         Ok::<_,anyhow::Error>(())
@@ -6436,6 +6407,9 @@ async fn retire_absent_target(
     let result=store.update(id,|meta|{anyhow::ensure!(meta==saved_raw,"Recovery owner changed during absence inspection");Ok(Some(json!({"recoveryRequired":false,"cleanupWarning":null,"browser":merge_object(&meta["browser"],&json!({"runtime":merge_object(&meta["browser"]["runtime"],&json!({"targetDispositionPending":false,"targetRetiredAt":timestamp()}))}))})))})?;
     Ok(result)
 }
+#[cfg(test)]
+#[path = "browser_runner_a1_tests.rs"]
+mod a1_tests;
 #[cfg(test)]
 #[path = "browser_runner_blocker_tests.rs"]
 mod blocker_tests;

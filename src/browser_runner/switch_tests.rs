@@ -317,6 +317,28 @@ async fn a_captured_remote_run_never_takes_the_fresh_tab_retry() {
     assert!(state["retry"].is_null(), "{state}");
 }
 
+/// A retry attempt that returns without capturing an answer.
+fn answerless(store: &SessionStore, id: &str) -> Result<Value> {
+    store.require(id)
+}
+
+#[tokio::test]
+async fn a_fresh_tab_retry_that_returns_is_adopted_rather_than_reported_failed() {
+    let run = consult(
+        json!({}),
+        vec![Box::new(not_sent), Box::new(answerless), Box::new(never)],
+        None,
+    )
+    .await;
+    assert_eq!(run.left, 1, "a third attempt started");
+    // The retry ran to its end, so the failure comes from adopting its missing answer.
+    assert!(!run.error.contains("also failed"), "{}", run.error);
+    assert!(!run.error.contains("did not start"), "{}", run.error);
+    let state = run.consultation();
+    assert!(!state["retry"].is_null(), "{state}");
+    assert_eq!(run.store.require(&run.id).unwrap()["status"], "error");
+}
+
 fn captured_alternate(provider: &'static str, answer: &'static str) -> ScriptedAttempt {
     Box::new(move |store: &SessionStore, id: &str| {
         let req = request(store, id)?;

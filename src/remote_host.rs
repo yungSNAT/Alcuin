@@ -570,9 +570,7 @@ async fn route(
     if artifact_route {
         return Ok(artifact_response(&state, &gone, &artifact_parts[2], &artifact_parts[4]).await);
     }
-    if method != Method::POST || path != "/runs" {
-        return Ok(response(404, "application/json", Bytes::new()));
-    }
+    // Only POST /runs remains: the guard above refused every other route.
     // A declared oversized body is refused before it takes a run slot or is read.
     if request
         .headers()
@@ -888,19 +886,11 @@ async fn artifact_response(
         );
         result.headers_mut().insert(
             "X-Oracle-Artifact-Id",
-            hyper::header::HeaderValue::from_str(
-                descriptor["artifactId"]
-                    .as_str()
-                    .context("Missing artifact ID")?,
-            )?,
+            hyper::header::HeaderValue::from_str(artifact_id)?,
         );
         result.headers_mut().insert(
             "X-Oracle-Artifact-Sha256",
-            hyper::header::HeaderValue::from_str(
-                descriptor["sha256"]
-                    .as_str()
-                    .context("Missing artifact digest")?,
-            )?,
+            hyper::header::HeaderValue::from_str(&verified.hash)?,
         );
         Ok((result, verified, sender))
     };
@@ -1036,6 +1026,17 @@ mod tests {
             .json()
             .await
             .unwrap()
+    }
+    async fn wait_for_health(client: &reqwest::Client, url: &str, (active, queued): (u64, u64)) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            let status = health(client, url).await;
+            if status["activeRuns"] == active && status["queuedRuns"] == queued {
+                break;
+            }
+            assert!(tokio::time::Instant::now() < deadline, "{status}");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
     }
     #[tokio::test]
     async fn stalled_headers_return_timeout_without_changing_malformed_request_errors() {
@@ -1664,15 +1665,7 @@ mod tests {
             let mut socket = tokio::net::TcpStream::connect(host.address).await.unwrap();
             socket.write_all(format!("POST /runs HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {TOKEN}\r\nContent-Length: 100\r\n\r\n{{",host.address).as_bytes()).await.unwrap();
             sockets.push(socket);
-            let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-            loop {
-                let status = health(&client, &url).await;
-                if status["activeRuns"] == expected.0 && status["queuedRuns"] == expected.1 {
-                    break;
-                }
-                assert!(tokio::time::Instant::now() < deadline, "{status}");
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
+            wait_for_health(&client, &url, expected).await;
         }
         let refused = client
             .post(format!("{url}/runs"))
@@ -1685,15 +1678,7 @@ mod tests {
         assert_eq!(refused.headers()["retry-after"], "60");
         assert_eq!(calls.load(Ordering::SeqCst), 0);
         drop(sockets);
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-        loop {
-            let status = health(&client, &url).await;
-            if status["activeRuns"] == 0 && status["queuedRuns"] == 0 {
-                break;
-            }
-            assert!(tokio::time::Instant::now() < deadline, "{status}");
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
+        wait_for_health(&client, &url, (0, 0)).await;
         assert_eq!(calls.load(Ordering::SeqCst), 0);
         host.shutdown().await.unwrap();
     }

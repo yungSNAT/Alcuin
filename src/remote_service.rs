@@ -327,13 +327,8 @@ pub async fn serve(
         &sessions, None,
     ))
     .await;
-    match (stopped, shutdown) {
-        (Err(error), Err(cleanup)) => {
-            Err(error.context(format!("Service shutdown also failed: {cleanup:#}")))
-        }
-        (Err(error), _) | (_, Err(error)) => Err(error),
-        (Ok(()), Ok(())) => Ok(()),
-    }
+    crate::session_attach::with_cleanup(stopped, shutdown, None, "Service shutdown also failed")
+        .map(|_| ())
 }
 
 #[cfg(test)]
@@ -388,6 +383,35 @@ mod tests {
             bootstrap(&browser, &Environment::new(), home.path(), &cancelled)
                 .await
                 .is_err()
+        );
+    }
+    #[test]
+    fn a_refused_default_profile_needs_an_explicit_service_profile() {
+        let env = Environment::from_iter([
+            ("HOME".into(), "PUBLIC-home".into()),
+            ("USERPROFILE".into(), "PUBLIC-home".into()),
+            (crate::config::REFUSE_DEFAULT_PROFILE_ENV.into(), "1".into()),
+        ]);
+        let error =
+            browser_config(&json!({}), &json!({}), &env, Path::new("PUBLIC-cwd")).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("refuses the default signed-in browser profile"),
+            "{error:#}"
+        );
+        let browser = browser_config(
+            &json!({}),
+            &json!({"manualLoginProfileDir":"PUBLIC-profile"}),
+            &env,
+            Path::new("PUBLIC-cwd"),
+        )
+        .unwrap();
+        assert!(
+            browser["manualLoginProfileDir"]
+                .as_str()
+                .is_some_and(|dir| dir.ends_with("PUBLIC-profile")),
+            "{browser}"
         );
     }
     #[test]

@@ -290,13 +290,13 @@ fn materialise_fallback_with(
         Ok(json!({"prompt":plan.composer_text,"attachments":attachments}))
     })();
     let cleanup = plan.cleanup();
-    payload["fallbackSubmission"] = match (serialized, cleanup) {
-        (Ok(value), Ok(())) => value,
-        (Err(error), Err(cleanup)) => {
-            return Err(error.context(format!("Fallback cleanup also failed: {cleanup:#}")));
-        }
-        (Err(error), _) | (_, Err(error)) => return Err(error),
-    };
+    payload["fallbackSubmission"] = crate::session_attach::with_cleanup(
+        serialized,
+        cleanup,
+        None,
+        "Fallback cleanup also failed",
+    )?
+    .0;
     Ok(())
 }
 struct Receiver {
@@ -560,17 +560,14 @@ pub async fn execute(
         }
         Ok(Some((patch.clone(), Some(patch))))
     });
-    match (result, committed) {
-        (Err(error), Err(persistence)) => Err(error.context(format!(
-            "Receiver finalisation also failed: {persistence:#}"
-        ))),
-        (Err(error), Ok(_)) => Err(error),
-        (Ok(_), Err(error)) => Err(error),
-        (Ok(_), Ok(metadata)) => {
-            crate::notify::completed(&metadata, &store.log(id).unwrap_or_default()).await;
-            Ok(metadata)
-        }
-    }
+    let (_, metadata) = crate::session_attach::with_cleanup(
+        result,
+        committed,
+        None,
+        "Receiver finalisation also failed",
+    )?;
+    crate::notify::completed(&metadata, &store.log(id).unwrap_or_default()).await;
+    Ok(metadata)
 }
 
 pub async fn recover(

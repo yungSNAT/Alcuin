@@ -1517,9 +1517,7 @@ mod tests {
                 seen.lock().unwrap().push(command.clone());
                 let result = reply(&command);
                 let reply = json!({"id":command["id"],"result":result}).to_string();
-                if peer.send(Message::Text(reply.into())).await.is_err() {
-                    break;
-                }
+                let _ = peer.send(Message::Text(reply.into())).await;
             }
         });
         (cdp, commands, task)
