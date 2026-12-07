@@ -5117,7 +5117,7 @@ mod tests {
         }
         home.join(root)
     }
-    #[cfg(unix)]
+    #[cfg(target_os = "macos")]
     fn wait_ready(browser: &mut std::process::Child) {
         use std::io::BufRead;
         let mut ready = String::new();
