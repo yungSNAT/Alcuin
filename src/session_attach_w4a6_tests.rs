@@ -215,11 +215,13 @@ async fn a_refused_preserved_ownership_notice_is_returned() {
 }
 
 /// Accepts every write and runs `hook` on each flush with all bytes written so far.
+#[cfg(unix)]
 struct FlushHook<F> {
     bytes: Vec<u8>,
     hook: F,
 }
 
+#[cfg(unix)]
 impl<F: FnMut(&[u8])> Write for FlushHook<F> {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
         self.bytes.write(bytes)
@@ -296,8 +298,13 @@ async fn a_requested_cancellation_is_cleared_when_a_terminal_model_preserves_own
     let text = String::from_utf8(std::mem::take(&mut output.bytes)).unwrap();
     drop(output);
     // Reap the worker even when the hook never fired; a reaped child returns its saved status.
-    let _ = child.kill();
-    child.wait().unwrap();
+    tokio::task::spawn_blocking(move || {
+        let _ = child.kill();
+        child.wait()
+    })
+    .await
+    .unwrap()
+    .unwrap();
     assert_eq!(exit, 130, "{text}");
     assert!(text.contains(PRESERVED), "{text}");
     assert!(

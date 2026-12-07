@@ -13,16 +13,17 @@ async fn deliver_through_fake(exit_code: i32) -> (std::process::Output, Option<S
     let directory = tempfile::tempdir().expect("create the fake notifier directory");
     let recorded = directory.path().join("args");
     let script = directory.path().join("notify-send");
-    std::fs::write(
-        &script,
-        format!(
-            "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\nexit {exit_code}\n",
-            recorded.display()
-        ),
-    )
-    .expect("write the fake notifier");
-    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
-        .expect("make the fake notifier executable");
+    let body = format!(
+        "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\nexit {exit_code}\n",
+        recorded.display()
+    );
+    tokio::task::spawn_blocking(move || {
+        std::fs::write(&script, body).expect("write the fake notifier");
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700))
+            .expect("make the fake notifier executable");
+    })
+    .await
+    .expect("set up the fake notifier");
     let (_, module) = module_path!()
         .split_once("::")
         .expect("the test module is below the crate root");
@@ -39,7 +40,10 @@ async fn deliver_through_fake(exit_code: i32) -> (std::process::Output, Option<S
         .await
         .expect("the isolated test finishes")
         .expect("run the isolated test");
-    (output, std::fs::read_to_string(&recorded).ok())
+    let recorded = tokio::task::spawn_blocking(move || std::fs::read_to_string(recorded).ok())
+        .await
+        .expect("read the recorded arguments");
+    (output, recorded)
 }
 
 #[tokio::test]

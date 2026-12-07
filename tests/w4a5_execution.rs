@@ -5,17 +5,20 @@ use alcuin::{
     providers::{
         ApiTransport, FailureReason, ProviderError, ResponseObserver, ResponseProvider, Route,
     },
+    sessions::SessionStore,
+};
+#[cfg(target_os = "linux")]
+use alcuin::{
     remote_host::{HostOptions, RemoteHost, RunDriver},
     remote_session::{self, Connection},
-    sessions::SessionStore,
 };
 use anyhow::{Result, bail};
 use serde_json::{Value, json};
+use std::{fs, path::PathBuf};
+#[cfg(target_os = "linux")]
 use std::{
-    fs,
     io::{Read, Write},
     net::TcpListener,
-    path::PathBuf,
     sync::{
         Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
@@ -41,12 +44,11 @@ fn completed() -> Value {
     json!({"id":"resp_public","status":"completed","model":MODEL,"output_text":["PUBLIC w4a5 answer"],"reasoning":{"mode":"pro"},"usage":{"input_tokens":17,"output_tokens":23,"total_tokens":40}})
 }
 
-/// Answers `create` with `response` after `wait` of wall-clock work. With `break_evidence`, the
-/// saved provider response becomes a directory once the observer has written it.
+/// Answers `create` with `response` at once. With `break_evidence`, the saved provider response
+/// becomes a directory once the observer has written it.
 struct Fake {
     route: Route,
     response: Value,
-    wait: Duration,
     break_evidence: Option<PathBuf>,
 }
 impl ResponseProvider for Fake {
@@ -54,7 +56,6 @@ impl ResponseProvider for Fake {
         &self.route
     }
     async fn create(&self, _: &Value, _: &CancellationToken) -> Result<Value> {
-        std::thread::sleep(self.wait);
         Ok(self.response.clone())
     }
     async fn retrieve(&self, id: &str, _: &CancellationToken) -> Result<Value> {
@@ -79,7 +80,6 @@ impl ResponseProvider for Fake {
 fn fixture(
     response: Value,
     extra: Value,
-    wait: Duration,
 ) -> (
     tempfile::TempDir,
     SessionStore,
@@ -102,7 +102,6 @@ fn fixture(
     let provider = Fake {
         route,
         response,
-        wait,
         break_evidence: None,
     };
     (home, store, id, identity, provider)
@@ -128,8 +127,8 @@ async fn polling_stops_once_the_overall_timeout_has_elapsed() {
     ] {
         let (_home, store, id, identity, provider) = fixture(
             json!({"id":"resp_public","status":status}),
-            json!({"background":background,"store":true,"timeoutSeconds":0.001}),
-            Duration::from_millis(20),
+            // A nanosecond deadline has passed by the first poll, yet the ready create still dispatches.
+            json!({"background":background,"store":true,"timeoutSeconds":1e-9}),
         );
         let error =
             execution::execute(&store, &id, &provider, &identity, &CancellationToken::new())
@@ -152,8 +151,7 @@ async fn polling_stops_once_the_overall_timeout_has_elapsed() {
 async fn an_unwritable_provider_response_stops_the_run_without_an_answer() {
     // Before the response is saved, then once it is saved and polling saves it again.
     for broken_before_send in [true, false] {
-        let (_home, store, id, identity, mut provider) =
-            fixture(completed(), json!({}), Duration::ZERO);
+        let (_home, store, id, identity, mut provider) = fixture(completed(), json!({}));
         let path = evidence(&store, &id);
         if broken_before_send {
             fs::create_dir_all(path.join("PUBLIC-keep")).unwrap();
@@ -174,7 +172,7 @@ async fn an_unwritable_provider_response_stops_the_run_without_an_answer() {
 
 #[tokio::test]
 async fn a_logged_run_whose_model_log_is_unwritable_does_not_complete() {
-    let (_home, store, id, identity, provider) = fixture(completed(), json!({}), Duration::ZERO);
+    let (_home, store, id, identity, provider) = fixture(completed(), json!({}));
     store.append_log(&id, Some(MODEL), "").unwrap();
     let models = store.directory(&id).unwrap().join("models");
     let logs: Vec<_> = fs::read_dir(&models)
@@ -203,6 +201,7 @@ async fn a_logged_run_whose_model_log_is_unwritable_does_not_complete() {
 }
 
 /// Serves one JSON `body` and records the request line.
+#[cfg(target_os = "linux")]
 fn stub(body: String) -> (String, Arc<Mutex<Vec<String>>>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = format!("http://{}/v1", listener.local_addr().unwrap());
@@ -252,6 +251,7 @@ fn stub(body: String) -> (String, Arc<Mutex<Vec<String>>>) {
 }
 
 /// A synthetic home for the compiled worker, keeping its coverage destination.
+#[cfg(target_os = "linux")]
 fn worker_environment(home: &std::path::Path) -> Environment {
     let mut environment = Environment::new();
     for key in ["HOME", "USERPROFILE"] {
@@ -265,6 +265,7 @@ fn worker_environment(home: &std::path::Path) -> Environment {
 }
 
 /// Waits for the detached worker to finish the session.
+#[cfg(target_os = "linux")]
 async fn finished(store: &SessionStore, id: &str) -> Value {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
     loop {
