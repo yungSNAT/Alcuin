@@ -1,4 +1,6 @@
-use super::coverage_tests::{browser_request, offline_connection, start_session, wire_file};
+use super::coverage_tests::{
+    browser_request, install_fallback, offline_connection, start_session, wire_file,
+};
 use super::*;
 use crate::browser_prompt::{BundleFormat, BundleScope, PendingBundle};
 use std::fs;
@@ -6,29 +8,6 @@ use std::fs;
 const PNG: &[u8] = &[
     0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 0xff, 0xfe, 0x00, 0x01,
 ];
-
-fn install_fallback(
-    store: &SessionStore,
-    id: &str,
-    pending: PendingBundle,
-    uploads: &[Value],
-) -> StagedUploads {
-    let staged = StagedUploads::capture_remote(store, id, uploads).unwrap();
-    let mut committed = browser_runner::request(store, id).unwrap();
-    committed.fallback = Some(browser_runner::BrowserFallback {
-        composer_text: "PUBLIC-fallback-prompt".into(),
-        pending_bundle: Some(pending),
-        text_sources: vec![],
-        raw_source: None,
-        remote_source: Some(staged.clone()),
-    });
-    crate::storage::atomic_json(
-        &store.directory(id).unwrap().join("browser-request.json"),
-        &committed,
-    )
-    .unwrap();
-    staged
-}
 
 fn persisted_text(root: &Path) -> String {
     let mut text = String::new();

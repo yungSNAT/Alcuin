@@ -1,6 +1,7 @@
 //! Fresh, bounded ordinary Chrome extraction. Batches stay in the native worker.
 use crate::{
-    browser_cookie_crypto::CookieKey, browser_cookie_sources::CookieSource, config::Environment,
+    browser_cookie_crypto::CookieKey, browser_cookie_extract::check,
+    browser_cookie_sources::CookieSource, config::Environment,
 };
 use anyhow::{Context, Result, ensure};
 use serde_json::Value;
@@ -12,14 +13,6 @@ use std::{
 use tokio_util::sync::CancellationToken;
 use zeroize::Zeroizing;
 
-fn check(deadline: Instant, cancel: &CancellationToken) -> Result<()> {
-    ensure!(!cancel.is_cancelled(), "Chrome cookie extraction cancelled");
-    ensure!(
-        Instant::now() < deadline,
-        "Chrome cookie extraction deadline reached"
-    );
-    Ok(())
-}
 async fn blocking<T: Send + 'static>(
     deadline: Instant,
     cancel: &CancellationToken,

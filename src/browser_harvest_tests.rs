@@ -1,7 +1,7 @@
 use super::*;
 use std::cell::Cell;
 
-fn setup() -> (tempfile::TempDir, SessionStore, String) {
+pub(super) fn setup() -> (tempfile::TempDir, SessionStore, String) {
     let home = tempfile::tempdir().unwrap();
     let store = SessionStore::new(home.path());
     let meta = store
@@ -14,10 +14,10 @@ fn setup() -> (tempfile::TempDir, SessionStore, String) {
     let id = meta["id"].as_str().unwrap().to_owned();
     (home, store, id)
 }
-fn observed() -> Value {
+pub(super) fn observed() -> Value {
     json!({"targetId":"PUBLIC-target","url":"https://chatgpt.com/c/public-a","lastAssistantText":"abc","state":"completed","stopExists":false,"sendExists":true,"assistantCount":1})
 }
-fn saved(store: &SessionStore, id: &str, browser: Value, artifacts: Value) {
+pub(super) fn saved(store: &SessionStore, id: &str, browser: Value, artifacts: Value) {
     store
         .update(id, |_| {
             Ok(Some(json!({"browser":browser,"artifacts":artifacts})))

@@ -62,7 +62,7 @@ In Codex, `codex mcp add alcuin --env ORACLE_ENGINE=browser -- alcuin-mcp` adds 
 
 For Codex or Claude Code on the machine that runs the browser, `alcuin bridge codex-config --local-browser` and `alcuin bridge claude-config --local-browser` print a server entry that uses the browser profile you sign in to under [Use](#use). Without `--local-browser` they print entries for the remote browser bridge: the Codex entry points at an `alcuin serve` host, and the Claude Code entry uses a remote host only when your config or `ORACLE_REMOTE_HOST` names one, otherwise a separate `~/.oracle-local` home and browser profile.
 
-Browser runs need a Chromium-based browser. Alcuin looks for Chrome and Edge on Windows, and for Chrome, Chromium, Brave and Edge on Linux; to use another, such as Brave on Windows, set `CHROME_PATH` to its executable.
+Browser runs need a Chromium-based browser; see [Troubleshooting](docs/troubleshooting.md#no-browser-found) for browser discovery and `CHROME_PATH`.
 
 To build from source instead, with Rust 1.99 or later:
 
@@ -144,12 +144,6 @@ Alcuin suits you if you want a model from another vendor to answer about a fixed
 - **The Gemini API, Claude or an Intel Mac:** the tool Alcuin is ported from, named above.
 
 ## Development
-
-```bash
-cargo fmt --check
-cargo clippy --all-targets --locked -- -D warnings
-cargo test --locked -- --test-threads=1
-```
 
 [CONTRIBUTING.md](CONTRIBUTING.md) lists the checks a pull request must pass.
 

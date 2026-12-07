@@ -58,23 +58,7 @@ fn existing_conversation_recovery_requires_a_matching_witness_after_binding_inte
         submission_intent: None,
         submission_witness: None,
     };
-    let intent = SubmissionIntent {
-        witness_id: "PUBLIC-witness".into(),
-        dispatch_guard_id: "PUBLIC-dispatch".into(),
-        prompt_sha256: sha256(PROMPT.as_bytes()),
-        web_search: false,
-    };
-    let witness = SubmissionWitness {
-        version: 1,
-        owner: owner.clone(),
-        witness_id: intent.witness_id.clone(),
-        dispatch_guard_id: intent.dispatch_guard_id.clone(),
-        message_id: MESSAGE_ID.into(),
-        prompt_sha256: intent.prompt_sha256.clone(),
-        source: "chatgpt-fetch-v1".into(),
-        request_path: "/backend-api/f/conversation".into(),
-        history_disabled: true,
-    };
+    let (intent, witness) = super::coverage_tests::submission_fixture(&owner, PROMPT, MESSAGE_ID);
     let mut receipt = CommitReceipt {
         owner,
         version: 1,

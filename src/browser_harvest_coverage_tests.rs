@@ -1,30 +1,5 @@
+use super::tests::{observed, saved, setup};
 use super::*;
-
-fn setup() -> (tempfile::TempDir, SessionStore, String) {
-    let home = tempfile::tempdir().unwrap();
-    let store = SessionStore::new(home.path());
-    let meta = store
-        .create(
-            json!({"prompt":"PUBLIC coverage harvest","model":"gpt-6-astra"}),
-            home.path(),
-            None,
-        )
-        .unwrap();
-    let id = meta["id"].as_str().unwrap().to_owned();
-    (home, store, id)
-}
-
-fn saved(store: &SessionStore, id: &str, browser: Value, artifacts: Value) {
-    store
-        .update(id, |_| {
-            Ok(Some(json!({"browser":browser,"artifacts":artifacts})))
-        })
-        .unwrap();
-}
-
-fn observed() -> Value {
-    json!({"targetId":"PUBLIC-target","url":"https://chatgpt.com/c/public-a","lastAssistantText":"abc","state":"completed","stopExists":false,"sendExists":true,"assistantCount":1})
-}
 
 #[test]
 fn required_urls_without_conversation_ids_are_reported_unverified() {

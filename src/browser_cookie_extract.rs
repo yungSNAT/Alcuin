@@ -20,13 +20,55 @@ use zeroize::Zeroizing;
 
 const MAX_DATABASE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 const MAX_ROWS: usize = 4096;
-fn check(deadline: Instant, cancel: &CancellationToken) -> Result<()> {
+pub(crate) fn check(deadline: Instant, cancel: &CancellationToken) -> Result<()> {
     ensure!(!cancel.is_cancelled(), "Chrome cookie extraction cancelled");
     ensure!(
         Instant::now() < deadline,
         "Chrome cookie extraction deadline reached"
     );
     Ok(())
+}
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn write_test_cookie_db(
+    path: &Path,
+    version: &str,
+    cookie_value: &str,
+    expires_utc: i64,
+) {
+    let db = rusqlite::Connection::open(path).unwrap();
+    db.execute_batch(&format!(
+        r"
+        CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+        INSERT INTO meta VALUES ('version', '{version}'), ('last_compatible_version', '{version}');
+
+        CREATE TABLE cookies (
+            creation_utc INTEGER NOT NULL DEFAULT 0,
+            host_key TEXT NOT NULL,
+            top_frame_site_key TEXT NOT NULL DEFAULT '',
+            name TEXT NOT NULL,
+            value TEXT NOT NULL,
+            encrypted_value BLOB NOT NULL DEFAULT X'',
+            path TEXT NOT NULL,
+            expires_utc INTEGER NOT NULL,
+            is_secure INTEGER NOT NULL DEFAULT 1,
+            is_httponly INTEGER NOT NULL DEFAULT 1,
+            last_access_utc INTEGER NOT NULL DEFAULT 0,
+            has_expires INTEGER NOT NULL DEFAULT 1,
+            is_persistent INTEGER NOT NULL DEFAULT 1,
+            priority INTEGER NOT NULL DEFAULT 1,
+            samesite INTEGER NOT NULL DEFAULT -1,
+            source_scheme INTEGER NOT NULL DEFAULT 2,
+            source_port INTEGER NOT NULL DEFAULT 443,
+            last_update_utc INTEGER NOT NULL DEFAULT 0,
+            source_type INTEGER NOT NULL DEFAULT 0,
+            has_cross_site_ancestor INTEGER NOT NULL DEFAULT 0
+        );
+        INSERT INTO cookies (host_key, name, value, path, expires_utc)
+        VALUES ('.chatgpt.com', '__Secure-next-auth.session-token',
+                '{cookie_value}', '/', {expires_utc});
+        ",
+    ))
+    .unwrap();
 }
 struct SnapshotFile {
     name: OsString,

@@ -1,20 +1,10 @@
 //! Additional coverage for the native remote host: legacy admission, result route edges,
 //! receive timeouts on acknowledgements, chunked bodies and small helpers.
 
-use super::*;
+use super::{test_client as client, test_lines as lines, *};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 const TOKEN: &str = "PUBLIC coverage token";
-
-fn client() -> reqwest::Client {
-    reqwest::Client::builder()
-        .no_proxy()
-        .redirect(reqwest::redirect::Policy::none())
-        .retry(reqwest::retry::never())
-        .timeout(Duration::from_secs(5))
-        .build()
-        .unwrap()
-}
 
 /// A driver that waits for `gate` when the payload asks for it and captures early on request.
 fn driver(gate: Arc<tokio::sync::Notify>) -> RunDriver {
@@ -78,19 +68,7 @@ async fn start_host(
 }
 
 async fn post(client: &reqwest::Client, url: &str, body: Value) -> reqwest::Response {
-    client
-        .post(format!("{url}/runs"))
-        .bearer_auth(TOKEN)
-        .json(&body)
-        .send()
-        .await
-        .unwrap()
-}
-
-fn lines(body: &str) -> Vec<Value> {
-    body.lines()
-        .map(|line| serde_json::from_str(line).unwrap())
-        .collect()
+    test_post_run(client, url, TOKEN, body).await
 }
 
 fn run_id(rows: &[Value]) -> String {

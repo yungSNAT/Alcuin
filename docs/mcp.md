@@ -59,6 +59,6 @@ Without `--local-browser`, the same commands print entries for the remote browse
 
 ## Browser
 
-Alcuin looks for Chrome and Edge on Windows, and for Chrome, Chromium, Brave and Edge on Linux. To use another Chromium-based browser, such as Brave on Windows, set `CHROME_PATH` to its executable in the entry's `env`; the server passes it on to the runs it starts. `alcuin bridge doctor` shows the browser it found.
+For browser discovery and `CHROME_PATH` (set in the entry's `env`; the server passes it on to the runs it starts), see [Troubleshooting](troubleshooting.md#no-browser-found). `alcuin bridge doctor` shows the browser it found.
 
 <sub>Checked with the v0.1.0 release on 13 November 2026: the bundle's checksum and attestation, both config commands with and without `--local-browser`, `bridge doctor` with and without `CHROME_PATH`, and the server's `tools/list`. Installing the bundle in Claude Desktop and calling the tools from a client need a signed-in ChatGPT account and were not run. On 15 November 2026 the plugin was installed from a local copy of this repository into an empty Claude Code 2.1.322 configuration, which listed its skill and server; the server connected with the v0.1.0 `alcuin-mcp`. On 16 November 2026 the `codex mcp add` command above wrote that entry into an empty Codex CLI 0.169.0 home, and `codex mcp list` listed it as enabled.</sub>

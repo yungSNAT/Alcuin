@@ -2888,19 +2888,6 @@ mod tests {
             native_start: 1_234_567,
         }
     }
-    fn live_foreign() -> (std::process::Child, ProcessIdentity) {
-        let child = if cfg!(windows) {
-            std::process::Command::new("ping")
-                .args(["-n", "30", "127.0.0.1"])
-                .stdout(std::process::Stdio::null())
-                .spawn()
-        } else {
-            std::process::Command::new("sleep").arg("30").spawn()
-        }
-        .unwrap();
-        let identity = ProcessIdentity::read(child.id()).unwrap().unwrap();
-        (child, identity)
-    }
     fn released(id: &str, owner: &ProcessIdentity, port: u16, target: &str) -> Value {
         json!({"id":id,"waiterId":Uuid::new_v4().to_string(),"pid":owner.pid,"processStartedAtMs":owner.started_at_ms,"processIdentity":owner,"sessionId":"public-reaped","chromeHost":"127.0.0.1","chromePort":port,"chromeTargetId":target,"targetDispositionPending":true,"capacityReleased":true,"promptSubmitted":true,"createdAt":"2000-01-01T00:00:00Z","updatedAt":"2000-01-01T00:00:00Z"})
     }
@@ -2927,7 +2914,7 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         let registry = ProfileRegistry::open(home.path()).unwrap();
         let dead = exited_identity();
-        let (mut child, live) = live_foreign();
+        let (mut child, live) = crate::browser_retirement::tests::live_foreign();
         let absent = released("PUBLIC-absent", &dead, 9301, "PUBLIC-GONE");
         let listed = released("PUBLIC-listed", &dead, 9301, "PUBLIC-PRESENT");
         let live_owner = released("PUBLIC-live", &live, 9301, "PUBLIC-GONE");

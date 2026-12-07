@@ -3,7 +3,7 @@
 use super::*;
 use crate::cdp::fake::{self, Reply};
 
-fn absent_process_identity() -> ProcessIdentity {
+pub(super) fn absent_process_identity() -> ProcessIdentity {
     let mut identity = ProcessIdentity::current().unwrap();
     // This PID is above Linux's maximum; the test does not need to spawn a child.
     identity.pid = 1 << 30;
@@ -24,7 +24,7 @@ fn new_session(store: &SessionStore, cwd: &Path) -> String {
         .to_owned()
 }
 
-fn completed_session(
+pub(super) fn completed_session(
     store: &SessionStore,
     parent: &Path,
     process_identity: ProcessIdentity,
@@ -74,7 +74,10 @@ fn completed_session(
     (owner, creator)
 }
 
-async fn finish_peer(browser: Cdp, peer: tokio::task::JoinHandle<Vec<Value>>) -> Vec<Value> {
+pub(super) async fn finish_peer(
+    browser: Cdp,
+    peer: tokio::task::JoinHandle<Vec<Value>>,
+) -> Vec<Value> {
     let _ = browser
         .disconnect_and_wait(Duration::from_millis(250))
         .await;

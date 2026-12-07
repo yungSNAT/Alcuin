@@ -9,40 +9,12 @@ const PROJECT_URL: &str = "https://chatgpt.com/g/g-p-public/project?tab=sources"
 #[cfg(target_os = "linux")]
 fn plaintext_cookie_config(directory: &Path) -> Value {
     let path = directory.join("Cookies");
-    let db = rusqlite::Connection::open(&path).unwrap();
-    db.execute_batch(
-        r"
-        CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
-        INSERT INTO meta VALUES ('version', '23'), ('last_compatible_version', '23');
-
-        CREATE TABLE cookies (
-            creation_utc INTEGER NOT NULL DEFAULT 0,
-            host_key TEXT NOT NULL,
-            top_frame_site_key TEXT NOT NULL DEFAULT '',
-            name TEXT NOT NULL,
-            value TEXT NOT NULL,
-            encrypted_value BLOB NOT NULL DEFAULT X'',
-            path TEXT NOT NULL,
-            expires_utc INTEGER NOT NULL,
-            is_secure INTEGER NOT NULL DEFAULT 1,
-            is_httponly INTEGER NOT NULL DEFAULT 1,
-            last_access_utc INTEGER NOT NULL DEFAULT 0,
-            has_expires INTEGER NOT NULL DEFAULT 1,
-            is_persistent INTEGER NOT NULL DEFAULT 1,
-            priority INTEGER NOT NULL DEFAULT 1,
-            samesite INTEGER NOT NULL DEFAULT -1,
-            source_scheme INTEGER NOT NULL DEFAULT 2,
-            source_port INTEGER NOT NULL DEFAULT 443,
-            last_update_utc INTEGER NOT NULL DEFAULT 0,
-            source_type INTEGER NOT NULL DEFAULT 0,
-            has_cross_site_ancestor INTEGER NOT NULL DEFAULT 0
-        );
-        INSERT INTO cookies (host_key, name, value, path, expires_utc)
-        VALUES ('.chatgpt.com', '__Secure-next-auth.session-token',
-                'PUBLIC-sources-cookie', '/', 15000000000000000);
-        ",
-    )
-    .unwrap();
+    crate::browser_cookie_extract::write_test_cookie_db(
+        &path,
+        "23",
+        "PUBLIC-sources-cookie",
+        15_000_000_000_000_000,
+    );
     json!({
         "manualLogin": false,
         "cookieSync": true,

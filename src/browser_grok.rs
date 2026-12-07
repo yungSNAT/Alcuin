@@ -114,26 +114,11 @@ impl Intent {
     }
 }
 
-/// JavaScript's `\s`, which `trim` also removes.
-fn js_space(c: char) -> bool {
-    matches!(
-        c,
-        '\t' | '\n' | '\u{b}' | '\u{c}' | '\r' | ' ' | '\u{a0}' | '\u{1680}' | '\u{2000}'
-            ..='\u{200a}'
-                | '\u{2028}'
-                | '\u{2029}'
-                | '\u{202f}'
-                | '\u{205f}'
-                | '\u{3000}'
-                | '\u{feff}'
-    )
-}
-
 /// Trimmed non-blank lines of a Grok user turn, as `lines` in grok-dom.js.
 fn lines(text: &str) -> Vec<String> {
     text.replace("\r\n", "\n")
         .split('\n')
-        .map(|line| line.trim_matches(js_space))
+        .map(|line| line.trim_matches(crate::policy::javascript_whitespace))
         .filter(|line| !line.is_empty())
         .map(str::to_owned)
         .collect()
@@ -148,7 +133,7 @@ fn unmarked(line: &str) -> Option<&str> {
         None if (1..=9).contains(&digits) => line[digits..].strip_prefix(['.', ')'])?,
         None => return None,
     };
-    let body = rest.trim_start_matches(js_space);
+    let body = rest.trim_start_matches(crate::policy::javascript_whitespace);
     (body.len() < rest.len()).then_some(body)
 }
 

@@ -10,6 +10,31 @@ fn owner() -> SubmissionOwner {
     }
 }
 
+pub(super) fn submission_fixture(
+    owner: &SubmissionOwner,
+    prompt: &str,
+    message_id: &str,
+) -> (SubmissionIntent, SubmissionWitness) {
+    let intent = SubmissionIntent {
+        witness_id: "PUBLIC-witness".into(),
+        dispatch_guard_id: "PUBLIC-dispatch".into(),
+        prompt_sha256: sha256(prompt.as_bytes()),
+        web_search: false,
+    };
+    let witness = SubmissionWitness {
+        version: 1,
+        owner: owner.clone(),
+        witness_id: intent.witness_id.clone(),
+        dispatch_guard_id: intent.dispatch_guard_id.clone(),
+        message_id: message_id.into(),
+        prompt_sha256: intent.prompt_sha256.clone(),
+        source: "chatgpt-fetch-v1".into(),
+        request_path: "/backend-api/f/conversation".into(),
+        history_disabled: true,
+    };
+    (intent, witness)
+}
+
 fn landing_probe(prompt: &str) -> Value {
     json!({
         "currentUrl": "https://chatgpt.com/",
@@ -127,23 +152,7 @@ async fn receipt_read_rejects_changed_owner_and_recovery_requires_the_matching_w
 
     let owner = owner();
     let mut before = snapshot(&owner, landing_probe(PROMPT)).unwrap();
-    let intent = SubmissionIntent {
-        witness_id: "PUBLIC-witness".into(),
-        dispatch_guard_id: "PUBLIC-dispatch".into(),
-        prompt_sha256: sha256(PROMPT.as_bytes()),
-        web_search: false,
-    };
-    let witness = SubmissionWitness {
-        version: 1,
-        owner: owner.clone(),
-        witness_id: intent.witness_id.clone(),
-        dispatch_guard_id: intent.dispatch_guard_id.clone(),
-        message_id: MESSAGE_ID.into(),
-        prompt_sha256: intent.prompt_sha256.clone(),
-        source: "chatgpt-fetch-v1".into(),
-        request_path: "/backend-api/f/conversation".into(),
-        history_disabled: true,
-    };
+    let (intent, witness) = submission_fixture(&owner, PROMPT, MESSAGE_ID);
     let expected_arg = json!({
         "owner": owner, "ids": [], "prompt": PROMPT, "intent": intent, "saved": null
     });

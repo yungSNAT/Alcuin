@@ -70,18 +70,24 @@ pub(crate) async fn activate(
         }
         tokio::select! {biased;_=cancel.cancelled()=>anyhow::bail!("Research selection cancelled"),_=tokio::time::sleep(Duration::from_millis(100))=>{}}
     }}.await;
+    async fn clean_selection(
+        reservation: &crate::browser_renderer::RendererReservation,
+        cfg: &Value,
+    ) -> Result<Value> {
+        reservation
+            .page()
+            .evaluate_with_arguments(
+                &crate::browser_search::expression(CLEAN, false),
+                &json!([cfg]),
+                Duration::from_secs(1),
+                &CancellationToken::new(),
+            )
+            .await
+    }
     let point = match selection {
         Ok(point) => point,
         Err(error) => {
-            let _ = reservation
-                .page()
-                .evaluate_with_arguments(
-                    &crate::browser_search::expression(CLEAN, false),
-                    &json!([cfg]),
-                    Duration::from_secs(1),
-                    &CancellationToken::new(),
-                )
-                .await;
+            let _ = clean_selection(reservation, &cfg).await;
             reservation.mark_input_uncertain();
             let _ = reservation
                 .quarantine(crate::browser_renderer::CONTROL_ACK_TIMEOUT)
@@ -98,15 +104,7 @@ pub(crate) async fn activate(
         ensure!(!cancel.is_cancelled(),"Research selection cancelled during input delivery");
         Ok::<_,anyhow::Error>(())
     }.await;
-    let clean = reservation
-        .page()
-        .evaluate_with_arguments(
-            &crate::browser_search::expression(CLEAN, false),
-            &json!([cfg]),
-            Duration::from_secs(1),
-            &CancellationToken::new(),
-        )
-        .await;
+    let clean = clean_selection(reservation, &cfg).await;
     if delivered.is_err()
         || !clean.as_ref().is_ok_and(|read| {
             read["cleaned"] == true

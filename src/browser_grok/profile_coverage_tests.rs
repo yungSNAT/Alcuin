@@ -23,7 +23,13 @@ fn child_config_rejects_a_profile_file_and_accepts_distinct_directories() {
     }
 
     fs::write(&grok, "PUBLIC-profile-placeholder").unwrap();
-    let error = child_config(&parent, &environment, root.path()).unwrap_err();
+    let error = child_config_for(
+        crate::browser_attempt::Provider::Grok,
+        &parent,
+        &environment,
+        root.path(),
+    )
+    .unwrap_err();
     assert_eq!(
         error.to_string(),
         "Browser profile ancestor is not a directory"
@@ -35,7 +41,13 @@ fn child_config_rejects_a_profile_file_and_accepts_distinct_directories() {
 
     fs::remove_file(&grok).unwrap();
     fs::create_dir(&grok).unwrap();
-    let config = child_config(&parent, &environment, root.path()).unwrap();
+    let config = child_config_for(
+        crate::browser_attempt::Provider::Grok,
+        &parent,
+        &environment,
+        root.path(),
+    )
+    .unwrap();
     assert_eq!(
         config["manualLoginProfileDir"],
         json!(crate::native_fs::canonical_wire_path(&grok).unwrap())

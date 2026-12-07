@@ -1209,15 +1209,19 @@ pub(crate) async fn recover(
 }
 
 #[cfg(test)]
+fn recovery_store(
+    (root, manifest): (tempfile::TempDir, Value),
+) -> (tempfile::TempDir, SessionStore, Value) {
+    let home = std::path::Path::new(manifest["home"].as_str().unwrap());
+    (root, SessionStore::new(home.join(".oracle")), manifest)
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
     fn fixture() -> (tempfile::TempDir, SessionStore, Value) {
-        let (root, manifest) = crate::browser_runner::tests::dead_provider_attempt();
-        let store = SessionStore::new(
-            std::path::Path::new(manifest["home"].as_str().unwrap()).join(".oracle"),
-        );
-        (root, store, manifest)
+        recovery_store(crate::browser_runner::tests::dead_provider_attempt())
     }
     #[test]
     fn unsent_child_keeps_its_own_error_and_recovery_takes_no_ownership() {
@@ -1259,14 +1263,11 @@ mod tests {
             "remote-partial-result",
             "selected",
         ] {
-            let (_root, manifest) = if kind == "selected" {
+            let (_root, store, manifest) = recovery_store(if kind == "selected" {
                 crate::browser_runner::tests::selected_parent_attempt()
             } else {
                 crate::browser_runner::tests::remote_parent_attempt(kind)
-            };
-            let store = SessionStore::new(
-                std::path::Path::new(manifest["home"].as_str().unwrap()).join(".oracle"),
-            );
+            });
             let parent = manifest["parentId"].as_str().unwrap();
             let child = manifest["childId"].as_str().unwrap();
             if kind == "remote-partial" {
@@ -1336,10 +1337,8 @@ mod tests {
         #[cfg(not(unix))]
         let kinds = ["directory"].as_slice();
         for kind in kinds {
-            let (_root, manifest) =
-                crate::browser_runner::tests::remote_parent_attempt("remote-result");
-            let store = SessionStore::new(
-                std::path::Path::new(manifest["home"].as_str().unwrap()).join(".oracle"),
+            let (_root, store, manifest) = recovery_store(
+                crate::browser_runner::tests::remote_parent_attempt("remote-result"),
             );
             let parent = manifest["parentId"].as_str().unwrap();
             let child = manifest["childId"].as_str().unwrap();
@@ -1377,10 +1376,8 @@ mod tests {
     }
     #[tokio::test]
     async fn remote_callback_reservation_cannot_roll_back_while_publication_is_active() {
-        let (_root, manifest) =
-            crate::browser_runner::tests::remote_parent_attempt("remote-selected");
-        let store = SessionStore::new(
-            std::path::Path::new(manifest["home"].as_str().unwrap()).join(".oracle"),
+        let (_root, store, manifest) = recovery_store(
+            crate::browser_runner::tests::remote_parent_attempt("remote-selected"),
         );
         let parent = manifest["parentId"].as_str().unwrap();
         let child = manifest["childId"].as_str().unwrap();
@@ -1427,10 +1424,8 @@ mod tests {
     }
     #[tokio::test]
     async fn remote_delivery_and_callback_mutations_revoke_original_observer_authority() {
-        let (_root, manifest) =
-            crate::browser_runner::tests::remote_parent_attempt("remote-capture");
-        let store = SessionStore::new(
-            std::path::Path::new(manifest["home"].as_str().unwrap()).join(".oracle"),
+        let (_root, store, manifest) = recovery_store(
+            crate::browser_runner::tests::remote_parent_attempt("remote-capture"),
         );
         let parent = manifest["parentId"].as_str().unwrap();
         let cancel = CancellationToken::new();
@@ -1642,9 +1637,7 @@ mod tests {
                 } else {
                     crate::browser_runner::tests::selected_parent_attempt()
                 };
-                let store = SessionStore::new(
-                    std::path::Path::new(manifest["home"].as_str().unwrap()).join(".oracle"),
-                );
+                let (_root, store, manifest) = recovery_store((_root, manifest));
                 let parent = manifest["parentId"].as_str().unwrap();
                 let child = manifest["childId"].as_str().unwrap();
                 let before = store.stored_for_update(child).unwrap();
@@ -1736,9 +1729,7 @@ mod tests {
                 } else {
                     crate::browser_runner::tests::selected_parent_attempt()
                 };
-                let store = SessionStore::new(
-                    std::path::Path::new(manifest["home"].as_str().unwrap()).join(".oracle"),
-                );
+                let (_root, store, manifest) = recovery_store((_root, manifest));
                 let parent = manifest["parentId"].as_str().unwrap();
                 let child = manifest["childId"].as_str().unwrap();
                 let cancel = CancellationToken::new();
