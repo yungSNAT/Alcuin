@@ -916,21 +916,66 @@ async fn artifact_response(
     }
 }
 #[cfg(test)]
+fn test_client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .retry(reqwest::retry::never())
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap()
+}
+#[cfg(test)]
+async fn test_start_host(
+    token: &str,
+    driver: RunDriver,
+) -> (tempfile::TempDir, SessionStore, RemoteHost) {
+    let home = tempfile::tempdir().unwrap();
+    let store = SessionStore::new(home.path().join(".oracle"));
+    let host = RemoteHost::start(
+        store.clone(),
+        HostOptions {
+            address: "127.0.0.1:0".parse().unwrap(),
+            token: token.into(),
+            max_concurrent_runs: Some(1),
+            max_queued_runs: Some(1),
+            max_browser_tabs: 1,
+        },
+        driver,
+    )
+    .await
+    .unwrap();
+    (home, store, host)
+}
+#[cfg(test)]
+async fn test_post_run(
+    client: &reqwest::Client,
+    url: &str,
+    token: &str,
+    body: Value,
+) -> reqwest::Response {
+    client
+        .post(format!("{url}/runs"))
+        .bearer_auth(token)
+        .json(&body)
+        .send()
+        .await
+        .unwrap()
+}
+#[cfg(test)]
+fn test_lines(body: &str) -> Vec<Value> {
+    body.lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect()
+}
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::artifacts;
     use std::sync::atomic::AtomicUsize;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     const TOKEN: &str = "PUBLIC fixture token";
-    fn client() -> reqwest::Client {
-        reqwest::Client::builder()
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
-            .retry(reqwest::retry::never())
-            .timeout(Duration::from_secs(5))
-            .build()
-            .unwrap()
-    }
+    use super::{test_client as client, test_lines as lines};
     async fn fixture(
         partial: bool,
     ) -> (
@@ -1759,22 +1804,7 @@ mod tests {
         );
     }
     async fn start(driver: RunDriver) -> (tempfile::TempDir, SessionStore, RemoteHost) {
-        let home = tempfile::tempdir().unwrap();
-        let store = SessionStore::new(home.path().join(".oracle"));
-        let host = RemoteHost::start(
-            store.clone(),
-            HostOptions {
-                address: "127.0.0.1:0".parse().unwrap(),
-                token: TOKEN.into(),
-                max_concurrent_runs: Some(1),
-                max_queued_runs: Some(1),
-                max_browser_tabs: 1,
-            },
-            driver,
-        )
-        .await
-        .unwrap();
-        (home, store, host)
+        test_start_host(TOKEN, driver).await
     }
     /// A run with one optional owned artifact; the first call waits for `gate`.
     fn gated(gate: Arc<tokio::sync::Notify>, artifact: bool) -> RunDriver {
@@ -1812,18 +1842,7 @@ mod tests {
         })
     }
     async fn post(client: &reqwest::Client, url: &str, body: Value) -> reqwest::Response {
-        client
-            .post(format!("{url}/runs"))
-            .bearer_auth(TOKEN)
-            .json(&body)
-            .send()
-            .await
-            .unwrap()
-    }
-    fn lines(body: &str) -> Vec<Value> {
-        body.lines()
-            .map(|line| serde_json::from_str(line).unwrap())
-            .collect()
+        test_post_run(client, url, TOKEN, body).await
     }
     #[tokio::test]
     async fn model_refusals_keep_the_policy_reason_and_malformed_bodies_stay_invalid() {

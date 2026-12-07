@@ -72,17 +72,7 @@ pub(crate) fn endpoint(value: &Value) -> Result<Value> {
         .rsplit_once(':')
         .context("Remote Chrome requires host:port")?;
     let segment = segment.trim();
-    let digits = segment
-        .strip_prefix('+')
-        .unwrap_or(segment)
-        .bytes()
-        .take_while(u8::is_ascii_digit)
-        .map(char::from)
-        .collect::<String>();
-    let port = digits
-        .parse::<u16>()
-        .ok()
-        .filter(|port| *port > 0)
+    let port = crate::bridge::parse_port(segment)
         .context("Remote Chrome requires a port between 1 and 65535")?;
     ensure!(
         !hostname.starts_with('[') || segment.bytes().all(|byte| byte.is_ascii_digit()),

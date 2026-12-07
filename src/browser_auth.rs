@@ -536,16 +536,6 @@ fn load_timeout(env: &Environment) -> Duration {
         .unwrap_or(5_000);
     Duration::from_millis(milliseconds)
 }
-/// `read_ordinary_logged` without progress lines.
-#[cfg(test)]
-pub(crate) async fn read_ordinary(
-    config: &Value,
-    env: &Environment,
-    cwd: &Path,
-    cancel: &CancellationToken,
-) -> Result<CookieBootstrap> {
-    read_ordinary_logged(config, env, cwd, cancel, &|_| {}).await
-}
 /// One fresh per-run read, logging the reference retry line. The batch stays in this worker
 /// and is never saved or forwarded.
 pub(crate) async fn read_ordinary_logged(
@@ -685,6 +675,7 @@ pub(crate) fn decode_start_gate(
 
 #[cfg(test)]
 mod tests {
+    fn discard_log(_: &str) {}
     use super::*;
     #[test]
     fn malformed_copy_selection_never_falls_back_to_another_cookie_account() {
@@ -734,9 +725,15 @@ mod tests {
         let (source, env) = crate::browser_cookie_loader::synthetic_source(home.path());
         let original = std::fs::read(&source).unwrap();
         let config = json!({"cookieSync":true,"manualLogin":false,"chromeCookiePath":source,"cookieNames":["PUBLIC-session"]});
-        let batch = read_ordinary(&config, &env, home.path(), &CancellationToken::new())
-            .await
-            .unwrap();
+        let batch = read_ordinary_logged(
+            &config,
+            &env,
+            home.path(),
+            &CancellationToken::new(),
+            &discard_log,
+        )
+        .await
+        .unwrap();
         assert_eq!(batch.source, "chrome-profile");
         assert_eq!(batch.cookies.len(), 1);
         assert_eq!(batch.cookies[0].value, "PUBLIC-cookie-value");
@@ -819,9 +816,15 @@ mod tests {
             })
         };
         let started = std::time::Instant::now();
-        let batch = read_ordinary(&config, &env, home.path(), &CancellationToken::new())
-            .await
-            .unwrap();
+        let batch = read_ordinary_logged(
+            &config,
+            &env,
+            home.path(),
+            &CancellationToken::new(),
+            &discard_log,
+        )
+        .await
+        .unwrap();
         creator.await.unwrap();
         assert!(started.elapsed() >= Duration::from_millis(2_000));
         assert_eq!(batch.cookies.len(), 1);
@@ -833,7 +836,7 @@ mod tests {
             trigger.cancel();
         });
         let started = std::time::Instant::now();
-        let error = read_ordinary(&missing, &env, home.path(), &cancel)
+        let error = read_ordinary_logged(&missing, &env, home.path(), &cancel, &discard_log)
             .await
             .unwrap_err()
             .to_string();
@@ -842,9 +845,15 @@ mod tests {
         let no_wait = json!({"cookieSync":true,"chromeCookiePath":home.path().join("PUBLIC-missing/Cookies")});
         let started = std::time::Instant::now();
         assert!(
-            read_ordinary(&no_wait, &env, home.path(), &CancellationToken::new())
-                .await
-                .is_err()
+            read_ordinary_logged(
+                &no_wait,
+                &env,
+                home.path(),
+                &CancellationToken::new(),
+                &discard_log
+            )
+            .await
+            .is_err()
         );
         assert!(started.elapsed() < Duration::from_secs(5));
     }
@@ -873,10 +882,16 @@ mod tests {
             json!({"cookieSync":true,"cookieBootstrapRequired":{"version":1,"kind":"explicit-cookies","source":"inline-arg"}}),
         ] {
             assert!(!ordinary_sync(&config), "{config}");
-            let error = read_ordinary(&config, &env, home.path(), &CancellationToken::new())
-                .await
-                .unwrap_err()
-                .to_string();
+            let error = read_ordinary_logged(
+                &config,
+                &env,
+                home.path(),
+                &CancellationToken::new(),
+                &discard_log,
+            )
+            .await
+            .unwrap_err()
+            .to_string();
             assert!(error.contains("fresh owned local profile"), "{error}");
         }
         // An explicitly selected empty array is an account choice, not a fallback to Chrome.

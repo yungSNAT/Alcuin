@@ -456,15 +456,6 @@ impl Parent {
     /// Grok-direct (`--browser-provider grok`): the first and only attempt is Grok, so no
     /// prompt reaches ChatGPT. It has no retry or provider switch: both require a ChatGPT
     /// first attempt. Only a new text conversation qualifies, as for the fallback switch.
-    #[cfg(test)]
-    pub(crate) fn reserve_first_grok(
-        &mut self,
-        environment: &crate::config::Environment,
-        cancel: &CancellationToken,
-    ) -> Result<Link> {
-        self.reserve_first_alternate(Provider::Grok, environment, cancel)
-    }
-
     pub(crate) fn reserve_first_alternate(
         &mut self,
         provider: Provider,
@@ -495,17 +486,6 @@ impl Parent {
     /// ChatGPT failure whose bounded read-only original-target recovery expired qualifies;
     /// every other failure or request keeps the original error. The failed child stays
     /// inert evidence with its retained target; it is never replayed or reactivated.
-    #[cfg(test)]
-    pub(crate) fn switch_to_grok(
-        &mut self,
-        failed: &Link,
-        error: &anyhow::Error,
-        environment: &crate::config::Environment,
-        cancel: &CancellationToken,
-    ) -> Result<Option<Link>> {
-        self.switch_provider(failed, error, environment, cancel)
-    }
-
     pub(crate) fn switch_provider(
         &mut self,
         failed: &Link,
@@ -1191,7 +1171,8 @@ mod tests {
             ]);
             let cancel = CancellationToken::new();
             let mut coordinator = Parent::begin(&store, &id, &identity, &cancel).unwrap();
-            let reserved = coordinator.reserve_first_grok(&environment, &cancel);
+            let reserved =
+                coordinator.reserve_first_alternate(Provider::Grok, &environment, &cancel);
             if case != "direct" {
                 assert!(reserved.is_err(), "{case}");
                 assert_eq!(store.list(false).unwrap().len(), 1, "{case}");
@@ -1209,7 +1190,7 @@ mod tests {
             assert!(coordinator.reserve_first(&cancel).is_err());
             assert!(
                 coordinator
-                    .reserve_first_grok(&environment, &cancel)
+                    .reserve_first_alternate(Provider::Grok, &environment, &cancel)
                     .is_err()
             );
         }
@@ -1902,7 +1883,7 @@ mod tests {
             let (environment, cancel) = (f.environment.clone(), f.cancel.clone());
             let switched = f
                 .coordinator
-                .switch_to_grok(&first, &error, &environment, &cancel)
+                .switch_provider(&first, &error, &environment, &cancel)
                 .unwrap();
             assert_eq!(switched.is_some(), expected, "{case}");
             let state = store.require(&f.id).unwrap()["browser"]["consultation"].clone();
@@ -1949,7 +1930,7 @@ mod tests {
             );
             assert!(
                 f.coordinator
-                    .switch_to_grok(&first, &typed(), &environment, &cancel)
+                    .switch_provider(&first, &typed(), &environment, &cancel)
                     .unwrap()
                     .is_none(),
                 "{case} switched twice"
@@ -2186,7 +2167,7 @@ mod tests {
             );
             assert!(
                 f.coordinator
-                    .switch_to_grok(&retry, &typed(), &environment, &cancel)
+                    .switch_provider(&retry, &typed(), &environment, &cancel)
                     .unwrap()
                     .is_none(),
                 "{case} switched after a retry"
@@ -2211,7 +2192,7 @@ mod tests {
             let ready = f.store.require(&f.id).unwrap()["browser"]["consultation"]["ready"].clone();
             let grok = f
                 .coordinator
-                .switch_to_grok(&first, &typed(), &environment, &cancel)
+                .switch_provider(&first, &typed(), &environment, &cancel)
                 .unwrap()
                 .unwrap();
             f.store
@@ -2248,7 +2229,7 @@ mod tests {
             assert!(require_child(&f.store, &grok.child_id, &cancel).is_err());
             assert!(
                 f.coordinator
-                    .switch_to_grok(&first, &typed(), &environment, &cancel)
+                    .switch_provider(&first, &typed(), &environment, &cancel)
                     .unwrap()
                     .is_none()
             );
@@ -2265,7 +2246,7 @@ mod tests {
         TEST_FAIL_AFTER_PARENT_RESERVATION.set(true);
         let error = f
             .coordinator
-            .switch_to_grok(&first, &typed(), &environment, &cancel)
+            .switch_provider(&first, &typed(), &environment, &cancel)
             .unwrap_err();
         assert!(
             format!("{error:#}").contains("the ChatGPT attempt is restored"),
@@ -2347,7 +2328,7 @@ mod tests {
                 (f.first.clone(), f.environment.clone(), f.cancel.clone());
             let grok = f
                 .coordinator
-                .switch_to_grok(&first, &typed(), &environment, &cancel)
+                .switch_provider(&first, &typed(), &environment, &cancel)
                 .unwrap()
                 .unwrap();
             if sent {
@@ -2434,7 +2415,7 @@ mod tests {
             let before = f.store.require(&f.id).unwrap();
             assert!(
                 f.coordinator
-                    .switch_to_grok(&first, &typed(), &environment, &cancel)
+                    .switch_provider(&first, &typed(), &environment, &cancel)
                     .unwrap()
                     .is_none()
             );
@@ -2461,7 +2442,7 @@ mod tests {
             let before = f.store.require(&f.id).unwrap();
             assert!(
                 f.coordinator
-                    .switch_to_grok(&first, &typed(), &environment, &cancel)
+                    .switch_provider(&first, &typed(), &environment, &cancel)
                     .unwrap()
                     .is_none(),
                 "{consent}"
@@ -2477,7 +2458,7 @@ mod tests {
             (f.first.clone(), f.environment.clone(), f.cancel.clone());
         let grok = f
             .coordinator
-            .switch_to_grok(&first, &typed(), &environment, &cancel)
+            .switch_provider(&first, &typed(), &environment, &cancel)
             .unwrap()
             .unwrap();
         let mut lifecycle = f.store.require(&f.id).unwrap()["lifecycle"].clone();

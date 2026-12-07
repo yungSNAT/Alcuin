@@ -1,47 +1,11 @@
+use super::test_helpers::{LEGACY_BANNER, RECOVERY_DIAGNOSTIC, dead_worker, fixture, lifecycle};
 use super::*;
 use crate::cdp::fake;
 use std::io;
 
 const TEST_TIMEOUT: Duration = Duration::from_secs(2);
-const LEGACY_BANNER: &str = "Attempting to reattach to the existing Chrome session...";
-const RECOVERY_DIAGNOSTIC: &str = "Browser recovery is incomplete:";
 const STREAMING_NOTICE: &str =
     "Render will apply after completion; streaming raw text meanwhile...";
-
-fn fixture() -> (tempfile::TempDir, SessionStore, String) {
-    let home = tempfile::tempdir().unwrap();
-    let store = SessionStore::new(home.path());
-    let meta = store
-        .create(
-            json!({
-                "prompt": "PUBLIC coverage prompt",
-                "model": "PUBLIC-a",
-                "models": ["PUBLIC-a", "PUBLIC-b"]
-            }),
-            home.path(),
-            None,
-        )
-        .unwrap();
-    let id = meta["id"].as_str().unwrap().to_owned();
-    (home, store, id)
-}
-
-fn dead_worker() -> ProcessIdentity {
-    let mut worker = ProcessIdentity::current().unwrap();
-    worker.pid = u32::MAX;
-    worker.started_at_ms = 1.0;
-    assert_eq!(worker.liveness(), Liveness::Dead);
-    worker
-}
-
-fn lifecycle(worker: &ProcessIdentity) -> Value {
-    json!({
-        "detached": true,
-        "processIdentity": worker,
-        "workerPid": worker.pid,
-        "workerProcessStartedAtMs": worker.started_at_ms
-    })
-}
 
 fn view(render: bool) -> AttachView<'static> {
     AttachView {

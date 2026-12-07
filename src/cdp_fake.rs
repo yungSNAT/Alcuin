@@ -317,6 +317,23 @@ fn reopen_fail_close_reply(
     }
 }
 
+/// A fake browser serving one completed conversation page with the given target ID and URL.
+pub(crate) async fn completed_conversation_browser(target_id: &str, url: &str) -> Browser {
+    let page = json!({"targetId": target_id, "type": "page", "url": url});
+    let listed = json!([page.clone()]);
+    let url = url.to_owned();
+    browser(listed, move |request| match request.method.as_str() {
+        "Target.getTargets" => Reply::Result(json!({"targetInfos":[page.clone()]})),
+        "Target.attachToTarget" => Reply::Result(json!({"sessionId":"PUBLIC-observation"})),
+        "Runtime.evaluate" => Reply::value(json!({"url":url,"assistantCount":1,
+            "assistantFollowsLatestUser":true,"lastAssistantText":"PUBLIC answer",
+            "assistantSnapshot":{"text":"PUBLIC answer"},"lastUserText":"PUBLIC prompt",
+            "promptReady":true,"stopExists":false,"completionVisible":true})),
+        _ => Reply::ok(),
+    })
+    .await
+}
+
 /// A fake browser that reopens `https://chatgpt.com/c/public-conversation` and fails final cleanup.
 pub(crate) async fn reopen_fail_close_browser(
     completed: bool,

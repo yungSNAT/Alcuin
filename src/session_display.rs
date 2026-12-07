@@ -1,15 +1,13 @@
 //! Plain session listings and attach summaries matching the reference sessionDisplay.ts,
 //! sessionTable.ts, sessionLineage.ts and sessionLifecycle.ts, without colour.
-use crate::{policy, sessions::SessionStore};
+use crate::{
+    browser_log::{field, model_selection_evidence, thinking_effort_evidence},
+    policy,
+    sessions::SessionStore,
+};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
-fn clean(value: &Value) -> Option<&str> {
-    value
-        .as_str()
-        .map(policy::trim)
-        .filter(|text| !text.is_empty())
-}
 fn same_label(left: &str, right: &str) -> bool {
     left.to_lowercase() == right.to_lowercase()
 }
@@ -21,8 +19,8 @@ fn browser_mode(meta: &Value) -> bool {
 }
 /// Reference resolveSessionBrowserModelDisplayName: verified picker evidence, else the key.
 fn browser_model_name(meta: &Value, model: &Value) -> String {
-    let session = clean(&meta["model"]);
-    let requested = clean(model);
+    let session = policy::nonempty(meta["model"].as_str());
+    let requested = policy::nonempty(model.as_str());
     let applies = match requested {
         None => session.is_none(),
         Some(requested) => session.is_some_and(|session| same_label(requested, session)),
@@ -31,7 +29,7 @@ fn browser_model_name(meta: &Value, model: &Value) -> String {
     applies
         .then(|| {
             (evidence["verified"] == true)
-                .then(|| clean(&evidence["resolvedLabel"]))
+                .then(|| policy::nonempty(evidence["resolvedLabel"].as_str()))
                 .flatten()
         })
         .flatten()
@@ -41,7 +39,7 @@ fn browser_model_name(meta: &Value, model: &Value) -> String {
 }
 fn browser_model_with_key(meta: &Value, model: &Value) -> String {
     let name = browser_model_name(meta, model);
-    match clean(model) {
+    match policy::nonempty(model.as_str()) {
         Some(requested) if !same_label(&name, requested) => {
             format!("{name} (requested {requested})")
         }
@@ -189,8 +187,9 @@ struct Lineage {
     session: Option<String>,
 }
 fn lineage(meta: &Value, owners: Option<&BTreeMap<String, String>>) -> Option<Lineage> {
-    let previous = clean(&meta["options"]["previousResponseId"]);
-    let mut parent = clean(&meta["options"]["followupSessionId"]).map(str::to_owned);
+    let previous = policy::nonempty(meta["options"]["previousResponseId"].as_str());
+    let mut parent =
+        policy::nonempty(meta["options"]["followupSessionId"].as_str()).map(str::to_owned);
     if previous.is_none() && parent.is_none() {
         return None;
     }
@@ -351,7 +350,7 @@ fn recovery_notice(meta: &Value) -> Option<String> {
         && meta["mode"] == "browser"
         && meta["lifecycle"]["workerPid"].as_u64().is_some_and(|pid| pid > 0)
         && (runtime["chromePort"].as_u64().is_some_and(|port| port > 0)
-            || clean(&runtime["chromeBrowserWSEndpoint"]).is_some())
+            || policy::nonempty(runtime["chromeBrowserWSEndpoint"].as_str()).is_some())
         && crate::browser_historical::controllers_dead(meta))
     .then(|| {
         let id = meta["id"].as_str().unwrap_or("");
@@ -448,44 +447,16 @@ fn bytes(size: f64) -> String {
         )
     }
 }
-fn field(value: &Value) -> String {
-    match value {
-        Value::String(text) => text.clone(),
-        Value::Null => "undefined".into(),
-        other => other.to_string(),
-    }
-}
 fn browser_evidence(meta: &Value) -> Vec<String> {
     let browser = &meta["browser"];
     let mut lines = vec![];
     let model = &browser["modelSelection"];
     if model.is_object() {
-        lines.push(format!(
-            "model requestedKey={}; target={}; resolvedLabel={}; status={}; strategy={}; verified={}; source={}; capturedAt={}",
-            clean(&meta["model"]).unwrap_or("(none)"),
-            clean(&model["requestedModel"]).unwrap_or("(none)"),
-            clean(&model["resolvedLabel"]).unwrap_or("(unavailable)"),
-            field(&model["status"]),
-            model["strategy"].as_str().unwrap_or("(default)"),
-            if model["verified"] == true { "yes" } else { "no" },
-            field(&model["source"]),
-            field(&model["capturedAt"]),
-        ));
+        lines.push(format!("model {}", model_selection_evidence(meta, model)));
     }
     let thinking = &browser["thinkingSelection"];
     if thinking.is_object() {
-        lines.push(format!(
-            "effort requestedLevel={}; status={}; resolvedLabel={}; verified={}; failClosed={}; targetModelKind={}; observedModelKind={}; source={}; capturedAt={}",
-            field(&thinking["requestedLevel"]),
-            field(&thinking["status"]),
-            clean(&thinking["resolvedLabel"]).unwrap_or("(none)"),
-            if thinking["verified"] == true { "yes" } else { "no" },
-            if thinking["strictFailClosed"] == true { "yes" } else { "no" },
-            thinking["targetModelKind"].as_str().unwrap_or("(none)"),
-            thinking["observedModelKind"].as_str().unwrap_or("(none)"),
-            field(&thinking["source"]),
-            field(&thinking["capturedAt"]),
-        ));
+        lines.push(format!("effort {}", thinking_effort_evidence(thinking)));
     }
     for warning in browser["warnings"].as_array().into_iter().flatten() {
         lines.push(format!(
@@ -593,7 +564,9 @@ pub(crate) fn attach_metadata(meta: &Value, chain: &str) -> Vec<String> {
             }
         }
         None => {
-            if clean(&meta["model"]).is_some() || meta["model"].as_str().is_some() {
+            if policy::nonempty(meta["model"].as_str()).is_some()
+                || meta["model"].as_str().is_some()
+            {
                 let label = if browser {
                     browser_model_with_key(meta, &meta["model"])
                 } else {

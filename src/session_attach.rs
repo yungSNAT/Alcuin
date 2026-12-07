@@ -602,6 +602,7 @@ async fn attach_inner(
 
 #[cfg(test)]
 mod tests {
+    use super::test_helpers::dead_worker;
     #[test]
     fn recovered_cleanup_lines_match_the_reference() {
         let completion = |disposition: Option<Value>, error: Option<&str>| {
@@ -1272,13 +1273,6 @@ mod tests {
             }
         }
     }
-    fn dead_worker() -> ProcessIdentity {
-        let mut dead = ProcessIdentity::current().unwrap();
-        dead.pid = u32::MAX;
-        dead.started_at_ms = 1.0;
-        assert_eq!(dead.liveness(), Liveness::Dead);
-        dead
-    }
     fn plain() -> AttachView<'static> {
         AttachView {
             model: None,
@@ -1579,6 +1573,50 @@ mod tests {
             );
             assert_eq!(store.stored_for_update(&id).unwrap(), before);
         }
+    }
+}
+#[cfg(test)]
+mod test_helpers {
+    use super::*;
+
+    pub(super) const LEGACY_BANNER: &str =
+        "Attempting to reattach to the existing Chrome session...";
+    pub(super) const RECOVERY_DIAGNOSTIC: &str = "Browser recovery is incomplete:";
+
+    pub(super) fn fixture() -> (tempfile::TempDir, SessionStore, String) {
+        let home = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(home.path());
+        let meta = store
+            .create(
+                json!({
+                    "prompt": "PUBLIC coverage prompt",
+                    "model": "PUBLIC-a",
+                    "models": ["PUBLIC-a", "PUBLIC-b"]
+                }),
+                home.path(),
+                None,
+            )
+            .unwrap();
+        let id = meta["id"].as_str().unwrap().to_owned();
+        (home, store, id)
+    }
+
+    pub(super) fn dead_worker() -> ProcessIdentity {
+        let mut worker = ProcessIdentity::current().unwrap();
+        // A positive PID outside Linux's allocatable range.
+        worker.pid = 2_147_483_647;
+        worker.started_at_ms = 1.0;
+        assert_eq!(worker.liveness(), Liveness::Dead);
+        worker
+    }
+
+    pub(super) fn lifecycle(worker: &ProcessIdentity) -> Value {
+        json!({
+            "detached": true,
+            "processIdentity": worker,
+            "workerPid": worker.pid,
+            "workerProcessStartedAtMs": worker.started_at_ms
+        })
     }
 }
 #[cfg(test)]

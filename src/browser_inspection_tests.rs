@@ -583,20 +583,8 @@ fn a_reopened_tab_closes_only_for_a_harvest_with_a_complete_answer() {
 /// it open, even when the caller asked for reopened tabs to close.
 #[tokio::test]
 async fn an_explicit_harvest_reads_the_named_tab_and_leaves_it_open() {
-    use crate::cdp::fake::{self, Reply};
     const URL: &str = "https://chatgpt.com/c/public-conversation";
-    let page = json!({"targetId":"PUBLIC-named","type":"page","url":URL});
-    let listed = json!([page.clone()]);
-    let browser = fake::browser(listed, move |request| match request.method.as_str() {
-        "Target.getTargets" => Reply::Result(json!({"targetInfos":[page.clone()]})),
-        "Target.attachToTarget" => Reply::Result(json!({"sessionId":"PUBLIC-observation"})),
-        "Runtime.evaluate" => Reply::value(json!({"url":URL,"assistantCount":1,
-            "assistantFollowsLatestUser":true,"lastAssistantText":"PUBLIC answer",
-            "assistantSnapshot":{"text":"PUBLIC answer"},"lastUserText":"PUBLIC prompt",
-            "promptReady":true,"stopExists":false,"completionVisible":true})),
-        _ => Reply::ok(),
-    })
-    .await;
+    let browser = crate::cdp::fake::completed_conversation_browser("PUBLIC-named", URL).await;
     let home = tempfile::tempdir().unwrap();
     let store = SessionStore::new(home.path().join(".oracle"));
     let meta = store

@@ -18,12 +18,6 @@ use std::{
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-fn clean_label(value: &Value) -> Option<&str> {
-    value
-        .as_str()
-        .map(policy::trim)
-        .filter(|text| !text.is_empty())
-}
 pub(crate) fn answer_heading(metadata: &Value) -> String {
     let browser = &metadata["browser"];
     let runtime = &browser["runtime"];
@@ -38,13 +32,13 @@ pub(crate) fn answer_heading(metadata: &Value) -> String {
         &runtime["thinkingSelection"]
     };
     let observed = (model["verified"] == true)
-        .then(|| clean_label(&model["resolvedLabel"]))
+        .then(|| policy::nonempty(model["resolvedLabel"].as_str()))
         .flatten();
     let strategy = browser["config"]["modelStrategy"]
         .as_str()
         .or_else(|| model["strategy"].as_str());
-    let configured =
-        clean_label(&metadata["model"]).or_else(|| clean_label(&browser["config"]["desiredModel"]));
+    let configured = policy::nonempty(metadata["model"].as_str())
+        .or_else(|| policy::nonempty(browser["config"]["desiredModel"].as_str()));
     let selected = if matches!(strategy, Some("current" | "ignore"))
         || observed.is_some_and(|label| {
             !label.eq_ignore_ascii_case("Latest") && !label.eq_ignore_ascii_case("GPT-6")
@@ -75,7 +69,7 @@ pub(crate) fn answer_heading(metadata: &Value) -> String {
         }
     }
     if thinking["verified"] == true
-        && let Some(effort) = clean_label(&thinking["resolvedLabel"])
+        && let Some(effort) = policy::nonempty(thinking["resolvedLabel"].as_str())
         && !label.to_lowercase().contains(&effort.to_lowercase())
     {
         label.push_str(&format!(" ({effort})"));

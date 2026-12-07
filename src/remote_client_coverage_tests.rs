@@ -72,15 +72,7 @@ async fn bounded<T>(operation: impl Future<Output = T>) -> T {
 }
 
 fn request(recovery: bool) -> Request {
-    Request {
-        payload: json!({"prompt": "PUBLIC-fixture", "options": {"model": "gpt-6-pro"}}),
-        recover_run_id: recovery.then(|| RUN.to_owned()),
-        session_id: Some("public-receiver".into()),
-        image_destination: None,
-        cancel: CancellationToken::new(),
-        require_cancellation: false,
-        verbose: false,
-    }
+    test_request(RUN, recovery)
 }
 
 fn event_body(events: &[Value]) -> Vec<u8> {

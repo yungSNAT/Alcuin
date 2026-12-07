@@ -13,44 +13,12 @@ async fn cookie_bootstrap_accepts_a_session_from_the_temporary_default_profile()
     std::fs::create_dir_all(&network_dir).unwrap();
 
     let database = network_dir.join("Cookies");
-    let connection = rusqlite::Connection::open(&database).unwrap();
-    connection
-        .execute_batch(
-            "
-            CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT);
-            INSERT INTO meta VALUES ('version', '24'), ('last_compatible_version', '24');
-
-            CREATE TABLE cookies (
-                creation_utc INTEGER NOT NULL DEFAULT 0,
-                host_key TEXT NOT NULL,
-                top_frame_site_key TEXT NOT NULL DEFAULT '',
-                name TEXT NOT NULL,
-                value TEXT NOT NULL,
-                encrypted_value BLOB NOT NULL,
-                path TEXT NOT NULL,
-                expires_utc INTEGER NOT NULL,
-                is_secure INTEGER NOT NULL DEFAULT 1,
-                is_httponly INTEGER NOT NULL DEFAULT 1,
-                last_access_utc INTEGER NOT NULL DEFAULT 0,
-                has_expires INTEGER NOT NULL DEFAULT 1,
-                is_persistent INTEGER NOT NULL DEFAULT 1,
-                priority INTEGER NOT NULL DEFAULT 1,
-                samesite INTEGER NOT NULL DEFAULT -1,
-                source_scheme INTEGER NOT NULL DEFAULT 2,
-                source_port INTEGER NOT NULL DEFAULT 443,
-                last_update_utc INTEGER NOT NULL DEFAULT 0,
-                source_type INTEGER NOT NULL DEFAULT 0,
-                has_cross_site_ancestor INTEGER NOT NULL DEFAULT 0
-            );
-            INSERT INTO cookies
-                (host_key, name, value, encrypted_value, path, expires_utc)
-            VALUES
-                ('.chatgpt.com', '__Secure-next-auth.session-token',
-                 'PUBLIC-session', X'', '/', 15746918400000000);
-            ",
-        )
-        .unwrap();
-    drop(connection);
+    crate::browser_cookie_extract::write_test_cookie_db(
+        &database,
+        "24",
+        "PUBLIC-session",
+        15_746_918_400_000_000,
+    );
 
     // Supply the same fixture at the legacy location as well.
     let legacy_database = default_profile.join("Cookies");

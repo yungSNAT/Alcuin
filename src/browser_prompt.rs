@@ -733,7 +733,7 @@ impl BrowserPrompt {
         let mut lines = vec![format!(
             "[preview] Alcuin ({}) browser mode ({target}) with ~{} tokens{suffix}.",
             env!("CARGO_PKG_VERSION"),
-            grouped(self.estimated_input_tokens)
+            crate::cli::grouped(self.estimated_input_tokens)
         )];
         lines.extend(control_plan_lines(config, "preview"));
         if followup_count > 0 {
@@ -812,7 +812,7 @@ impl BrowserPrompt {
             lines[0] = format!(
                 "[dry-run] Alcuin ({}) would launch browser mode ({target}) with ~{} tokens{suffix}.",
                 env!("CARGO_PKG_VERSION"),
-                grouped(self.estimated_input_tokens)
+                crate::cli::grouped(self.estimated_input_tokens)
             );
             for line in lines.iter_mut().skip(1) {
                 if let Some(rest) = line.strip_prefix("[preview] ") {
@@ -836,17 +836,6 @@ impl BrowserPrompt {
         }
         Ok(lines)
     }
-}
-fn grouped(value: usize) -> String {
-    let text = value.to_string();
-    let mut result = String::new();
-    for (index, digit) in text.chars().enumerate() {
-        if index > 0 && (text.len() - index).is_multiple_of(3) {
-            result.push(',');
-        }
-        result.push(digit);
-    }
-    result
 }
 
 #[cfg(test)]

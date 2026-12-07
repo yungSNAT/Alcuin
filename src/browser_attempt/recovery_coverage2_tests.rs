@@ -1,12 +1,5 @@
 use super::*;
 
-fn recovery_store(
-    (root, manifest): (tempfile::TempDir, Value),
-) -> (tempfile::TempDir, SessionStore, Value) {
-    let home = std::path::Path::new(manifest["home"].as_str().unwrap());
-    (root, SessionStore::new(home.join(".oracle")), manifest)
-}
-
 #[tokio::test]
 async fn delivery_of_an_unchanged_final_turn_only_rechecks_the_session() {
     // These remote fixtures have no completed browser turn, so a delivery cannot change the

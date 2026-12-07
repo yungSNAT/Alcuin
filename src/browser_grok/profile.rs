@@ -27,16 +27,6 @@ const FIXED: &[&str] = &[
     "maxConcurrentTabs",
 ];
 
-#[cfg(test)]
-pub(crate) fn child_config(parent: &Value, environment: &Environment, cwd: &Path) -> Result<Value> {
-    child_config_for(
-        crate::browser_attempt::Provider::Grok,
-        parent,
-        environment,
-        cwd,
-    )
-}
-
 pub(crate) fn child_config_for(
     provider: crate::browser_attempt::Provider,
     parent: &Value,
@@ -232,7 +222,13 @@ mod tests {
             "copyProfileSource":"PUBLIC source","inlineCookies":"PUBLIC invalid cookie capability","remoteChrome":{"host":"PUBLIC"},
             "browserTabRef":"PUBLIC existing tab","chatgptUrl":"https://chatgpt.com/","desiredModel":"Latest"});
         let original = parent.clone();
-        let config = child_config(&parent, &env, root.path()).unwrap();
+        let config = child_config_for(
+            crate::browser_attempt::Provider::Grok,
+            &parent,
+            &env,
+            root.path(),
+        )
+        .unwrap();
         assert_eq!(parent, original);
         // ChatGPT is the original attempt, never an alternate child profile.
         let refused = child_config_for(

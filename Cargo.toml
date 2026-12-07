@@ -60,7 +60,6 @@ tokio = { version = "1.53.2", features = ["io-std", "io-util", "macros", "net", 
 tokio-util = { version = "0.7.20", features = ["rt"] }
 tokio-tungstenite = { version = "0.30.0", features = ["rustls-tls-webpki-roots"] }
 uuid = { version = "1.28.0", features = ["v4", "serde"] }
-zip = { version = "9.0.2", default-features = false, features = ["deflate"] }
 zeroize = "1.9.1"
 
 [target.'cfg(unix)'.dependencies]
@@ -78,6 +77,7 @@ windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Secur
 [dev-dependencies]
 tempfile = "3.27.0"
 tokio = { version = "1.53.2", features = ["test-util"] }
+zip = { version = "9.0.2", default-features = false, features = ["deflate"] }
 
 [lints.clippy]
 too_many_lines = "warn"

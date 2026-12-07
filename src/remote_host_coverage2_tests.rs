@@ -1,19 +1,9 @@
 //! Further coverage for the native remote host: the shutdown drain deadline that abandons
 //! acknowledgement cleanup which outlasts it.
 
-use super::*;
+use super::{test_client as client, *};
 
 const TOKEN: &str = "PUBLIC coverage2 token";
-
-fn client() -> reqwest::Client {
-    reqwest::Client::builder()
-        .no_proxy()
-        .redirect(reqwest::redirect::Policy::none())
-        .retry(reqwest::retry::never())
-        .timeout(Duration::from_secs(5))
-        .build()
-        .unwrap()
-}
 
 /// A driver that records a running remote session and produces a plain answer.
 fn driver() -> RunDriver {
@@ -40,21 +30,7 @@ fn driver() -> RunDriver {
 
 #[tokio::test]
 async fn shutdown_abandons_acknowledgement_cleanup_that_outlasts_the_drain_deadline() {
-    let home = tempfile::tempdir().unwrap();
-    let store = SessionStore::new(home.path().join(".oracle"));
-    let host = RemoteHost::start(
-        store.clone(),
-        HostOptions {
-            address: "127.0.0.1:0".parse().unwrap(),
-            token: TOKEN.into(),
-            max_concurrent_runs: Some(1),
-            max_queued_runs: Some(1),
-            max_browser_tabs: 1,
-        },
-        driver(),
-    )
-    .await
-    .unwrap();
+    let (_home, store, host) = test_start_host(TOKEN, driver()).await;
     let client = client();
     let url = format!("http://{}", host.address);
 

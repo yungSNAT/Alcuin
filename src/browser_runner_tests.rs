@@ -513,34 +513,7 @@ impl Exchange {
         )
     }
     fn sequential(&self) -> bool {
-        matches!(
-            self.fault,
-            Fault::Sequential
-                | Fault::SequentialExtraHigh
-                | Fault::SequentialWrongModel
-                | Fault::SequentialWrongTier
-                | Fault::SequentialChangedPrior
-                | Fault::SequentialLostAck
-                | Fault::SequentialCancel
-                | Fault::SequentialTimeout
-                | Fault::SequentialFile
-                | Fault::SequentialImage
-                | Fault::SequentialLastLostAck
-                | Fault::SequentialNamedAll
-                | Fault::SequentialNamedFirst
-                | Fault::SequentialNamedLast
-                | Fault::SequentialNamedButtons
-                | Fault::SequentialNamedBad
-                | Fault::SequentialNamedBadButtons
-                | Fault::SequentialNamedDelayed
-                | Fault::SequentialNamedFirstThenFile
-                | Fault::SequentialPrivacySettling
-                | Fault::SequentialPrivacyUnknown
-                | Fault::SequentialPrivacyOff
-                | Fault::SequentialProModel
-                | Fault::SequentialExtraHighProModel
-                | Fault::UnloadedSequential
-        )
+        self.fault.sequential()
     }
     /// The model radio the picker shows after effort selection for the Pro-model faults.
     fn pro_model_checked(&self) -> bool {
@@ -2458,6 +2431,38 @@ fn fixture_input(home: &tempfile::TempDir, fault: Fault, upload: bool, options: 
     input
 }
 /// The fixture consultation's saved session, prepared from `input` for `fault`.
+impl Fault {
+    fn sequential(self) -> bool {
+        matches!(
+            self,
+            Fault::Sequential
+                | Fault::SequentialExtraHigh
+                | Fault::SequentialWrongModel
+                | Fault::SequentialWrongTier
+                | Fault::SequentialChangedPrior
+                | Fault::SequentialLostAck
+                | Fault::SequentialCancel
+                | Fault::SequentialTimeout
+                | Fault::SequentialFile
+                | Fault::SequentialImage
+                | Fault::SequentialLastLostAck
+                | Fault::SequentialNamedAll
+                | Fault::SequentialNamedFirst
+                | Fault::SequentialNamedLast
+                | Fault::SequentialNamedButtons
+                | Fault::SequentialNamedBad
+                | Fault::SequentialNamedBadButtons
+                | Fault::SequentialNamedDelayed
+                | Fault::SequentialNamedFirstThenFile
+                | Fault::SequentialPrivacySettling
+                | Fault::SequentialPrivacyUnknown
+                | Fault::SequentialPrivacyOff
+                | Fault::SequentialProModel
+                | Fault::SequentialExtraHighProModel
+                | Fault::UnloadedSequential
+        )
+    }
+}
 fn fixture_session(
     store: &SessionStore,
     home: &tempfile::TempDir,
@@ -2468,34 +2473,7 @@ fn fixture_session(
     let config = json!({});
     let mut resolved =
         crate::execution::resolve(input, &config, &Environment::new(), home.path()).unwrap();
-    if matches!(
-        fault,
-        Fault::Sequential
-            | Fault::SequentialExtraHigh
-            | Fault::SequentialProModel
-            | Fault::SequentialExtraHighProModel
-            | Fault::SequentialWrongModel
-            | Fault::SequentialWrongTier
-            | Fault::SequentialChangedPrior
-            | Fault::SequentialLostAck
-            | Fault::SequentialCancel
-            | Fault::SequentialTimeout
-            | Fault::SequentialFile
-            | Fault::SequentialImage
-            | Fault::SequentialLastLostAck
-            | Fault::SequentialNamedAll
-            | Fault::SequentialNamedFirst
-            | Fault::SequentialNamedLast
-            | Fault::SequentialNamedButtons
-            | Fault::SequentialNamedBad
-            | Fault::SequentialNamedBadButtons
-            | Fault::SequentialNamedDelayed
-            | Fault::SequentialNamedFirstThenFile
-            | Fault::SequentialPrivacySettling
-            | Fault::SequentialPrivacyUnknown
-            | Fault::SequentialPrivacyOff
-            | Fault::UnloadedSequential
-    ) {
+    if fault.sequential() {
         resolved.options["browserFollowUps"] =
             json!([" PUBLIC second turn ", "  ", "PUBLIC third turn"]);
         resolved.options["writeOutputPath"] = json!(home.path().join("PUBLIC-sequence.md"));
@@ -2720,6 +2698,24 @@ async fn stop(f: Fixture) {
 async fn run_attempt_capture(f: &Fixture) -> Result<Value> {
     run_attempt_capture_within(f, &limits()).await
 }
+async fn recover(f: &Fixture) -> Result<Value> {
+    recover_existing(
+        &f.store,
+        &f.id,
+        f.profile.clone(),
+        f.cdp.clone(),
+        f.endpoint.clone(),
+        &limits(),
+        &f.cancel,
+    )
+    .await
+}
+fn parent_of(child: &Value) -> String {
+    child["browser"]["attempt"]["parentId"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
 async fn run_attempt_capture_within(f: &Fixture, limits: &RunnerLimits) -> Result<Value> {
     execute_with_boundary(
         &f.store,
@@ -2822,7 +2818,7 @@ async fn orphan_provider_attempt_helper() {
             f.coordinator
                 .as_mut()
                 .unwrap()
-                .capture_only_for_test(&f.id, &f.cancel)
+                .capture_until_for_test(&f.id, "", &f.cancel)
                 .unwrap();
             let parent_id = f.store.require(&f.id).unwrap()["browser"]["attempt"]["parentId"]
                 .as_str()
@@ -3906,10 +3902,7 @@ async fn parent_adoption_completes_then_retires_only_selected_child_and_duplicat
     )
     .await;
     let child = run_attempt_capture(&f).await.unwrap();
-    let parent_id = child["browser"]["attempt"]["parentId"]
-        .as_str()
-        .unwrap()
-        .to_owned();
+    let parent_id = parent_of(&child);
     f.coordinator
         .as_mut()
         .unwrap()
@@ -3990,10 +3983,7 @@ async fn parent_adoption_completes_then_retires_only_selected_child_and_duplicat
 /// Runs a provider child to a settled parent, as `run_native_consultation` does.
 async fn settled_parent(f: &mut Fixture) -> String {
     let child = run_attempt_capture(f).await.unwrap();
-    let parent = child["browser"]["attempt"]["parentId"]
-        .as_str()
-        .unwrap()
-        .to_owned();
+    let parent = parent_of(&child);
     let coordinator = f.coordinator.as_mut().unwrap();
     coordinator.adopt(&f.id, &f.cancel).unwrap();
     coordinator.complete(&f.cancel).unwrap();
@@ -4439,10 +4429,7 @@ async fn saved_parent_cleanup_reconnects_after_failure_and_lost_ack_but_rechecks
         f.endpoint.port = port;
         f.endpoint.browser_ws_endpoint = format!("ws://127.0.0.1:{port}/devtools/browser/PUBLIC");
         let child = run_attempt_capture(&f).await.unwrap();
-        let parent_id = child["browser"]["attempt"]["parentId"]
-            .as_str()
-            .unwrap()
-            .to_owned();
+        let parent_id = parent_of(&child);
         f.coordinator
             .as_mut()
             .unwrap()
@@ -4565,10 +4552,7 @@ async fn parent_adoption_commits_required_parent_outputs_to_child_retirement() {
     )
     .await;
     let child = run_attempt_capture(&f).await.unwrap();
-    let parent_id = child["browser"]["attempt"]["parentId"]
-        .as_str()
-        .unwrap()
-        .to_owned();
+    let parent_id = parent_of(&child);
     f.coordinator
         .as_mut()
         .unwrap()
@@ -4615,10 +4599,7 @@ async fn selected_child_cleanup_retries_three_times_after_its_first_failure() {
         )
         .await;
         let child = run_attempt_capture(&f).await.unwrap();
-        let parent_id = child["browser"]["attempt"]["parentId"]
-            .as_str()
-            .unwrap()
-            .to_owned();
+        let parent_id = parent_of(&child);
         f.coordinator
             .as_mut()
             .unwrap()
@@ -4672,10 +4653,7 @@ async fn parent_adoption_refuses_a_child_already_completed_by_the_direct_boundar
 async fn parent_adoption_remote_ack_keeps_parent_and_child_identities_and_repairs_duplicates() {
     let mut f = fixture_attempt(Fault::RemoteCapture, false, true, json!({})).await;
     let child = run_attempt_capture(&f).await.unwrap();
-    let parent_id = child["browser"]["attempt"]["parentId"]
-        .as_str()
-        .unwrap()
-        .to_owned();
+    let parent_id = parent_of(&child);
     let run = "12345678-1234-1234-1234-123456789abc";
     f.coordinator
         .as_mut()
@@ -4761,10 +4739,7 @@ async fn parent_adoption_remote_ack_refuses_tampered_selected_capture() {
     for mutation in ["child", "capture", "creator", "seal", "missing"] {
         let mut f = fixture_attempt(Fault::RemoteCapture, false, true, json!({})).await;
         let child = run_attempt_capture(&f).await.unwrap();
-        let id = child["browser"]["attempt"]["parentId"]
-            .as_str()
-            .unwrap()
-            .to_owned();
+        let id = parent_of(&child);
         let run = "12345678-1234-1234-1234-123456789abc";
         f.coordinator
             .as_mut()
@@ -4825,10 +4800,7 @@ async fn parent_adoption_remote_ack_refuses_tampered_selected_capture() {
 async fn parent_adoption_failed_remote_callback_is_a_durable_no_retry_barrier() {
     let mut f = fixture_attempt(Fault::RemoteCapture, false, true, json!({})).await;
     let child = run_attempt_capture(&f).await.unwrap();
-    let id = child["browser"]["attempt"]["parentId"]
-        .as_str()
-        .unwrap()
-        .to_owned();
+    let id = parent_of(&child);
     f.coordinator
         .as_mut()
         .unwrap()
@@ -4880,10 +4852,7 @@ async fn parent_adoption_owns_a_new_capture_and_published_artifacts_without_clos
         )
         .await;
         let child = run_attempt_capture(&f).await.unwrap();
-        let parent_id = child["browser"]["attempt"]["parentId"]
-            .as_str()
-            .unwrap()
-            .to_owned();
+        let parent_id = parent_of(&child);
         let adopted = f
             .coordinator
             .as_mut()
@@ -5008,10 +4977,7 @@ async fn parent_adoption_rejects_changed_output_capture_child_selection_and_canc
         )
         .await;
         let child = run_attempt_capture(&f).await.unwrap();
-        let parent_id = child["browser"]["attempt"]["parentId"]
-            .as_str()
-            .unwrap()
-            .to_owned();
+        let parent_id = parent_of(&child);
         let adopted = f
             .coordinator
             .as_mut()
@@ -5163,10 +5129,7 @@ async fn bounded_provider_read_keeps_recovered_child_until_parent_adoption() {
         .adopt(&f.id, &f.cancel)
         .unwrap();
     f.coordinator.as_mut().unwrap().complete(&f.cancel).unwrap();
-    let parent_id = child["browser"]["attempt"]["parentId"]
-        .as_str()
-        .unwrap()
-        .to_owned();
+    let parent_id = parent_of(&child);
     crate::browser_attempt::settle_selected(&f.store, &parent_id, &f.cdp, &f.endpoint, &f.cancel)
         .await
         .unwrap();
@@ -7341,17 +7304,7 @@ async fn completed_absent_target_recovery_retires_staged_inputs_without_replayin
 
     // The user closed the owned tab after completion; the foreign tab is still present.
     f.externally_closed.store(true, Ordering::SeqCst);
-    let recovered = recover_existing(
-        &f.store,
-        &f.id,
-        f.profile.clone(),
-        f.cdp.clone(),
-        f.endpoint.clone(),
-        &limits(),
-        &f.cancel,
-    )
-    .await
-    .unwrap();
+    let recovered = recover(&f).await.unwrap();
 
     assert!(
         !staged.exists(),
@@ -7430,16 +7383,7 @@ async fn completed_recovery_only_retries_cleanup_and_preserves_committed_results
         let answer = captured(&f.store, &f.id).unwrap();
         let output = fs::read(f.home.path().join("PUBLIC-output.md")).unwrap();
         let log = f.store.log(&f.id).unwrap();
-        let recovered = recover_existing(
-            &f.store,
-            &f.id,
-            f.profile.clone(),
-            f.cdp.clone(),
-            f.endpoint.clone(),
-            &limits(),
-            &f.cancel,
-        )
-        .await;
+        let recovered = recover(&f).await;
         assert_eq!(
             recovered.is_ok(),
             matches!(fault, Fault::CleanupRetry | Fault::CleanupCleanRetry)
@@ -7498,19 +7442,7 @@ async fn changed_completed_content_after_retirement_marker_preserves_target_and_
             fault,
             Fault::RecoveryAnswerDuringRetirement | Fault::RecoverySourceDuringRetirement
         ) {
-            assert!(
-                recover_existing(
-                    &f.store,
-                    &f.id,
-                    f.profile.clone(),
-                    f.cdp.clone(),
-                    f.endpoint.clone(),
-                    &limits(),
-                    &f.cancel
-                )
-                .await
-                .is_err()
-            );
+            assert!(recover(&f).await.is_err());
         }
         let after = f.store.require(&f.id).unwrap();
         assert_eq!(after["status"], "completed");
@@ -7548,19 +7480,7 @@ async fn changed_or_missing_saved_image_refuses_completed_recovery_retirement() 
             fs::write(&image, b"PUBLIC changed image bytes").unwrap();
         }
         let answer = captured(&f.store, &f.id).unwrap();
-        assert!(
-            recover_existing(
-                &f.store,
-                &f.id,
-                f.profile.clone(),
-                f.cdp.clone(),
-                f.endpoint.clone(),
-                &limits(),
-                &f.cancel
-            )
-            .await
-            .is_err()
-        );
+        assert!(recover(&f).await.is_err());
         assert_eq!(journal.read(&creator["allocationId"]).unwrap(), record);
         let after = f.store.require(&f.id).unwrap();
         assert_eq!(after["status"], "completed");
@@ -7678,16 +7598,7 @@ async fn completed_close_retries_resume_only_the_exact_durable_marker() {
             let record = journal.read(&creator["allocationId"]).unwrap();
             let marker = journal.retirement_id(creator, &record["commit"]).unwrap();
             if explicit {
-                let result = recover_existing(
-                    &f.store,
-                    &f.id,
-                    f.profile.clone(),
-                    f.cdp.clone(),
-                    f.endpoint.clone(),
-                    &limits(),
-                    &f.cancel,
-                )
-                .await;
+                let result = recover(&f).await;
                 assert_eq!(
                     result.is_ok(),
                     matches!(fault, Fault::CloseRefusedTwice),
@@ -7974,17 +7885,7 @@ async fn failed_required_file_export_reuses_owned_answer_and_captured_file_witho
             b"PUBLIC downloaded file bytes",
         )
         .unwrap();
-        let recovered = recover_existing(
-            &f.store,
-            &f.id,
-            f.profile.clone(),
-            f.cdp.clone(),
-            f.endpoint.clone(),
-            &limits(),
-            &f.cancel,
-        )
-        .await
-        .unwrap();
+        let recovered = recover(&f).await.unwrap();
         assert_eq!(recovered["status"], "completed");
         assert_eq!(recovered["recoveryRequired"], false);
         assert_eq!(
@@ -8084,17 +7985,7 @@ async fn partial_two_button_recovery_downloads_the_uncaptured_control_and_export
     f.store
         .update(&f.id, |_| Ok(Some(json!({"options":options}))))
         .unwrap();
-    let recovered = recover_existing(
-        &f.store,
-        &f.id,
-        f.profile.clone(),
-        f.cdp.clone(),
-        f.endpoint.clone(),
-        &limits(),
-        &f.cancel,
-    )
-    .await
-    .unwrap();
+    let recovered = recover(&f).await.unwrap();
     assert_eq!(recovered["status"], "completed");
     assert_eq!(recovered["recoveryRequired"], false);
     let files = recovered["artifacts"].as_array().unwrap();
@@ -8897,19 +8788,7 @@ async fn source_mismatch_historical_echo_incomplete_answer_and_lost_ack_never_re
             fault,
             Fault::MissingWitness | Fault::ForeignWitness | Fault::ConflictingWitness
         ) {
-            assert!(
-                recover_existing(
-                    &f.store,
-                    &f.id,
-                    f.profile.clone(),
-                    f.cdp.clone(),
-                    f.endpoint.clone(),
-                    &limits(),
-                    &f.cancel
-                )
-                .await
-                .is_err()
-            );
+            assert!(recover(&f).await.is_err());
         }
         assert_eq!(f.sends.load(Ordering::SeqCst), 1);
         stop(f).await;
@@ -9310,17 +9189,7 @@ async fn partial_image_recovery_continues_missing_publications_without_replaying
         .unwrap()
         .clone();
     let first_bytes = fs::read(first["path"].as_str().unwrap()).unwrap();
-    let recovered = recover_existing(
-        &f.store,
-        &f.id,
-        f.profile.clone(),
-        f.cdp.clone(),
-        f.endpoint.clone(),
-        &limits(),
-        &f.cancel,
-    )
-    .await
-    .unwrap();
+    let recovered = recover(&f).await.unwrap();
     assert_eq!(recovered["status"], "completed");
     assert_eq!(recovered["recoveryRequired"], false);
     assert_eq!(
@@ -9457,17 +9326,7 @@ async fn recovery_preserves_image_positions_and_reuses_button_publications_after
                     && !f.home.path().join("PUBLIC-image.2.png").exists()
             );
         }
-        let recovered = recover_existing(
-            &f.store,
-            &f.id,
-            f.profile.clone(),
-            f.cdp.clone(),
-            f.endpoint.clone(),
-            &limits(),
-            &f.cancel,
-        )
-        .await
-        .unwrap();
+        let recovered = recover(&f).await.unwrap();
         assert_eq!(recovered["status"], "completed");
         assert_eq!(recovered["recoveryRequired"], false);
         assert_eq!(
@@ -9670,16 +9529,7 @@ async fn persisted_button_images_never_bypass_an_uncertain_second_download() {
             .count(),
         1
     );
-    let outcome = recover_existing(
-        &f.store,
-        &f.id,
-        f.profile.clone(),
-        f.cdp.clone(),
-        f.endpoint.clone(),
-        &limits(),
-        &f.cancel,
-    )
-    .await;
+    let outcome = recover(&f).await;
     assert!(
         outcome
             .unwrap_err()
@@ -9693,16 +9543,7 @@ async fn persisted_button_images_never_bypass_an_uncertain_second_download() {
             Ok(Some(json!({"browser":browser})))
         })
         .unwrap();
-    let absent_stage = recover_existing(
-        &f.store,
-        &f.id,
-        f.profile.clone(),
-        f.cdp.clone(),
-        f.endpoint.clone(),
-        &limits(),
-        &f.cancel,
-    )
-    .await;
+    let absent_stage = recover(&f).await;
     assert!(
         absent_stage
             .unwrap_err()
@@ -11145,10 +10986,7 @@ async fn a_limit_notice_stops_the_wait_unless_the_parent_names_a_fallback() {
     for fallback in [false, true] {
         let f = fixture_attempt(Fault::RateLimitNotice, false, true, json!({})).await;
         let child = f.store.require(&f.id).unwrap();
-        let parent = child["browser"]["attempt"]["parentId"]
-            .as_str()
-            .unwrap()
-            .to_owned();
+        let parent = parent_of(&child);
         if fallback {
             f.store
                 .update(&parent, |current| {

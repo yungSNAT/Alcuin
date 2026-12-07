@@ -3,7 +3,7 @@ use crate::{
     artifacts::sha256,
     browser,
     browser_chrome::AttachmentEndpoint,
-    browser_disposition::TargetJournal,
+    browser_disposition::{TargetJournal, remaining},
     browser_profile::ProfileRegistry,
     browser_runner::result_expression,
     cdp::Cdp,
@@ -19,12 +19,6 @@ use std::{
 };
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
-
-fn remaining(deadline: Instant) -> Result<Duration> {
-    let duration = deadline.saturating_duration_since(Instant::now());
-    ensure!(!duration.is_zero(), "Target disposition deadline reached");
-    Ok(duration)
-}
 
 pub(crate) async fn reconcile(
     store: &SessionStore,
@@ -1423,26 +1417,7 @@ pub(crate) async fn retire_claimed_completed(
             &CancellationToken::new(),
         )
         .await?;
-    if !rows
-        .iter()
-        .any(|row| row["type"] == "page" && row["targetId"] != capture.target_id)
-    {
-        let replacement = browser
-            .call(
-                "Target.createTarget",
-                json!({"url":"about:blank"}),
-                remaining(operation_deadline)?,
-                &CancellationToken::new(),
-            )
-            .await?;
-        ensure!(
-            replacement["targetId"]
-                .as_str()
-                .is_some_and(crate::browser_target::valid_id)
-                && replacement["targetId"] != capture.target_id,
-            "Unable to preserve the browser's final page"
-        );
-    }
+    ensure_surviving_page(browser, &rows, &capture.target_id, operation_deadline).await?;
     authorise_claimed(store, id, saved, capture, operation_deadline)?;
     let marker = saved["browser"]["runtime"]["creatorlessRetirement"]["id"]
         .as_str()
@@ -4646,20 +4621,7 @@ pub(crate) mod tests {
                 }
                 evals
             });
-            let mut errors = vec![];
-            let closed = close_failed_targets(
-                &store,
-                &cdp,
-                &endpoint,
-                Some(&parent),
-                Instant::now() + Duration::from_secs(5),
-                &mut errors,
-            )
-            .await
-            .unwrap();
-            cdp.disconnect_and_wait(Duration::from_secs(1))
-                .await
-                .unwrap();
+            let (closed, errors) = run_close_failed_targets(&store, &cdp, &endpoint, &parent).await;
             let evals = worker.await.unwrap();
             let record = journal.read(&json!(allocation)).unwrap();
             if case == "matching-saved-url" {
@@ -4872,20 +4834,8 @@ pub(crate) mod tests {
                     );
                     let peer = WebSocketStream::from_raw_socket(server, Role::Server, None).await;
                     let worker = tokio::spawn(serve_failed(peer, false, "page", claim, seen));
-                    let mut errors = vec![];
-                    close_failed_targets(
-                        &store,
-                        &cdp,
-                        &endpoint,
-                        Some(&parent),
-                        Instant::now() + Duration::from_secs(5),
-                        &mut errors,
-                    )
-                    .await
-                    .unwrap();
-                    cdp.disconnect_and_wait(Duration::from_secs(1))
-                        .await
-                        .unwrap();
+                    let (_, errors) =
+                        run_close_failed_targets(&store, &cdp, &endpoint, &parent).await;
                     worker.await.unwrap();
                     assert_eq!(
                         errors.is_empty(),
@@ -5008,20 +4958,7 @@ pub(crate) mod tests {
             );
             let peer = WebSocketStream::from_raw_socket(server, Role::Server, None).await;
             let worker = tokio::spawn(serve_failed(peer, false, "page", claim, requests.clone()));
-            let mut errors = vec![];
-            close_failed_targets(
-                &store,
-                &cdp,
-                &endpoint,
-                Some(&parent),
-                Instant::now() + Duration::from_secs(5),
-                &mut errors,
-            )
-            .await
-            .unwrap();
-            cdp.disconnect_and_wait(Duration::from_secs(1))
-                .await
-                .unwrap();
+            let (_, errors) = run_close_failed_targets(&store, &cdp, &endpoint, &parent).await;
             worker.await.unwrap();
             let requests = requests.lock().unwrap();
             assert_eq!(
@@ -5041,6 +4978,29 @@ pub(crate) mod tests {
                 "{saved_url} -> {live_url}"
             );
         }
+    }
+
+    async fn run_close_failed_targets(
+        store: &SessionStore,
+        cdp: &Cdp,
+        endpoint: &AttachmentEndpoint,
+        parent: &str,
+    ) -> (Vec<Value>, Vec<String>) {
+        let mut errors = vec![];
+        let closed = close_failed_targets(
+            store,
+            cdp,
+            endpoint,
+            Some(parent),
+            Instant::now() + Duration::from_secs(5),
+            &mut errors,
+        )
+        .await
+        .unwrap();
+        cdp.disconnect_and_wait(Duration::from_secs(1))
+            .await
+            .unwrap();
+        (closed, errors)
     }
 
     fn failed_close_fixture() -> (

@@ -21,7 +21,7 @@ use uuid::Uuid;
 
 const RECORD_LIMIT: u64 = 512 * 1024;
 const SAFE_INTEGER: u64 = 9_007_199_254_740_991;
-fn remaining(deadline: Instant) -> Result<Duration> {
+pub(crate) fn remaining(deadline: Instant) -> Result<Duration> {
     let remaining = deadline.saturating_duration_since(Instant::now());
     ensure!(!remaining.is_zero(), "Target disposition deadline reached");
     Ok(remaining)
