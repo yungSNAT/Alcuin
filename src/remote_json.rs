@@ -289,19 +289,11 @@ mod tests {
         let rows = fixture["rows"].as_array().unwrap();
         assert_eq!(rows.len(), 269);
         for row in rows {
-            let bytes = stringify(row["input"].as_str().unwrap()).unwrap();
-            assert_eq!(
-                bytes,
-                row["expected"].as_str().unwrap().as_bytes(),
-                "{}",
-                row["input"]
-            );
-            assert_eq!(
-                crate::artifacts::sha256(&bytes),
-                row["sha256"],
-                "{}",
-                row["input"]
-            );
+            let input = &row["input"];
+            let bytes = stringify(input.as_str().unwrap()).unwrap();
+            let expected = row["expected"].as_str().unwrap().as_bytes();
+            assert_eq!(bytes, expected, "{input}");
+            assert_eq!(crate::artifacts::sha256(&bytes), row["sha256"], "{input}");
         }
         let raw: &RawValue = serde_json::from_str(
             r#"{"answerText":"\ud800","answerMarkdown":"\udfff","\ud800":"PUBLIC preserved key"}"#,

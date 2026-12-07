@@ -1238,9 +1238,7 @@ mod upload_tests {
         let mut socket = WebSocketStream::from_raw_socket(server, Role::Server, None).await;
         let peer = tokio::spawn(async move {
             for observation in 0..3 {
-                let Some(Ok(Message::Text(frame))) = socket.next().await else {
-                    return;
-                };
+                let frame = socket.next().await.unwrap().unwrap().into_text().unwrap();
                 let request: Value = serde_json::from_str(&frame).unwrap();
                 assert_eq!(request["method"], "Runtime.evaluate");
                 let expression = request["params"]["expression"].as_str().unwrap();

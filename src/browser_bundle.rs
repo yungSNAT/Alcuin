@@ -161,13 +161,15 @@ mod tests {
                     bytes,
                 })
                 .collect();
+            // The case name sits in both tuples so a failure names its case.
             assert_eq!(
-                super::stored_zip(&entries).unwrap(),
-                STANDARD
-                    .decode(case["expectedBase64"].as_str().unwrap())
-                    .unwrap(),
-                "{}",
-                case["name"]
+                (&case["name"], super::stored_zip(&entries).unwrap()),
+                (
+                    &case["name"],
+                    STANDARD
+                        .decode(case["expectedBase64"].as_str().unwrap())
+                        .unwrap()
+                ),
             );
         }
     }

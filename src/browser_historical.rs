@@ -867,3 +867,6 @@ mod coverage_tests;
 #[cfg(test)]
 #[path = "browser_historical_tests.rs"]
 mod tests;
+#[cfg(test)]
+#[path = "browser_historical_w4a3_tests.rs"]
+mod w4a3_tests;

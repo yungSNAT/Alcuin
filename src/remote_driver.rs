@@ -14,7 +14,10 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
-use std::{path::PathBuf, sync::Arc};
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 use uuid::Uuid;
 
 /// Remote Deep Research stays unsupported in this build.
@@ -34,6 +37,14 @@ impl BrowserDriver {
         })
     }
     pub(crate) fn prepare(&self, context: &RunContext) -> Result<String> {
+        self.prepare_with(context, atomic_json)
+    }
+    /// `write` publishes the committed browser request inside the new session.
+    fn prepare_with(
+        &self,
+        context: &RunContext,
+        write: impl FnOnce(&Path, &BrowserRequest) -> Result<()>,
+    ) -> Result<String> {
         ensure!(
             !context.cancel.is_cancelled(),
             "Browser run cancelled before preparation"
@@ -172,7 +183,7 @@ impl BrowserDriver {
                 ("inlineFileCount".into(), json!(0)),
             ]),
         };
-        atomic_json(
+        write(
             &context.store.directory(&id)?.join("browser-request.json"),
             &committed,
         )?;
@@ -183,63 +194,62 @@ impl BrowserDriver {
         let id = self.prepare(&context)?;
         let identity = ProcessIdentity::current()?;
         browser_runner::start_owner(&context.store, &id, &identity)?;
-        let images_required = context.payload["options"]["imageOutputRequested"] == true;
-        let capture: browser_runner::CaptureHook = {
-            let context = context.clone();
-            Arc::new(move |captured| {
-                let produced = remote_protocol::produced(
-                    &context.store,
-                    &context.run_id,
-                    captured,
-                    images_required,
-                )?;
-                context.capture(&produced)
-            })
-        };
         browser_runner::run_native_with_capture(
             &context.store,
             &id,
             &self.environment,
             &identity,
             &context.cancel,
-            Some(capture),
+            Some(capture_hook(&context)),
         )
         .await?;
-        ensure!(
-            !context.cancel.is_cancelled(),
-            "Browser run cancelled after capture"
-        );
-        let record = remote_result::read(&context.store, &context.run_id)?;
-        let captured = remote_protocol::captured(&context.store, &id)?;
-        let warnings = record.native()["result"]["warnings"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter(|warning| {
-                matches!(
-                    warning["code"].as_str(),
-                    Some(
-                        "remote-image-registration-failed" | "remote-artifact-registration-failed"
-                    )
-                )
-            })
-            .cloned()
-            .collect::<Vec<_>>();
-        let result = remote_protocol::sanitise(&captured, &warnings);
-        context.store.update(&id, |current| {
-            ensure!(
-                current["status"] == "running"
-                    && current["browser"]["remoteDelivery"]["runId"] == context.run_id,
-                "Remote producer changed before final delivery"
-            );
-            Ok(None)
-        })?;
-        Ok(ProducedRun {
-            captured: record.native()["capturedResult"].clone(),
-            result,
-            artifacts: record.native()["artifacts"].clone(),
-        })
+        finish(&context, &id)
     }
+}
+/// Saves each native capture as the remote run's durable capture record.
+fn capture_hook(context: &RunContext) -> browser_runner::CaptureHook {
+    let images_required = context.payload["options"]["imageOutputRequested"] == true;
+    let context = context.clone();
+    Arc::new(move |captured| {
+        let produced =
+            remote_protocol::produced(&context.store, &context.run_id, captured, images_required)?;
+        context.capture(&produced)
+    })
+}
+/// Builds the delivered run from the saved record once the native run has returned.
+fn finish(context: &RunContext, id: &str) -> Result<ProducedRun> {
+    ensure!(
+        !context.cancel.is_cancelled(),
+        "Browser run cancelled after capture"
+    );
+    let record = remote_result::read(&context.store, &context.run_id)?;
+    let captured = remote_protocol::captured(&context.store, id)?;
+    let warnings = record.native()["result"]["warnings"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|warning| {
+            matches!(
+                warning["code"].as_str(),
+                Some("remote-image-registration-failed" | "remote-artifact-registration-failed")
+            )
+        })
+        .cloned()
+        .collect::<Vec<_>>();
+    let result = remote_protocol::sanitise(&captured, &warnings);
+    context.store.update(id, |current| {
+        ensure!(
+            current["status"] == "running"
+                && current["browser"]["remoteDelivery"]["runId"] == context.run_id,
+            "Remote producer changed before final delivery"
+        );
+        Ok(None)
+    })?;
+    Ok(ProducedRun {
+        captured: record.native()["capturedResult"].clone(),
+        result,
+        artifacts: record.native()["artifacts"].clone(),
+    })
 }
 pub(crate) fn normalise_url(value: Option<&Value>) -> Result<String> {
     let raw = value.and_then(Value::as_str).unwrap_or_default();
@@ -419,3 +429,6 @@ mod coverage2_tests;
 #[cfg(test)]
 #[path = "remote_driver_coverage_tests.rs"]
 mod coverage_tests;
+#[cfg(test)]
+#[path = "remote_driver_w4a4_tests.rs"]
+mod w4a4_tests;

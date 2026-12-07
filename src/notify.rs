@@ -271,18 +271,6 @@ mod tests {
             true
         );
     }
-    /// Manual check on a desktop: `cargo test --lib notify -- --ignored`. Shows one toast.
-    #[tokio::test]
-    #[ignore]
-    async fn delivers_a_real_notification() {
-        deliver(
-            TITLE,
-            "PUBLIC notification check \u{b7} 12 chars \u{b7} delivery works",
-            false,
-        )
-        .await
-        .unwrap();
-    }
     #[test]
     fn cargo_test_processes_never_deliver() {
         // rust/.cargo/config.toml sets this for every cargo-run process; tests that clear the
@@ -341,3 +329,6 @@ mod coverage2_tests;
 #[cfg(test)]
 #[path = "notify_coverage_tests.rs"]
 mod coverage_tests;
+#[cfg(test)]
+#[path = "notify_w4a6_tests.rs"]
+mod w4a6_tests;

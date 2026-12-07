@@ -210,11 +210,11 @@ impl ImageDelivery {
                 .as_str()
                 .filter(|s| !policy::trim(s).is_empty())
             {
-                distinct.insert(if cfg!(windows) {
-                    path.to_lowercase()
-                } else {
-                    path.into()
-                });
+                #[cfg(windows)]
+                let path = path.to_lowercase();
+                #[cfg(not(windows))]
+                let path = path.to_owned();
+                distinct.insert(path);
             }
         }
         let failed = warnings.iter().any(|warning| {

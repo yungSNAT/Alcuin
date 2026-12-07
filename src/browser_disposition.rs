@@ -2195,6 +2195,20 @@ mod tests {
                 );
             }
         }
+        // A receipt the answer contradicts, or a lost capture, yields no commitment.
+        let mut contradicted = saved.clone();
+        contradicted["browser"]["runtime"]["grokCommitReceipt"]["assistantMessageId"] =
+            json!(format!("response-{}", Uuid::new_v4()));
+        assert!(journal.session_commit(&creator, &contradicted).is_err());
+        let mut uncaptured = saved.clone();
+        uncaptured["browser"]["capturedAnswer"] = Value::Null;
+        assert!(
+            journal
+                .session_commit(&creator, &uncaptured)
+                .unwrap_err()
+                .to_string()
+                .contains("has no capture")
+        );
         let commit = journal.session_commit(&creator, &saved).unwrap();
         assert_eq!(commit["kind"], "grok-session");
         assert!(commit.get("conversationId").is_none());

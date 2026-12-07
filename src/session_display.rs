@@ -906,11 +906,8 @@ mod tests {
         assert_eq!(rows.len(), 3);
         assert!(rows[0].ends_with("  public-parent"), "{}", rows[0]);
         assert!(rows[1].ends_with("  └─ public-child"), "{}", rows[1]);
-        assert!(
-            rows[2].ends_with("  public-orphan <- public-gone (resp_PUBLIC...9999)"),
-            "{}",
-            rows[2]
-        );
+        let orphan = "  public-orphan <- public-gone (resp_PUBLIC...9999)";
+        assert!(rows[2].ends_with(orphan), "{}", rows[2]);
         assert_eq!(
             chain_line(&entries[1], || vec![
                 json!({"id":"public-parent","response":{"responseId":"resp_PUBLIC_parent_response_1234"}})
@@ -983,3 +980,6 @@ mod coverage2_tests;
 #[cfg(test)]
 #[path = "session_display_coverage_tests.rs"]
 mod coverage_tests;
+#[cfg(test)]
+#[path = "session_display_w4a8_tests.rs"]
+mod w4a8_tests;

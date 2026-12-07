@@ -375,6 +375,32 @@ mod tests {
                 .is_err()
         );
     }
+    #[tokio::test]
+    async fn serve_declines_to_listen_when_cookie_warm_up_finds_no_host_session() {
+        let home = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(home.path().join("sessions"));
+        let browser = json!({"manualLogin":false,"cookieSync":true,"manualLoginProfileDir":home.path().join("profile")});
+        let options = HostOptions {
+            address: "127.0.0.1:0".parse().unwrap(),
+            token: "PUBLIC-token".into(),
+            max_concurrent_runs: None,
+            max_queued_runs: None,
+            max_browser_tabs: 1,
+        };
+        serve(
+            store,
+            options,
+            false,
+            browser,
+            Environment::new(),
+            home.path().into(),
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        // Neither the session store nor the profile was created.
+        assert!(std::fs::read_dir(home.path()).unwrap().next().is_none());
+    }
     #[test]
     fn a_refused_default_profile_needs_an_explicit_service_profile() {
         let env = Environment::from_iter([
@@ -418,11 +444,14 @@ mod tests {
             Path::new("PUBLIC-cwd"),
         )
         .unwrap();
-        if cfg!(windows) {
+        #[cfg(windows)]
+        {
             assert_eq!(browser["manualLogin"], true);
             assert_eq!(browser["cookieSync"], false);
             assert_eq!(browser["keepBrowser"], true);
-        } else {
+        }
+        #[cfg(not(windows))]
+        {
             assert_eq!(browser["manualLogin"], false);
             assert!(crate::browser_auth::ordinary_sync(&browser));
             assert_eq!(browser["chromeProfile"], "Default");

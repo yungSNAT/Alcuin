@@ -1225,11 +1225,8 @@ mod log_forwarding_tests {
     #[tokio::test]
     async fn blank_lines_count_towards_the_forwarding_budget() {
         let forwarded = forwarded(&"\n".repeat(70_000)).await;
-        assert!(
-            forwarded.len() <= MAX_FORWARDED_BYTES + 1,
-            "{}",
-            forwarded.len()
-        );
+        let count = forwarded.len();
+        assert!(count <= MAX_FORWARDED_BYTES + 1, "{count}");
         assert!(
             forwarded.last().unwrap().contains("Log forwarding stopped"),
             "{:?}",

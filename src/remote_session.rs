@@ -1057,3 +1057,6 @@ mod coverage2_tests;
 #[cfg(test)]
 #[path = "remote_session_coverage_tests.rs"]
 mod coverage_tests;
+#[cfg(test)]
+#[path = "remote_session_w4a7_tests.rs"]
+mod w4a7_tests;

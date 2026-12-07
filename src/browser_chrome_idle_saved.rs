@@ -956,3 +956,6 @@ mod tests {
 #[cfg(test)]
 #[path = "browser_chrome_idle_saved_coverage2_tests.rs"]
 mod coverage2_tests;
+#[cfg(test)]
+#[path = "browser_chrome_idle_saved_w4a4_tests.rs"]
+mod w4a4_tests;

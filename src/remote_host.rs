@@ -289,9 +289,9 @@ impl RemoteHost {
     }
     pub async fn shutdown(mut self) -> Result<()> {
         self.stop.cancel();
-        if let Some(worker) = self.worker.take() {
-            worker.await??;
-        }
+        // Start sets the worker and only this consuming call takes it.
+        let worker = self.worker.take().expect("the host worker is still owned");
+        worker.await??;
         Ok(())
     }
 }
@@ -1023,11 +1023,14 @@ mod tests {
             Box::pin(async move {
                 calls.fetch_add(1, Ordering::SeqCst);
                 let id = remote_result::session_id(&context.run_id)?;
-                context.store.create(
-                    json!({"prompt":"PUBLIC remote fixture"}),
-                    context.store.home(),
-                    Some(&id),
-                )?;
+                context
+                    .store
+                    .create(
+                        json!({"prompt":"PUBLIC remote fixture"}),
+                        context.store.home(),
+                        Some(&id),
+                    )
+                    .expect("create the remote fixture session");
                 context.store.update(&id, |_| Ok(Some(json!({"status":"running","browser":{"remoteDelivery":{"runId":context.run_id}}}))))?;
                 context.log("PUBLIC driver log").await;
                 let result = json!({"answerText":"PUBLIC café reply","answerMarkdown":"**PUBLIC café reply**"});
@@ -1075,12 +1078,12 @@ mod tests {
     async fn wait_for_health(client: &reqwest::Client, url: &str, (active, queued): (u64, u64)) {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
         loop {
+            tokio::time::sleep(Duration::from_millis(10)).await;
             let status = health(client, url).await;
+            assert!(tokio::time::Instant::now() < deadline, "{status}");
             if status["activeRuns"] == active && status["queuedRuns"] == queued {
                 break;
             }
-            assert!(tokio::time::Instant::now() < deadline, "{status}");
-            tokio::time::sleep(Duration::from_millis(10)).await;
         }
     }
     #[tokio::test]
@@ -1806,8 +1809,8 @@ mod tests {
     async fn start(driver: RunDriver) -> (tempfile::TempDir, SessionStore, RemoteHost) {
         test_start_host(TOKEN, driver).await
     }
-    /// A run with one optional owned artifact; the first call waits for `gate`.
-    fn gated(gate: Arc<tokio::sync::Notify>, artifact: bool) -> RunDriver {
+    /// A run with one owned artifact; the first call waits for `gate`.
+    fn gated(gate: Arc<tokio::sync::Notify>) -> RunDriver {
         let calls = Arc::new(AtomicUsize::new(0));
         Arc::new(move |context| {
             let gate = gate.clone();
@@ -1817,21 +1820,21 @@ mod tests {
                     gate.notified().await;
                 }
                 let id = remote_result::session_id(&context.run_id)?;
-                context.store.create(
-                    json!({"prompt":"PUBLIC remote fixture"}),
-                    context.store.home(),
-                    Some(&id),
-                )?;
-                let mut artifacts = json!([]);
-                if artifact {
-                    let directory = context.store.directory(&id)?.join("artifacts");
-                    crate::storage::private_dir(&directory)?;
-                    let path = directory.join("PUBLIC-owned.txt");
-                    let bytes = b"PUBLIC verified artifact";
-                    std::fs::write(&path, bytes)?;
-                    let descriptor = json!({"runId":context.run_id,"artifactId":Uuid::new_v4().to_string(),"kind":"file","filename":"PUBLIC-owned.txt","mimeType":"text/plain","byteSize":bytes.len(),"sha256":artifacts::sha256(bytes),"sourceUrlKind":"browser-download","transferStatus":"ready"});
-                    artifacts = json!([{"descriptor":descriptor,"filePath":path}]);
-                }
+                context
+                    .store
+                    .create(
+                        json!({"prompt":"PUBLIC remote fixture"}),
+                        context.store.home(),
+                        Some(&id),
+                    )
+                    .expect("create the remote fixture session");
+                let directory = context.store.directory(&id)?.join("artifacts");
+                crate::storage::private_dir(&directory)?;
+                let path = directory.join("PUBLIC-owned.txt");
+                let bytes = b"PUBLIC verified artifact";
+                std::fs::write(&path, bytes)?;
+                let descriptor = json!({"runId":context.run_id,"artifactId":Uuid::new_v4().to_string(),"kind":"file","filename":"PUBLIC-owned.txt","mimeType":"text/plain","byteSize":bytes.len(),"sha256":artifacts::sha256(bytes),"sourceUrlKind":"browser-download","transferStatus":"ready"});
+                let artifacts = json!([{"descriptor":descriptor,"filePath":path}]);
                 let result = json!({"answerText":"PUBLIC reply","answerMarkdown":"PUBLIC reply"});
                 Ok(ProducedRun {
                     captured: result.clone(),
@@ -1847,7 +1850,7 @@ mod tests {
     #[tokio::test]
     async fn model_refusals_keep_the_policy_reason_and_malformed_bodies_stay_invalid() {
         let gate = Arc::new(tokio::sync::Notify::new());
-        let (_home, _store, host) = start(gated(gate, false)).await;
+        let (_home, _store, host) = start(gated(gate)).await;
         let client = client();
         let url = format!("http://{}", host.address);
         for (body, expected) in [
@@ -1870,7 +1873,7 @@ mod tests {
     #[tokio::test]
     async fn queued_runs_hear_their_position_and_ready_artifacts_are_announced() {
         let gate = Arc::new(tokio::sync::Notify::new());
-        let (_home, _store, host) = start(gated(gate.clone(), true)).await;
+        let (_home, _store, host) = start(gated(gate.clone())).await;
         let client = client();
         let url = format!("http://{}", host.address);
         let first = post(&client, &url, json!({"prompt":"PUBLIC first"})).await;
@@ -1900,7 +1903,7 @@ mod tests {
     async fn artifact_route_distinguishes_missing_unavailable_and_unverified_files() {
         let gate = Arc::new(tokio::sync::Notify::new());
         gate.notify_one();
-        let (_home, store, host) = start(gated(gate, true)).await;
+        let (_home, store, host) = start(gated(gate)).await;
         let client = client();
         let url = format!("http://{}", host.address);
         let events = lines(
@@ -1975,3 +1978,6 @@ mod coverage2_tests;
 #[cfg(test)]
 #[path = "remote_host_coverage_tests.rs"]
 mod coverage_tests;
+#[cfg(test)]
+#[path = "remote_host_w4a6_tests.rs"]
+mod w4a6_tests;

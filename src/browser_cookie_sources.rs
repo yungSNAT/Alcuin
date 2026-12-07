@@ -184,11 +184,10 @@ fn entry_kind(path: &Path) -> Result<Option<bool>> {
     }
 }
 fn database(profile: &Path) -> Result<Option<PathBuf>> {
-    let order = if cfg!(windows) {
-        ["Network/Cookies", "Cookies"]
-    } else {
-        ["Cookies", "Network/Cookies"]
-    };
+    #[cfg(windows)]
+    let order = ["Network/Cookies", "Cookies"];
+    #[cfg(not(windows))]
+    let order = ["Cookies", "Network/Cookies"];
     for relative in order {
         let path = profile.join(relative);
         if let Some(directory) = entry_kind(&path)? {
@@ -352,11 +351,11 @@ mod tests {
         (temp, env, root)
     }
     fn profile(root: &Path, name: &str) -> PathBuf {
-        let path = root.join(name).join(if cfg!(windows) {
-            "Network/Cookies"
-        } else {
-            "Cookies"
-        });
+        #[cfg(windows)]
+        let database = "Network/Cookies";
+        #[cfg(not(windows))]
+        let database = "Cookies";
+        let path = root.join(name).join(database);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(&path, b"PUBLIC synthetic database placeholder").unwrap();
         path

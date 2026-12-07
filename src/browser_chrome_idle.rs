@@ -361,10 +361,8 @@ mod tests {
         let executable = {
             use std::os::unix::fs::PermissionsExt;
             let executable = home.path().join("chrome");
-            fs::write(
-                &executable,
-                "#!/bin/sh\nexec /usr/lib/chromium/chromium '--host-resolver-rules=MAP * ~NOTFOUND' --disable-component-update --renderer-process-limit=2 \"$@\"\n",
-            )?;
+            let script = "#!/bin/sh\nexec /usr/lib/chromium/chromium '--host-resolver-rules=MAP * ~NOTFOUND' --disable-component-update --renderer-process-limit=2 \"$@\"\n";
+            fs::write(&executable, script)?;
             fs::set_permissions(&executable, fs::Permissions::from_mode(0o700))?;
             environment.insert("HOME".into(), home.path().to_string_lossy().into());
             environment.insert("PATH".into(), "/usr/bin:/bin".into());
@@ -386,6 +384,7 @@ mod tests {
             "lease",
             "borrowed",
             "explicit-keep",
+            "missing-record",
             "bringup-contention",
             "admission-contention",
             "saved-restart",
@@ -486,6 +485,15 @@ mod tests {
                         connection.keep_browser=true;
                         ensure!(connection.settle_idle(Duration::from_secs(1)).await.is_err(),"Explicit keep preference was ignored");
                         connection.keep_browser=false;
+                    }
+                    "missing-record"=>{
+                        let path=profile.join("oracle-chrome-native.json");
+                        let record=read_record(&path)?.context("No fixture launch record")?;
+                        fs::remove_file(&path)?;
+                        let refused=connection.settle_idle(Duration::from_secs(2)).await;
+                        atomic_json(&path,&record)?;
+                        ensure!(refused.is_err_and(|error|error.to_string()=="Persistent launch record is unavailable"),"Missing launch record was not refused");
+                        ensure!(identity.liveness()==Liveness::Alive,"Missing launch record refusal closed Chrome");
                     }
                     "bringup-contention" | "admission-contention"=>{
                         let lock=DirectoryLock::acquire(&profile.join(if case=="bringup-contention" {"oracle-browser-bringup.lock"} else {"oracle-tab-leases.lock"}),Duration::from_secs(1))?;

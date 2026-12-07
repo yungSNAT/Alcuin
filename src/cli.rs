@@ -663,11 +663,12 @@ async fn subcommand(
         "recover-remote" => recover_remote_command(&store, sub, &cwd).await,
         "doctor" => doctor(&store, matches, sub, &env, &cwd),
         "project-sources" => project_sources_command(store, matches, sub, env, cwd).await,
-        "tui" => bail!(
+        // Clap yields only the captured commands (checked against COMMANDS by
+        // `every_captured_command_is_dispatched_and_keeps_its_own_help`), and every other one
+        // has an arm above, so this is `tui`.
+        _ => bail!(
             "alcuin tui is not supported in this build: the terminal UI is not included. Use `alcuin status` and `alcuin session <id>`."
         ),
-        // Clap yields only the captured commands, and every one in COMMANDS has an arm.
-        _ => bail!("Unknown command {name}."),
     }
 }
 /// The `browser-health` command.
@@ -769,13 +770,13 @@ async fn bridge_command(
             "no-test",
             "print-env",
         ],
-        "codex-config" | "claude-config" => &[
+        // cli_commands.json gives bridge only these children, so this is a config snippet.
+        _ => &[
             "print-token",
             "local-browser",
             "oracle-home-dir",
             "browser-profile-dir",
         ],
-        _ => bail!("Bridge {operation} is not yet qualified in the Rust candidate"),
     };
     require_flags(child, allowed)?;
     let mut options = json!({});

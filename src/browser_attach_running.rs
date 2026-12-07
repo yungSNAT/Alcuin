@@ -51,20 +51,23 @@ fn roots(environment: &Environment) -> Result<Vec<PathBuf>> {
             .get(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
             .context("Browser attachment has no user home")?,
     );
-    Ok(if cfg!(windows) {
-        vec![
-            environment
-                .get("LOCALAPPDATA")
-                .map(PathBuf::from)
-                .unwrap_or_else(|| home.join("AppData/Local")),
-        ]
-    } else if cfg!(target_os = "macos") {
-        vec![home.join("Library/Application Support")]
-    } else if cfg!(target_os = "linux") {
-        vec![home.join(".config"), home.join("snap")]
-    } else {
+    #[cfg(windows)]
+    let roots = vec![
+        environment
+            .get("LOCALAPPDATA")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home.join("AppData/Local")),
+    ];
+    #[cfg(target_os = "macos")]
+    let roots = vec![home.join("Library/Application Support")];
+    #[cfg(target_os = "linux")]
+    let roots = vec![home.join(".config"), home.join("snap")];
+    #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
+    let roots = {
+        let _ = home;
         vec![]
-    })
+    };
+    Ok(roots)
 }
 fn check(deadline: Instant, cancel: &CancellationToken) -> Result<Duration> {
     ensure!(
@@ -410,7 +413,8 @@ mod tests {
                 metadata(&original, 9222, "PUBLIC-foreign", 2000);
                 assert!(candidate.validate().is_err());
             }
-            Err(error) if cfg!(windows) && error.kind() == std::io::ErrorKind::PermissionDenied => {
+            #[cfg(windows)]
+            Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
                 candidate.validate().unwrap();
             }
             Err(error) => panic!("Fixture directory replacement failed: {error}"),

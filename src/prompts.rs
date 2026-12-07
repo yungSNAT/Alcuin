@@ -252,14 +252,17 @@ fn pattern_root(pattern: &Path) -> PathBuf {
 }
 /// Whether `path` lies under `root`, ignoring letter case on Windows as its file systems do.
 pub(crate) fn within(path: &Path, root: &Path) -> bool {
-    if cfg!(windows) {
+    #[cfg(windows)]
+    {
         let fold = |path: &Path| {
             path.components()
                 .map(|part| part.as_os_str().to_string_lossy().to_lowercase())
                 .collect::<Vec<_>>()
         };
         fold(path).starts_with(&fold(root))
-    } else {
+    }
+    #[cfg(not(windows))]
+    {
         path.starts_with(root)
     }
 }

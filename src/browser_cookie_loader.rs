@@ -216,11 +216,10 @@ pub(crate) fn synthetic_source(home: &Path) -> (PathBuf, Environment) {
         crate::browser_cookie_keys::synthetic_local_state(),
     )
     .unwrap();
-    let hex = if cfg!(windows) {
-        "7631302424242424242424242424241792d43a8fc0d3add833278b0c41f5376f5ea3889d1dae96fa7c9c32a95aec82525e13c93407877fba29dbde3783d4f3d4cc623e1bd975878e24f7a1a1d2569143d0fc"
-    } else {
-        "763130b6bfa63c66774b16309c3b492b56bc030f5dbcf34e106dd42f933295edd1dec4e164c358c7f2b717359ba1a626ceb27fc4797ce337e7360a34da93a063f1b9ca"
-    };
+    #[cfg(windows)]
+    let hex = "7631302424242424242424242424241792d43a8fc0d3add833278b0c41f5376f5ea3889d1dae96fa7c9c32a95aec82525e13c93407877fba29dbde3783d4f3d4cc623e1bd975878e24f7a1a1d2569143d0fc";
+    #[cfg(not(windows))]
+    let hex = "763130b6bfa63c66774b16309c3b492b56bc030f5dbcf34e106dd42f933295edd1dec4e164c358c7f2b717359ba1a626ceb27fc4797ce337e7360a34da93a063f1b9ca";
     let encrypted: Vec<u8> = hex
         .as_bytes()
         .as_chunks::<2>()

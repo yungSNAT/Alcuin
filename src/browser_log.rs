@@ -176,26 +176,22 @@ fn control_plan(config: &Value) -> Vec<String> {
         );
         ("launch headless Chrome", false)
     } else if config["hideWindow"] == true {
-        guidance.push(
-            if cfg!(target_os = "macos") {
-                "On macOS, Alcuin launches Chrome off-screen while keeping the page rendered."
-            } else {
-                "--browser-hide-window has no effect on Windows or Linux; Chrome stays visible."
-            }
-            .into(),
+        #[cfg(target_os = "macos")]
+        let (control, hidden) = (
+            "launch Chrome in hidden-window mode",
+            "On macOS, Alcuin launches Chrome off-screen while keeping the page rendered.",
         );
+        #[cfg(not(target_os = "macos"))]
+        let (control, hidden) = (
+            "launch visible Chrome",
+            "--browser-hide-window has no effect on Windows or Linux; Chrome stays visible.",
+        );
+        guidance.push(hidden.into());
         guidance.push(
             "For the calmest shared-desktop flow, prefer --browser-attach-running or --remote-chrome."
                 .into(),
         );
-        (
-            if cfg!(target_os = "macos") {
-                "launch Chrome in hidden-window mode"
-            } else {
-                "launch visible Chrome"
-            },
-            true,
-        )
+        (control, true)
     } else {
         guidance.push(if config["manualLogin"] == true {
             "Manual-login mode may show the persistent Alcuin Chrome profile for sign-in or automation.".into()
@@ -811,12 +807,18 @@ mod tests {
         assert!(
             text.contains("\n[verbose] Browser will paste file contents inline (no uploads).\n")
         );
-        let hidden = if cfg!(target_os = "macos") {
-            "\n[browser] Browser control: launch Chrome in hidden-window mode; may focus/control the browser UI.\n[browser] Browser guidance: On macOS, Alcuin launches Chrome off-screen while keeping the page rendered.\n"
-        } else {
-            "\n[browser] Browser control: launch visible Chrome; may focus/control the browser UI.\n[browser] Browser guidance: --browser-hide-window has no effect on Windows or Linux; Chrome stays visible.\n"
-        };
+        #[cfg(target_os = "macos")]
+        let hidden = "\n[browser] Browser control: launch Chrome in hidden-window mode; may focus/control the browser UI.\n[browser] Browser guidance: On macOS, Alcuin launches Chrome off-screen while keeping the page rendered.\n";
+        #[cfg(not(target_os = "macos"))]
+        let hidden = "\n[browser] Browser control: launch visible Chrome; may focus/control the browser UI.\n[browser] Browser guidance: --browser-hide-window has no effect on Windows or Linux; Chrome stays visible.\n";
         assert!(text.contains(hidden), "{text}");
+        // A session saved without a browser config prints it as null, with nothing to redact.
+        let bare = header(
+            &json!({"model":"gpt-6-pro","options":{"verbose":true}}),
+            &request(5, None),
+        )
+        .unwrap();
+        assert!(bare.contains("[verbose] Browser config: null"), "{bare}");
     }
     #[test]
     fn quiet_runs_print_only_the_reference_keyword_browser_lines() {
@@ -862,9 +864,7 @@ mod tests {
         assert!(
             lines[5].ends_with(
                 " \u{b7} Pro[browser] \u{b7} \u{2191}1.5k \u{2193}5 \u{21bb}0 \u{394}1.5k"
-            ),
-            "{}",
-            lines[5]
+            )
         );
         assert_eq!(lines[6], "files=2");
         assert_eq!(lines.len(), 7);

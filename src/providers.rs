@@ -1409,12 +1409,9 @@ mod tests {
             );
         }
         let (route, _) = route("https://public.openai.azure.com", &Environment::new());
-        assert!(
-            missing_key_message(&route)
-                .starts_with("Missing AZURE_OPENAI_API_KEY (or OPENAI_API_KEY)."),
-            "{}",
-            missing_key_message(&route)
-        );
+        let message = missing_key_message(&route);
+        let expected = "Missing AZURE_OPENAI_API_KEY (or OPENAI_API_KEY).";
+        assert!(message.starts_with(expected), "{message}");
     }
 }
 #[cfg(test)]

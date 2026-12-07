@@ -296,11 +296,8 @@ mod tests {
         let started = Instant::now();
         let replies = handshake(Command::new(&server), &home.join("mcp.jsonl")).unwrap();
         assert_eq!(replies, "PUBLIC-replies\n");
-        assert!(
-            started.elapsed() < Duration::from_millis(1_500),
-            "{:?}",
-            started.elapsed()
-        );
+        let elapsed = started.elapsed();
+        assert!(elapsed < Duration::from_millis(1_500), "{elapsed:?}");
         fs::remove_dir_all(&home).unwrap();
     }
 

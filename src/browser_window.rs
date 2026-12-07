@@ -172,10 +172,28 @@ pub(crate) async fn configure(
     timeout: Duration,
     cancel: &CancellationToken,
 ) -> Result<()> {
+    configure_on(
+        page,
+        profile,
+        config,
+        cfg!(target_os = "macos"),
+        timeout,
+        cancel,
+    )
+    .await
+}
+async fn configure_on(
+    page: &Cdp,
+    profile: &ProfileRegistry,
+    config: &Value,
+    macos: bool,
+    timeout: Duration,
+    cancel: &CancellationToken,
+) -> Result<()> {
     if config["headless"] == true {
         return Ok(());
     }
-    if cfg!(target_os = "macos") {
+    if macos {
         let hidden = config["hideWindow"] == true;
         let restore = saved(profile);
         if hidden || restore.is_some() {
@@ -463,3 +481,6 @@ mod tests {
 #[cfg(test)]
 #[path = "browser_window_coverage_tests.rs"]
 mod coverage_tests;
+#[cfg(test)]
+#[path = "browser_window_w4a4_tests.rs"]
+mod w4a4_tests;

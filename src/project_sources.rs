@@ -622,21 +622,21 @@ pub(crate) async fn run(
         Ok::<_,anyhow::Error>(json!({"status":"ok","operation":request.operation,"projectUrl":request.project_url,"dryRun":false,"sourcesBefore":before,"sourcesAfter":after,"plannedUploads":upload_plan(request.files),"added":added,"warnings":[],"tookMs":started.elapsed().as_millis() as u64}))
     }.await;
     drop(termination);
-    let cleanup = if operation.is_ok() {
-        if let Some(owned) = target.as_mut() {
-            if terminate {
-                match owned
-                    .close_until(std::time::Instant::now() + Duration::from_secs(1))
-                    .await
-                {
-                    Ok(()) => owned.release_retired_lease(),
-                    Err(error) => Err(error),
-                }
-            } else {
-                owned.close_preserving_browser(Duration::from_secs(1)).await
+    // The operation sets `target` before it can succeed or take a reservation, and nothing
+    // clears it before this point.
+    let cleanup = if operation.is_ok()
+        && let Some(owned) = target.as_mut()
+    {
+        if terminate {
+            match owned
+                .close_until(std::time::Instant::now() + Duration::from_secs(1))
+                .await
+            {
+                Ok(()) => owned.release_retired_lease(),
+                Err(error) => Err(error),
             }
         } else {
-            Ok(())
+            owned.close_preserving_browser(Duration::from_secs(1)).await
         }
     } else {
         let quarantine = match (reservation.as_mut(), target.as_ref()) {
@@ -649,10 +649,7 @@ pub(crate) async fn run(
                 )
                 .await
             }
-            (Some(_), None) => Err(anyhow::anyhow!(
-                "Sources cleanup has no original target; retaining recovery"
-            )),
-            (None, _) => Ok(()),
+            _ => Ok(()),
         };
         let disposition = if bootstrap.is_some()
             && reservation.is_none()
@@ -997,6 +994,11 @@ pub(crate) async fn native_surface_scope_cases(page: &crate::cdp::Cdp) -> Result
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Records each progress line a run logs.
+    fn recorder(lines: &std::sync::Mutex<Vec<String>>) -> impl Fn(&str) + Sync + '_ {
+        move |line| lines.lock().unwrap().push(line.to_owned())
+    }
     #[tokio::test]
     async fn a_kept_owned_chrome_is_logged_with_its_port_and_profile() {
         use crate::browser_chrome::AttachmentEndpoint;
@@ -1380,7 +1382,7 @@ mod tests {
             home.path(),
             &CancellationToken::new(),
             None,
-            &|line| lines.lock().unwrap().push(line.to_owned()),
+            &recorder(&lines),
         )
         .await;
         assert!(result.is_err());
@@ -1612,7 +1614,11 @@ mod tests {
                     }
                     return json!({});
                 }
-                "Runtime.evaluate" => {
+                method => {
+                    assert_eq!(
+                        method, "Runtime.evaluate",
+                        "Unaccounted Sources page method"
+                    );
                     let expression = params["expression"].as_str().unwrap();
                     if expression.contains("alcuin-dom:submission") {
                         json!(true)
@@ -1655,16 +1661,14 @@ mod tests {
                     } else if expression.contains("JSON.stringify(cfg.names)") {
                         assert_eq!(arguments(expression)[0]["names"], json!(selected));
                         json!(fault != "selection")
-                    } else if expression.contains("delete window.__oracleProjectSourcesUpload") {
-                        json!(true)
                     } else {
-                        panic!(
-                            "Unaccounted Sources expression: {}",
-                            expression.chars().take(120).collect::<String>()
+                        assert!(
+                            expression.contains("delete window.__oracleProjectSourcesUpload"),
+                            "Unaccounted Sources expression: {expression}"
                         );
+                        json!(true)
                     }
                 }
-                other => panic!("Unaccounted Sources page method {other}"),
             };
             json!({"result":{"value":value}})
         }
@@ -1882,7 +1886,8 @@ mod tests {
                     url = params["url"].as_str().unwrap().to_owned();
                     json!({"frameId":"PUBLIC-frame"})
                 }
-                "Runtime.evaluate" => {
+                method => {
+                    assert_eq!(method, "Runtime.evaluate", "Unaccounted run method");
                     let expression = params["expression"].as_str().unwrap();
                     let value = if expression == "document.readyState" {
                         json!("complete")
@@ -1891,10 +1896,9 @@ mod tests {
                             json!({"ready":true})
                         } else if expression.contains(LIST) && fault == "list" {
                             json!({"ok":false,"error":"PUBLIC list failure"})
-                        } else if expression.contains(LIST) {
-                            json!({"ok":true,"sources":[row("PUBLIC-notes.txt",0)]})
                         } else {
-                            panic!("Unaccounted Sources body")
+                            assert!(expression.contains(LIST), "Unaccounted Sources body");
+                            json!({"ok":true,"sources":[row("PUBLIC-notes.txt",0)]})
                         }
                     } else if expression.contains("alcuin-dom:submission") {
                         json!(true)
@@ -1902,19 +1906,17 @@ mod tests {
                         json!({"ok":true,"status":200,"sessionAuthenticated":true})
                     } else if expression.contains("alcuin-dom:unused-blank") {
                         json!(url == "about:blank")
-                    } else if expression.contains("searchParams.get('tab')==='sources'") {
+                    } else {
+                        assert!(
+                            expression.contains("searchParams.get('tab')==='sources'"),
+                            "Unaccounted run expression: {expression}"
+                        );
                         // The project page finishes loading on the second look.
                         loaded += 1;
                         json!(loaded > 1)
-                    } else {
-                        panic!(
-                            "Unaccounted run expression: {}",
-                            expression.chars().take(120).collect::<String>()
-                        )
                     };
                     json!({"result":{"value":value}})
                 }
-                other => panic!("Unaccounted run method {other}"),
             }
         }
     }
@@ -1984,7 +1986,7 @@ mod tests {
                     home.path(),
                     &cancel,
                     bootstrap,
-                    &|line| lines.lock().unwrap().push(line.to_owned()),
+                    &recorder(&lines),
                 ),
             )
             .await;
@@ -2212,6 +2214,7 @@ mod tests {
         )
         .unwrap()
         .unwrap();
+        let lines = std::sync::Mutex::new(Vec::<String>::new());
         let attempt = async |config: Value, environment: &Environment| {
             run(
                 Request {
@@ -2224,7 +2227,7 @@ mod tests {
                 home.path(),
                 &CancellationToken::new(),
                 Some(&batch),
-                &|_| {},
+                &recorder(&lines),
             )
             .await
             .unwrap_err()
@@ -2263,7 +2266,7 @@ mod tests {
             home.path(),
             &CancellationToken::new(),
             None,
-            &|_| {},
+            &recorder(&lines),
         )
         .await
         .unwrap_err()
@@ -2276,6 +2279,8 @@ mod tests {
             ) && error.contains("PUBLIC-manual-profile, separate from your normal Chrome profile."),
             "{error}"
         );
+        // Every refusal precedes any progress line.
+        assert!(lines.lock().unwrap().is_empty());
     }
 }
 #[cfg(test)]

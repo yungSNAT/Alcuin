@@ -2121,3 +2121,6 @@ mod coverage2_tests;
 #[cfg(test)]
 #[path = "execution_coverage_tests.rs"]
 mod coverage_tests;
+#[cfg(test)]
+#[path = "execution_w4a5_tests.rs"]
+mod w4a5_tests;

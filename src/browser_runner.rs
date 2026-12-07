@@ -2930,11 +2930,6 @@ async fn run_owned(
     };
     let mut answer = String::new();
     let outcome = async {
-        let selection = if config["resumeConversationUrl"].is_string() {
-            Selection::Verify
-        } else {
-            Selection::Choose
-        };
         if alternate.is_none() {
             let hint = crate::browser_page::LoginHint {
                 applied_cookies,
@@ -2958,7 +2953,7 @@ async fn run_owned(
         } else if grok {
             Box::pin(grok::deliver(store,id,witness,&committed,target,endpoint,&creator,&mut reservation,bringup,deferred_reconciliation,limits,cancel)).await?
         } else {
-            Box::pin(deliver(store, id, witness, &mut committed, target, endpoint, TargetAuthority::Created(Some(&creator)), selection, &config, &mut reservation, bringup, deferred_reconciliation, limits, cancel)).await?
+            Box::pin(deliver(store, id, witness, &mut committed, target, endpoint, TargetAuthority::Created(Some(&creator)), Selection::Choose, &config, &mut reservation, bringup, deferred_reconciliation, limits, cancel)).await?
         };
         let Delivered { model, thinking, receipt, text, outcome: outcome_witness } = delivered;
         let text = text.as_str();
@@ -3379,17 +3374,8 @@ async fn deliver(
         json!({"temporaryChat":{"verified":true,"source":"chatgpt-live-ui","capturedAt":timestamp()}}),
     )?;
     crate::perf::phase("mode-selection", None);
-    let (model, thinking, effective) = choose_pair(
-        store,
-        id,
-        reservation,
-        selection,
-        authority,
-        config,
-        limits,
-        cancel,
-    )
-    .await?;
+    let (model, thinking, effective) =
+        choose_pair(store, id, reservation, selection, config, limits, cancel).await?;
     let selected_level = match thinking.requested_level {
         policy::ThinkingTime::Pro => "pro",
         policy::ThinkingTime::ExtraHigh => "extra-high",
@@ -3627,21 +3613,19 @@ async fn deliver(
         outcome: outcome_witness,
     })
 }
-#[allow(clippy::too_many_arguments)] // Each witness and the exact target authority stay explicit.
-/// Selects the run's model and thinking effort, or verifies the current pair, and seals the
-/// selection.
+/// Selects the run's model and thinking effort, or verifies a borrowed tab's current pair, and
+/// seals the selection.
 async fn choose_pair(
     store: &SessionStore,
     id: &str,
     reservation: &mut RendererReservation,
     selection: Selection,
-    authority: TargetAuthority<'_>,
     config: &Value,
     limits: &RunnerLimits,
     cancel: &CancellationToken,
 ) -> Result<(policy::ModelEvidence, policy::ThinkingEvidence, String)> {
-    let selected = match (selection, authority) {
-        (Selection::Choose, _) => {
+    let selected = match selection {
+        Selection::Choose => {
             reservation
                 .select_pair(
                     config["modelStrategy"].as_str().unwrap_or("select"),
@@ -3653,27 +3637,13 @@ async fn choose_pair(
                 .await
         }
         // A borrowed tab is verified against Alcuin's Pro default unless a saved effort exists.
-        (Selection::Verify, TargetAuthority::Borrowed) => {
+        Selection::Verify => {
             reservation
                 .verify_pair(
                     config["desiredModel"]
                         .as_str()
                         .context("Borrowed browser run has no saved model")?,
                     config["thinkingTime"].as_str().unwrap_or("pro"),
-                    limits.command,
-                    cancel,
-                )
-                .await
-        }
-        (Selection::Verify, _) => {
-            reservation
-                .verify_pair(
-                    config["desiredModel"]
-                        .as_str()
-                        .context("Browser follow-up has no saved model")?,
-                    config["thinkingTime"]
-                        .as_str()
-                        .context("Browser follow-up has no saved thinking effort")?,
                     limits.command,
                     cancel,
                 )
@@ -4128,12 +4098,11 @@ async fn run_borrowed(
         startup.release()?;
     }
     let config = store.require(id)?["browser"]["config"].clone();
-    let resumed = config["resumeConversationUrl"].is_string();
     let _dialogs = dismiss_dialogs(store, id, target.page(), limits, cancel).await?;
     clear_stale_conversation_cookies(store, id, target, &config, limits, cancel).await?;
-    if resumed {
-        let (url, expected) = navigation_destination(&config)?;
-        navigate_exact(target.page(), &url, &expected, limits, cancel).await?;
+    // Preparation refuses a resume URL; a saved record carrying one is refused here too.
+    if config["resumeConversationUrl"].is_string() {
+        navigation_destination(&config)?;
     }
     let profile = target.lease().profile().path().to_owned();
     ensure_not_blocked(store, id, target.page(), &config, &profile, limits, cancel).await?;
@@ -4149,7 +4118,7 @@ async fn run_borrowed(
     )
     .await?;
     // Reference resetWorkConversation: a borrowed tab in Work mode opens the configured chat.
-    if !resumed && browser_dom::work_mode_selected(target.page(), limits.command, cancel).await? {
+    if browser_dom::work_mode_selected(target.page(), limits.command, cancel).await? {
         let (url, expected) = navigation_destination(&config)?;
         navigate_exact(target.page(), &url, &expected, limits, cancel).await?;
         ensure_not_blocked(store, id, target.page(), &config, &profile, limits, cancel).await?;

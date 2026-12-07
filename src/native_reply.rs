@@ -571,3 +571,6 @@ mod coverage_tests;
 #[cfg(test)]
 #[path = "native_reply_tests.rs"]
 mod tests;
+#[cfg(test)]
+#[path = "native_reply_w4a5_tests.rs"]
+mod w4a5_tests;

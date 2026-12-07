@@ -3239,3 +3239,6 @@ mod coverage2_tests;
 #[cfg(test)]
 #[path = "browser_profile_coverage_tests.rs"]
 mod coverage_tests;
+#[cfg(test)]
+#[path = "browser_profile_w4a4_tests.rs"]
+mod w4a4_tests;

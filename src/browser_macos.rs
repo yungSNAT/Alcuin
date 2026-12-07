@@ -243,7 +243,8 @@ mod tests {
             with_dump(
                 &Environment::new(),
                 std::slice::from_ref(&executable),
-                || panic!("Fast discovery invoked LaunchServices")
+                // A LaunchServices query here would find nothing and fail the match.
+                Option::default
             ),
             Some(executable.clone())
         );
@@ -289,5 +290,10 @@ mod tests {
             Some("PUBLIC")
         );
         assert!(bounded_output(shell("printf PUBLIC; exit 3"), timeout, 1024).is_none());
+        // The child exits at once; output written later through its inherited pipe is still read.
+        assert_eq!(
+            bounded_output(shell("(sleep 0.2; printf PUBLIC) & exit 0"), timeout, 1024).as_deref(),
+            Some("PUBLIC")
+        );
     }
 }

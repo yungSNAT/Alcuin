@@ -721,18 +721,52 @@ mod tests {
             .unwrap();
         assert!(!output.contains(&format!(":{port}")), "{output}");
         // A developer's own Chrome on the default port may list tabs; otherwise none are found.
-        if !output.contains("127.0.0.1:9222") {
-            assert_eq!(
-                output,
-                "No live ChatGPT tabs found on known Chrome DevTools endpoints.\n"
-            );
-        }
+        let none = "No live ChatGPT tabs found on known Chrome DevTools endpoints.\n";
+        let expected = output.contains("127.0.0.1:9222") || output == none;
+        assert!(expected, "{output}");
         let cancel = CancellationToken::new();
         cancel.cancel();
         assert_eq!(
             tabs_status(&store, &cancel).await.unwrap_err().to_string(),
             "Browser tab listing cancelled"
         );
+    }
+    #[tokio::test]
+    async fn tab_status_lists_a_saved_endpoint_tab_even_when_it_cannot_be_inspected() {
+        use crate::cdp::fake::{self, Reply};
+        let home = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(home.path().join(".oracle"));
+        let tab = json!({"targetId":"PUBLIC-tab","type":"page","title":"PUBLIC",
+            "url":"https://chatgpt.com/c/public-conversation"});
+        let infos = json!({"targetInfos":[tab.clone()]});
+        let chrome = fake::browser(json!([tab]), move |request| {
+            if request.method == "Target.getTargets" {
+                Reply::Result(infos.clone())
+            } else {
+                Reply::Error("PUBLIC inspection refused".into())
+            }
+        })
+        .await;
+        let port: u16 = chrome.http().rsplit(':').next().unwrap().parse().unwrap();
+        let id = store
+            .create(json!({"prompt":"PUBLIC prompt"}), home.path(), None)
+            .unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let socket = chrome.browser_ws();
+        store
+            .update(&id, |_| {
+                Ok(Some(json!({"browser":{"runtime":{"chromeHost":"127.0.0.1",
+                    "chromePort":port,"chromeBrowserWSEndpoint":socket.as_str()}}})))
+            })
+            .unwrap();
+        let output = tabs_status(&store, &CancellationToken::new())
+            .await
+            .unwrap();
+        let header = format!("Browser Tabs 127.0.0.1:{port}\n");
+        assert!(output.contains(&header), "{output}");
+        assert!(!output.contains("No live ChatGPT tabs"), "{output}");
     }
 }
 #[cfg(test)]
