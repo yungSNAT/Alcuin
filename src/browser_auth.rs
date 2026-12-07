@@ -675,6 +675,7 @@ pub(crate) fn decode_start_gate(
 
 #[cfg(test)]
 mod tests {
+    fn discard_log(_: &str) {}
     use super::*;
     #[test]
     fn malformed_copy_selection_never_falls_back_to_another_cookie_account() {
@@ -729,7 +730,7 @@ mod tests {
             &env,
             home.path(),
             &CancellationToken::new(),
-            &|_| {},
+            &discard_log,
         )
         .await
         .unwrap();
@@ -820,7 +821,7 @@ mod tests {
             &env,
             home.path(),
             &CancellationToken::new(),
-            &|_| {},
+            &discard_log,
         )
         .await
         .unwrap();
@@ -835,7 +836,7 @@ mod tests {
             trigger.cancel();
         });
         let started = std::time::Instant::now();
-        let error = read_ordinary_logged(&missing, &env, home.path(), &cancel, &|_| {})
+        let error = read_ordinary_logged(&missing, &env, home.path(), &cancel, &discard_log)
             .await
             .unwrap_err()
             .to_string();
@@ -849,7 +850,7 @@ mod tests {
                 &env,
                 home.path(),
                 &CancellationToken::new(),
-                &|_| {}
+                &discard_log
             )
             .await
             .is_err()
@@ -886,7 +887,7 @@ mod tests {
                 &env,
                 home.path(),
                 &CancellationToken::new(),
-                &|_| {},
+                &discard_log,
             )
             .await
             .unwrap_err()

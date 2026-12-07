@@ -24,11 +24,7 @@ pub(crate) fn model_selection_evidence(meta: &Value, model: &Value) -> String {
         crate::policy::nonempty(model["resolvedLabel"].as_str()).unwrap_or("(unavailable)"),
         field(&model["status"]),
         model["strategy"].as_str().unwrap_or("(default)"),
-        if model["verified"] == true {
-            "yes"
-        } else {
-            "no"
-        },
+        crate::browser_sessions::yes_no(&model["verified"]),
         field(&model["source"]),
         field(&model["capturedAt"]),
     )
@@ -39,16 +35,8 @@ pub(crate) fn thinking_effort_evidence(thinking: &Value) -> String {
         field(&thinking["requestedLevel"]),
         field(&thinking["status"]),
         crate::policy::nonempty(thinking["resolvedLabel"].as_str()).unwrap_or("(none)"),
-        if thinking["verified"] == true {
-            "yes"
-        } else {
-            "no"
-        },
-        if thinking["strictFailClosed"] == true {
-            "yes"
-        } else {
-            "no"
-        },
+        crate::browser_sessions::yes_no(&thinking["verified"]),
+        crate::browser_sessions::yes_no(&thinking["strictFailClosed"]),
         thinking["targetModelKind"].as_str().unwrap_or("(none)"),
         thinking["observedModelKind"].as_str().unwrap_or("(none)"),
         field(&thinking["source"]),

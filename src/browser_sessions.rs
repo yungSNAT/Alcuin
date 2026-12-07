@@ -462,7 +462,7 @@ pub fn harvest_summary(id: &str, snapshot: &HarvestSnapshot) -> String {
     summary
 }
 
-fn yes_no(value: &Value) -> &'static str {
+pub(crate) fn yes_no(value: &Value) -> &'static str {
     if value == true { "yes" } else { "no" }
 }
 
