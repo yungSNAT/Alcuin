@@ -697,6 +697,15 @@ async fn browser_health_command(
             input[target] = value.clone();
         }
     }
+    if let Some(value) = loaded.config["browser"].get("remoteChrome") {
+        let endpoint = crate::remote_service::endpoint(value)?;
+        if endpoint.is_object() {
+            input["remoteChrome"] = endpoint;
+            if let Some(ws) = loaded.config["browser"].get("remoteChromeBrowserWSEndpoint") {
+                input["remoteChromeBrowserWSEndpoint"] = ws.clone();
+            }
+        }
+    }
     input["desiredModel"] = json!(
         text(matches, "model")
             .or(loaded.config["model"].as_str())
