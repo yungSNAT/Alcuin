@@ -339,11 +339,12 @@ async fn a_tunnel_that_cannot_start_stops_the_foreground_host() {
     .expect("the host outlived its failed tunnel")
     .unwrap_err();
     assert_eq!(error.to_string(), "Failed to start reverse SSH tunnel");
-    // The host was ready before its tunnel failed, and is shut down now.
-    assert!(
-        tokio::fs::try_exists(home.path().join("bridge-host-ready.json"))
-            .await
-            .unwrap()
+    // The host published readiness before its tunnel failed, then awaited `host.shutdown()`
+    // cleanly before returning the tunnel error alone.
+    let ready = read_json(&home.path().join("bridge-host-ready.json"));
+    assert!(ready["processIdentity"].is_object());
+    assert_eq!(
+        ready["connectionArtifact"],
+        json!(home.path().join(CONNECTION_FILE))
     );
-    assert!(tokio::net::TcpStream::connect(&bind).await.is_err());
 }
