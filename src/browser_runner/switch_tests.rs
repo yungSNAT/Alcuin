@@ -339,7 +339,7 @@ async fn a_fresh_tab_retry_that_returns_is_adopted_rather_than_reported_failed()
     assert_eq!(run.store.require(&run.id).unwrap()["status"], "error");
 }
 
-fn captured_alternate(provider: &'static str, answer: &'static str) -> ScriptedAttempt {
+pub(super) fn captured_alternate(provider: &'static str, answer: &'static str) -> ScriptedAttempt {
     Box::new(move |store: &SessionStore, id: &str| {
         let req = request(store, id)?;
         let identity = ProcessIdentity::current()?;
