@@ -1876,7 +1876,19 @@ pub(crate) async fn launch_detached_with_bootstrap(
         .stdout(Stdio::null())
         .stderr(Stdio::null());
     #[cfg(unix)]
-    crate::process::new_session(&mut command);
+    {
+        use std::os::unix::process::CommandExt;
+        // SAFETY: setsid is async-signal-safe and does not access parent memory.
+        unsafe {
+            command.pre_exec(|| {
+                if libc::setsid() < 0 {
+                    Err(std::io::Error::last_os_error())
+                } else {
+                    Ok(())
+                }
+            });
+        }
+    }
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;

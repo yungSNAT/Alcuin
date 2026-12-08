@@ -150,9 +150,20 @@ async fn reverse_tunnel(
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
-        // Each attempt owns its process group, including OpenSSH proxy helpers.
         #[cfg(unix)]
-        crate::process::new_session(&mut command);
+        {
+            use std::os::unix::process::CommandExt;
+            // Each attempt owns its process group, including OpenSSH proxy helpers.
+            unsafe {
+                command.pre_exec(|| {
+                    if libc::setsid() < 0 {
+                        Err(std::io::Error::last_os_error())
+                    } else {
+                        Ok(())
+                    }
+                });
+            }
+        }
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
@@ -584,7 +595,19 @@ async fn background(
         .stdout(log.try_clone()?)
         .stderr(log);
     #[cfg(unix)]
-    crate::process::new_session(&mut command);
+    {
+        use std::os::unix::process::CommandExt;
+        // SAFETY: setsid is async-signal-safe and touches no parent memory.
+        unsafe {
+            command.pre_exec(|| {
+                if libc::setsid() < 0 {
+                    Err(std::io::Error::last_os_error())
+                } else {
+                    Ok(())
+                }
+            });
+        }
+    }
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;

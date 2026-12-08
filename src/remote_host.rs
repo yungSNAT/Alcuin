@@ -1077,14 +1077,12 @@ mod tests {
     }
     async fn wait_for_health(client: &reqwest::Client, url: &str, (active, queued): (u64, u64)) {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-        loop {
+        while {
             tokio::time::sleep(Duration::from_millis(10)).await;
             let status = health(client, url).await;
             assert!(tokio::time::Instant::now() < deadline, "{status}");
-            if status["activeRuns"] == active && status["queuedRuns"] == queued {
-                break;
-            }
-        }
+            status["activeRuns"] != active || status["queuedRuns"] != queued
+        } {}
     }
     #[tokio::test]
     async fn stalled_headers_return_timeout_without_changing_malformed_request_errors() {

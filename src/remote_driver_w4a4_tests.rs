@@ -115,3 +115,28 @@ fn a_saved_capture_is_delivered_once_with_its_registration_warning() {
         "Browser run cancelled after capture"
     );
 }
+
+#[tokio::test]
+async fn run_with_delivers_captured_output_through_finish() {
+    let (_home, driver, context) = fixture();
+    let answer = "PUBLIC run_with delivered answer";
+    let produced = driver
+        .run_with(context, |store, id, _, _, cancel, hook| async move {
+            let receipt =
+                artifacts::capture(&store, &id, "PUBLIC-answer.md", answer.as_bytes(), &cancel)?;
+            store.update(&id, |current| {
+                Ok(Some(json!({
+                    "browser": merge_object(&current["browser"], &json!({
+                        "capturedAnswer": receipt,
+                        "runtime": {"acceptedObservation": {"providerText": answer}}
+                    }))
+                })))
+            })?;
+            let native = remote_protocol::captured(&store, &id)?;
+            hook(native)?;
+            Ok(json!({}))
+        })
+        .await
+        .unwrap();
+    assert_eq!(produced.result["answerText"], answer);
+}

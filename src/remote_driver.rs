@@ -190,20 +190,48 @@ impl BrowserDriver {
         context.store.update(&id,|current|Ok(Some(json!({"browser":merge_object(&current["browser"],&json!({"remoteDelivery":{"runId":context.run_id,"acknowledged":false,"producerFinished":false}}))}))))?;
         Ok(id)
     }
-    async fn run(&self, context: RunContext) -> Result<ProducedRun> {
+    async fn run_with<F, Fut>(&self, context: RunContext, native: F) -> Result<ProducedRun>
+    where
+        F: FnOnce(
+            crate::sessions::SessionStore,
+            String,
+            Environment,
+            ProcessIdentity,
+            tokio_util::sync::CancellationToken,
+            browser_runner::CaptureHook,
+        ) -> Fut,
+        Fut: std::future::Future<Output = Result<Value>>,
+    {
         let id = self.prepare(&context)?;
         let identity = ProcessIdentity::current()?;
         browser_runner::start_owner(&context.store, &id, &identity)?;
-        browser_runner::run_native_with_capture(
-            &context.store,
-            &id,
-            &self.environment,
-            &identity,
-            &context.cancel,
-            Some(capture_hook(&context)),
+        native(
+            context.store.clone(),
+            id.clone(),
+            self.environment.clone(),
+            identity,
+            context.cancel.clone(),
+            capture_hook(&context),
         )
         .await?;
         finish(&context, &id)
+    }
+    async fn run(&self, context: RunContext) -> Result<ProducedRun> {
+        self.run_with(
+            context,
+            |store, id, environment, identity, cancel, hook| async move {
+                browser_runner::run_native_with_capture(
+                    &store,
+                    &id,
+                    &environment,
+                    &identity,
+                    &cancel,
+                    Some(hook),
+                )
+                .await
+            },
+        )
+        .await
     }
 }
 /// Saves each native capture as the remote run's durable capture record.

@@ -27,23 +27,6 @@ pub fn private_std_handles() {
     }
 }
 
-/// Starts the child in a new session, so it leaves the caller's terminal and leads its own
-/// process group.
-#[cfg(unix)]
-pub(crate) fn new_session(command: &mut std::process::Command) {
-    use std::os::unix::process::CommandExt;
-    // SAFETY: setsid is async-signal-safe and touches no parent memory.
-    unsafe {
-        command.pre_exec(|| {
-            if libc::setsid() < 0 {
-                Err(std::io::Error::last_os_error())
-            } else {
-                Ok(())
-            }
-        });
-    }
-}
-
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProcessIdentity {

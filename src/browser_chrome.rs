@@ -990,7 +990,19 @@ impl ChromeConnection {
                 false,
             )?));
         #[cfg(unix)]
-        crate::process::new_session(&mut command);
+        {
+            use std::os::unix::process::CommandExt;
+            // SAFETY: setsid is async-signal-safe and only detaches the newly spawned child.
+            unsafe {
+                command.pre_exec(|| {
+                    if libc::setsid() < 0 {
+                        Err(std::io::Error::last_os_error())
+                    } else {
+                        Ok(())
+                    }
+                });
+            }
+        }
         anyhow::ensure!(
             !cancel.is_cancelled(),
             "Chrome launch cancelled before process creation"
