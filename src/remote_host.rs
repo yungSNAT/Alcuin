@@ -1085,6 +1085,30 @@ mod tests {
         } {}
     }
     #[tokio::test]
+    async fn wait_for_health_retries_until_expected_counts_arrive() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            for body in [
+                r#"{"activeRuns":1,"queuedRuns":0}"#,
+                r#"{"activeRuns":0,"queuedRuns":1}"#,
+                r#"{"activeRuns":0,"queuedRuns":0}"#,
+            ] {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut request = [0u8; 512];
+                let _ = stream.read(&mut request).await.unwrap();
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(response.as_bytes()).await.unwrap();
+                stream.shutdown().await.unwrap();
+            }
+        });
+        wait_for_health(&client(), &url, (0, 0)).await;
+        server.await.unwrap();
+    }
+    #[tokio::test]
     async fn stalled_headers_return_timeout_without_changing_malformed_request_errors() {
         let (_home, _store, host, calls) = fixture_timeouts(
             false,
