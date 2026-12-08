@@ -255,14 +255,16 @@ async fn gated_startup_does_not_publish_readiness_without_an_owner_and_commit() 
     }
 }
 
-/// A loopback address whose port was free a moment ago.
-fn free_bind() -> String {
-    let port = std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
-    format!("127.0.0.1:{port}")
+/// A loopback address isolated from `127.0.0.1` ephemeral allocations and distinct per call.
+fn isolated_loopback_bind() -> String {
+    static NEXT: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(1);
+    let pid = std::process::id();
+    let oct2 = ((pid >> 8) & 0xfe) as u8 | 1;
+    let oct3 = (pid & 0xff) as u8;
+    let seq = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let oct4 = ((seq & 0xfe) as u8) | 1;
+    let port = 20_000 + (seq % 10_000);
+    format!("127.{oct2}.{oct3}.{oct4}:{port}")
 }
 
 #[tokio::test]
@@ -275,7 +277,7 @@ async fn a_committed_handoff_whose_browser_bootstrap_fails_shuts_the_host_down()
         .await
         .unwrap();
     let options = json!({
-        "bind": free_bind(),
+        "bind": isolated_loopback_bind(),
         "respawn": true,
         "token": PUBLIC_TOKEN,
         "write-connection": CONNECTION_FILE
@@ -319,7 +321,7 @@ async fn a_tunnel_that_cannot_start_stops_the_foreground_host() {
         ("HOME".into(), home.path().to_string_lossy().into_owned()),
         ("PATH".into(), bin.to_string_lossy().into_owned()),
     ]);
-    let bind = free_bind();
+    let bind = isolated_loopback_bind();
     let options = json!({
         "bind": bind,
         "ssh": "PUBLIC-user@PUBLIC-host",

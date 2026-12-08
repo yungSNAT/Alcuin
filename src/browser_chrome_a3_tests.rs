@@ -31,9 +31,11 @@ fn launch_options(root: &Path) -> ChromeLaunch {
     }
 }
 
-fn free_port() -> u16 {
-    let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    free.local_addr().unwrap().port()
+fn closed_port() -> (tokio::net::TcpSocket, u16) {
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let port = socket.local_addr().unwrap().port();
+    (socket, port)
 }
 
 /// A copied shell named `chrome` that names `profile` on its command line until stdin closes.
@@ -105,10 +107,11 @@ async fn a_launcher_that_cannot_start_reports_the_spawn_failure() {
     fs::write(&launcher, "#!/bin/sh\nexit 0\n").unwrap();
     // No execute bit: the file passes the absolute-file check but cannot be spawned.
     fs::set_permissions(&launcher, fs::Permissions::from_mode(0o600)).unwrap();
+    let (_reserved, port) = closed_port();
     let error = launch_remote_in(
         &root.path().join("PUBLIC-startup.lock"),
         json!({"remoteChromeLauncher": launcher}),
-        free_port(),
+        port,
         Instant::now() + IO_TIMEOUT,
     )
     .await;
@@ -135,7 +138,7 @@ async fn a_launcher_that_never_opens_devtools_fails_at_the_deadline() {
     let launcher = root.path().join("PUBLIC-launch.sh");
     fs::write(&launcher, "#!/bin/sh\nexit 0\n").unwrap();
     fs::set_permissions(&launcher, fs::Permissions::from_mode(0o700)).unwrap();
-    let port = free_port();
+    let (_reserved, port) = closed_port();
     let started = std::time::Instant::now();
     let error = launch_remote_in(
         &root.path().join("PUBLIC-startup.lock"),

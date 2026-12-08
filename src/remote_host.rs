@@ -973,7 +973,7 @@ mod tests {
     use super::*;
     use crate::artifacts;
     use std::sync::atomic::AtomicUsize;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
     const TOKEN: &str = "PUBLIC fixture token";
     use super::{test_client as client, test_lines as lines};
     async fn fixture(
@@ -1095,8 +1095,11 @@ mod tests {
                 r#"{"activeRuns":0,"queuedRuns":0}"#,
             ] {
                 let (mut stream, _) = listener.accept().await.unwrap();
-                let mut request = [0u8; 512];
-                let _ = stream.read(&mut request).await.unwrap();
+                let mut reader = tokio::io::BufReader::new(&mut stream);
+                let mut request = String::new();
+                while reader.read_line(&mut request).await.unwrap() > 0
+                    && !request.ends_with("\r\n\r\n")
+                {}
                 let response = format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                     body.len()
