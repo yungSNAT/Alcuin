@@ -4,7 +4,10 @@ use crate::browser_attempt::TEST_FAIL_AFTER_PARENT_RESERVATION;
 
 /// What a ChatGPT attempt leaves once its dispatch is uncertain and its bounded read-only
 /// recovery of the original target has expired: the only failure that may switch.
-fn chatgpt_expired(store: &SessionStore, id: &str) -> Result<Value> {
+pub(super) fn chatgpt_expired(store: &SessionStore, id: &str) -> Result<Value> {
+    let reservation_id = request(store, id)
+        .map(|req| req.reservation_id)
+        .unwrap_or_else(|_| "PUBLIC".to_owned());
     store.update(id, |meta| {
         let runtime = merge_object(
             &meta["browser"]["runtime"],
@@ -12,7 +15,7 @@ fn chatgpt_expired(store: &SessionStore, id: &str) -> Result<Value> {
                 "state":"expired","readOnly":true,"targetId":"PUBLIC-chatgpt-target"}}),
         );
         Ok(Some(
-            json!({"dispatch":{"state":"uncertain","reservationId":"PUBLIC"},
+            json!({"dispatch":{"state":"uncertain","reservationId":reservation_id},
             "browser":merge_object(&meta["browser"],&json!({"runtime":runtime}))}),
         ))
     })?;

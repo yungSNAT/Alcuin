@@ -17,30 +17,8 @@ fn chatgpt_expired(store: &SessionStore, id: &str, count: &Arc<AtomicUsize>) -> 
         store.require(id)?["browser"]["attempt"]["provider"],
         "chatgpt"
     );
-    let req = request(store, id)?;
     count.fetch_add(1, Ordering::SeqCst);
-    store.update(id, |meta| {
-        let runtime = merge_object(
-            &meta["browser"]["runtime"],
-            &json!({
-                "chromeTargetId": "PUBLIC-chatgpt-target",
-                "providerReadRecovery": {
-                    "version": 1,
-                    "state": "expired",
-                    "readOnly": true,
-                    "targetId": "PUBLIC-chatgpt-target"
-                }
-            }),
-        );
-        Ok(Some(json!({
-            "dispatch": {"state": "uncertain", "reservationId": req.reservation_id},
-            "browser": merge_object(&meta["browser"], &json!({"runtime": runtime}))
-        })))
-    })?;
-    Err(
-        anyhow::Error::new(crate::browser_provider::Failure::AnswerDeadline)
-            .context("PUBLIC bounded original-target observation expired"),
-    )
+    super::switch_tests::chatgpt_expired(store, id)
 }
 
 fn recovered_chatgpt_capture(store: &SessionStore, id: &str, answer: &str) -> Result<Value> {
