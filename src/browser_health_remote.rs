@@ -24,12 +24,14 @@ pub(super) enum RemoteConnectOutcome {
     Verified(ChromeConnection),
     Unverified(Option<ChromeConnection>),
     Unreachable(ChromeConnection, String),
+    Cancelled(ChromeConnection, String),
 }
 
 pub(super) enum IdentityCheck {
     Verified,
     Unverified,
     Unreachable(String),
+    Cancelled(String),
 }
 
 fn is_chromium_product(product: &str) -> bool {
@@ -53,16 +55,16 @@ fn is_protocol_version(value: &str) -> bool {
 
 pub(super) fn classify_cdp_error(
     error: anyhow::Error,
-    cancel: &CancellationToken,
-) -> Result<IdentityCheck> {
-    if cancel.is_cancelled() {
-        return Err(error);
-    }
+    external_cancel: &CancellationToken,
+) -> IdentityCheck {
     let text = format!("{error:#}");
+    if external_cancel.is_cancelled() {
+        return IdentityCheck::Cancelled(text);
+    }
     if text.contains("was refused by the endpoint.") || text.contains("did not return a result") {
-        Ok(IdentityCheck::Unverified)
+        IdentityCheck::Unverified
     } else {
-        Ok(IdentityCheck::Unreachable(text))
+        IdentityCheck::Unreachable(text)
     }
 }
 
@@ -72,7 +74,8 @@ async fn verify_remote_identity(
     expected_protocol: &str,
     deadline: Instant,
     cancel: &CancellationToken,
-) -> Result<IdentityCheck> {
+    external_cancel: &CancellationToken,
+) -> IdentityCheck {
     let version = match browser
         .call(
             "Browser.getVersion",
@@ -83,22 +86,22 @@ async fn verify_remote_identity(
         .await
     {
         Ok(value) => value,
-        Err(error) => return classify_cdp_error(error, cancel),
+        Err(error) => return classify_cdp_error(error, external_cancel),
     };
     let Some(product) = version["product"]
         .as_str()
         .filter(|s| is_chromium_product(s))
     else {
-        return Ok(IdentityCheck::Unverified);
+        return IdentityCheck::Unverified;
     };
     let Some(protocol) = version["protocolVersion"]
         .as_str()
         .filter(|s| is_protocol_version(s))
     else {
-        return Ok(IdentityCheck::Unverified);
+        return IdentityCheck::Unverified;
     };
     if expected_product != product || expected_protocol != protocol {
-        return Ok(IdentityCheck::Unverified);
+        return IdentityCheck::Unverified;
     }
     let info = match browser
         .call(
@@ -110,10 +113,10 @@ async fn verify_remote_identity(
         .await
     {
         Ok(value) => value,
-        Err(error) => return classify_cdp_error(error, cancel),
+        Err(error) => return classify_cdp_error(error, external_cancel),
     };
     let Some(rows) = info["processInfo"].as_array() else {
-        return Ok(IdentityCheck::Unverified);
+        return IdentityCheck::Unverified;
     };
     if !rows.iter().all(|row| {
         row["type"].is_string()
@@ -121,16 +124,14 @@ async fn verify_remote_identity(
                 .as_u64()
                 .is_some_and(|id| id > 0 && id <= u32::MAX as u64)
     }) {
-        return Ok(IdentityCheck::Unverified);
+        return IdentityCheck::Unverified;
     }
     let mut browsers = rows.iter().filter(|row| row["type"] == "browser");
-    Ok(
-        if matches!((browsers.next(), browsers.next()), (Some(_), None)) {
-            IdentityCheck::Verified
-        } else {
-            IdentityCheck::Unverified
-        },
-    )
+    if matches!((browsers.next(), browsers.next()), (Some(_), None)) {
+        IdentityCheck::Verified
+    } else {
+        IdentityCheck::Unverified
+    }
 }
 
 /// Attaches non-destructively to a configured `remoteChrome` endpoint without launching a local
@@ -141,6 +142,7 @@ pub(super) async fn connect_remote(
     remote: &serde_json::Map<String, Value>,
     timeout: Duration,
     cancel: &CancellationToken,
+    external_cancel: &CancellationToken,
 ) -> Result<RemoteConnectOutcome> {
     let deadline = Instant::now() + timeout;
     let host = remote
@@ -223,12 +225,14 @@ pub(super) async fn connect_remote(
         expected_protocol,
         deadline,
         cancel,
+        external_cancel,
     )
-    .await?
+    .await
     {
         IdentityCheck::Verified => Ok(RemoteConnectOutcome::Verified(chrome)),
         IdentityCheck::Unverified => Ok(RemoteConnectOutcome::Unverified(Some(chrome))),
         IdentityCheck::Unreachable(detail) => Ok(RemoteConnectOutcome::Unreachable(chrome, detail)),
+        IdentityCheck::Cancelled(detail) => Ok(RemoteConnectOutcome::Cancelled(chrome, detail)),
     }
 }
 

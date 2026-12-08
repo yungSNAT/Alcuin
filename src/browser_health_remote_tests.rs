@@ -1,11 +1,17 @@
 use super::*;
 use crate::cdp::fake::{self, Reply};
 use futures_util::{SinkExt, StreamExt};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{
+    Mutex,
+    atomic::{AtomicBool, AtomicUsize, Ordering},
+};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio_tungstenite::tungstenite::Message;
 
-fn test_env(root: &Path) -> Environment {
+#[path = "browser_health_remote_negative_tests.rs"]
+mod negative_tests;
+
+pub(super) fn test_env(root: &Path) -> Environment {
     Environment::from([
         ("HOME".into(), root.to_string_lossy().into_owned()),
         ("USERPROFILE".into(), root.to_string_lossy().into_owned()),
@@ -16,22 +22,46 @@ fn test_env(root: &Path) -> Environment {
     ])
 }
 
+#[derive(Default)]
+pub(super) struct RemoteRecorder {
+    ws_handshakes: AtomicUsize,
+    ws_closed: AtomicUsize,
+    methods: Mutex<Vec<String>>,
+    unexpected: Mutex<Vec<String>>,
+}
+impl RemoteRecorder {
+    pub(super) fn handshakes(&self) -> usize {
+        self.ws_handshakes.load(Ordering::SeqCst)
+    }
+    pub(super) fn closed_count(&self) -> usize {
+        self.ws_closed.load(Ordering::SeqCst)
+    }
+    pub(super) fn methods(&self) -> Vec<String> {
+        self.methods.lock().unwrap().clone()
+    }
+    pub(super) fn unexpected(&self) -> Vec<String> {
+        self.unexpected.lock().unwrap().clone()
+    }
+}
+
+pub(super) enum WsAction {
+    Reply(Reply),
+    Stall,
+    Drop,
+    Unexpected,
+}
+
 fn health_page_reply(
     req: &fake::Request,
     closed: &Arc<AtomicBool>,
     browser_closed: &Arc<AtomicBool>,
-) -> Reply {
-    match req.method.as_str() {
+) -> WsAction {
+    let reply = match req.method.as_str() {
         "Browser.getVersion" => Reply::Result(json!({
-            "product": "Chrome/132.0.6834.110",
-            "protocolVersion": "1.3",
-            "userAgent": "Mozilla/5.0"
+            "product": "Chrome/132.0.6834.110", "protocolVersion": "1.3", "userAgent": "Mozilla/5.0"
         })),
         "SystemInfo.getProcessInfo" => Reply::Result(json!({
-            "processInfo": [
-                {"type": "browser", "id": 4242},
-                {"type": "renderer", "id": 4243}
-            ]
+            "processInfo": [{"type": "browser", "id": 4242}, {"type": "renderer", "id": 4243}]
         })),
         "Browser.close" => {
             browser_closed.store(true, Ordering::SeqCst);
@@ -71,16 +101,14 @@ fn health_page_reply(
                 })),
                 Some("submission") => Reply::value(json!(true)),
                 Some("inspection-prepare") => Reply::value(json!({
-                    "token": cfg["token"],
-                    "parentReservationId": cfg["owner"]["reservationId"],
+                    "token": cfg["token"], "parentReservationId": cfg["owner"]["reservationId"],
                     "rendererId": "PUBLIC-renderer", "acknowledged": true
                 })),
                 Some("inspection-finish") => Reply::value(json!({
-                    "token": cfg["token"],
-                    "parentReservationId": cfg["owner"]["reservationId"],
+                    "token": cfg["token"], "parentReservationId": cfg["owner"]["reservationId"],
                     "rendererId": cfg["rendererId"], "acknowledged": true, "cleanupComplete": true
                 })),
-                other => panic!("unexpected health script {other:?}"),
+                _ => return WsAction::Unexpected,
             }
         }
         "Target.getTargets" => {
@@ -91,23 +119,28 @@ fn health_page_reply(
             Reply::Result(json!({"targetInfos": rows}))
         }
         "Target.closeTarget" => {
-            assert_eq!(req.params["targetId"], "REMOTE-HEALTH-TAB");
+            if req.params["targetId"] != "REMOTE-HEALTH-TAB" {
+                return WsAction::Unexpected;
+            }
             closed.store(true, Ordering::SeqCst);
             Reply::Result(json!({"success": true}))
         }
-        other => panic!("unexpected remote health CDP call {other}"),
-    }
+        _ => return WsAction::Unexpected,
+    };
+    WsAction::Reply(reply)
 }
 
-async fn spawn_remote_server<F>(
+pub(super) async fn spawn_remote_server<F>(
     version_body: impl Fn(u16) -> Value + Send + Sync + 'static,
     respond: F,
-) -> (u16, tokio::task::JoinHandle<()>)
+) -> (u16, Arc<RemoteRecorder>, tokio::task::JoinHandle<()>)
 where
-    F: Fn(&fake::Request) -> Option<Reply> + Send + Sync + 'static,
+    F: Fn(&fake::Request) -> WsAction + Send + Sync + 'static,
 {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
+    let recorder = Arc::new(RemoteRecorder::default());
+    let rec = recorder.clone();
     let version_body = Arc::new(version_body);
     let respond = Arc::new(respond);
     let task = tokio::spawn(async move {
@@ -117,6 +150,7 @@ where
             };
             let version_body = version_body.clone();
             let respond = respond.clone();
+            let rec = rec.clone();
             tokio::spawn(async move {
                 let mut peek = [0u8; 512];
                 let Ok(n) = stream.peek(&mut peek).await else {
@@ -136,21 +170,34 @@ where
                 let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await else {
                     return;
                 };
-                while let Some(Ok(Message::Text(frame))) = ws.next().await {
+                rec.ws_handshakes.fetch_add(1, Ordering::SeqCst);
+                while let Some(Ok(frame)) = ws.next().await {
+                    let Message::Text(frame) = frame else {
+                        continue;
+                    };
                     let raw: Value = serde_json::from_str(&frame).unwrap();
                     let req = fake::Request {
                         method: raw["method"].as_str().unwrap().into(),
                         params: raw["params"].clone(),
                         session: raw["sessionId"].as_str().map(str::to_owned),
                     };
-                    let Some(reply) = respond(&req) else {
-                        break;
-                    };
-                    let payload = match reply {
-                        Reply::Result(res) => json!({"id": raw["id"], "result": res}),
-                        Reply::Error(msg) => json!({"id": raw["id"], "error": {"message": msg}}),
-                        Reply::WithEvents(res, _) => json!({"id": raw["id"], "result": res}),
-                        _ => break,
+                    rec.methods.lock().unwrap().push(req.method.clone());
+                    let payload = match respond(&req) {
+                        WsAction::Reply(Reply::Result(res)) => {
+                            json!({"id": raw["id"], "result": res})
+                        }
+                        WsAction::Reply(Reply::Error(msg)) => {
+                            json!({"id": raw["id"], "error": {"message": msg}})
+                        }
+                        WsAction::Reply(Reply::WithEvents(res, _)) => {
+                            json!({"id": raw["id"], "result": res})
+                        }
+                        WsAction::Stall => continue,
+                        WsAction::Drop | WsAction::Reply(_) => break,
+                        WsAction::Unexpected => {
+                            rec.unexpected.lock().unwrap().push(req.method);
+                            break;
+                        }
                     };
                     if ws
                         .send(Message::Text(payload.to_string().into()))
@@ -160,13 +207,14 @@ where
                         break;
                     }
                 }
+                rec.ws_closed.fetch_add(1, Ordering::SeqCst);
             });
         }
     });
-    (port, task)
+    (port, recorder, task)
 }
 
-fn default_version_body(port: u16) -> Value {
+pub(super) fn default_version_body(port: u16) -> Value {
     json!({
         "Browser": "Chrome/132.0.6834.110",
         "Protocol-Version": "1.3",
@@ -194,7 +242,7 @@ fn write_executable_launcher(dir: &Path, marker: &Path) -> PathBuf {
             format!("#!/bin/sh\necho ran > \"{}\"\n", marker.display()),
         )
         .unwrap();
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
         script
     }
 }
@@ -206,10 +254,9 @@ async fn healthy_remote_chrome_connects_non_destructively_and_leaves_browser_ali
     for use_ws in [false, true] {
         let closed = Arc::new(AtomicBool::new(false));
         let browser_closed = Arc::new(AtomicBool::new(false));
-        let c = closed.clone();
-        let bc = browser_closed.clone();
-        let (port, server) = spawn_remote_server(default_version_body, move |req| {
-            Some(health_page_reply(req, &c, &bc))
+        let (c, bc) = (closed.clone(), browser_closed.clone());
+        let (port, rec, server) = spawn_remote_server(default_version_body, move |req| {
+            health_page_reply(req, &c, &bc)
         })
         .await;
         let mut input = json!({
@@ -242,8 +289,9 @@ async fn healthy_remote_chrome_connects_non_destructively_and_leaves_browser_ali
         assert_eq!(result["observations"]["modelVerified"], true);
         assert_eq!(result["observations"]["effortVerified"], true);
         assert_eq!(result["cleanupComplete"], true);
-        assert!(closed.load(Ordering::SeqCst), "health tab should close");
+        assert!(closed.load(Ordering::SeqCst));
         assert!(!browser_closed.load(Ordering::SeqCst));
+        assert!(rec.unexpected().is_empty(), "{:?}", rec.unexpected());
         assert!(!home.path().join("oracle-browser-bringup.lock").exists());
         assert!(
             tokio::net::TcpStream::connect(("127.0.0.1", port))
@@ -301,123 +349,6 @@ async fn unreachable_remote_chrome_fails_explicitly_without_local_fallback_or_la
 }
 
 #[tokio::test]
-async fn remote_chrome_with_wrong_identity_or_drop_fails_closed_without_opening_tabs() {
-    let home = tempfile::tempdir().unwrap();
-    let env = test_env(home.path());
-    for (case, use_ws, expected_reason) in [
-        ("missing-http-browser", false, "browser_identity_unverified"),
-        ("missing-http-protocol", true, "browser_identity_unverified"),
-        ("bare-http-product", false, "browser_identity_unverified"),
-        ("non-chromium-product", false, "browser_identity_unverified"),
-        ("bare-cdp-product", false, "browser_identity_unverified"),
-        ("invalid-cdp-protocol", false, "browser_identity_unverified"),
-        (
-            "explicit-ws-product-mismatch",
-            true,
-            "browser_identity_unverified",
-        ),
-        ("protocol-mismatch", false, "browser_identity_unverified"),
-        ("get-version-refused", false, "browser_identity_unverified"),
-        ("process-info-refused", false, "browser_identity_unverified"),
-        ("no-process-array", false, "browser_identity_unverified"),
-        (
-            "malformed-process-row",
-            false,
-            "browser_identity_unverified",
-        ),
-        ("two-browsers", false, "browser_identity_unverified"),
-        ("transport-drop-version", false, "remote_chrome_unreachable"),
-    ] {
-        let (port, server) = spawn_remote_server(
-            move |port| match case {
-                "missing-http-browser" => json!({
-                    "Protocol-Version": "1.3",
-                    "webSocketDebuggerUrl": format!("ws://127.0.0.1:{port}/devtools/browser/REMOTE")
-                }),
-                "missing-http-protocol" => json!({
-                    "Browser": "Chrome/132.0.6834.110",
-                    "webSocketDebuggerUrl": format!("ws://127.0.0.1:{port}/devtools/browser/REMOTE")
-                }),
-                "bare-http-product" => json!({
-                    "Browser": "Chrome/",
-                    "Protocol-Version": "1.3",
-                    "webSocketDebuggerUrl": format!("ws://127.0.0.1:{port}/devtools/browser/REMOTE")
-                }),
-                _ => default_version_body(port),
-            },
-            move |req| match req.method.as_str() {
-                "Browser.getVersion" => match case {
-                    "non-chromium-product" => Some(Reply::Result(
-                        json!({"product": "node.js/v22.0.0", "protocolVersion": "1.3"}),
-                    )),
-                    "bare-cdp-product" => Some(Reply::Result(
-                        json!({"product": "Chrome/", "protocolVersion": "1.3"}),
-                    )),
-                    "invalid-cdp-protocol" => Some(Reply::Result(
-                        json!({"product": "Chrome/132.0.6834.110", "protocolVersion": "bad"}),
-                    )),
-                    "explicit-ws-product-mismatch" => Some(Reply::Result(
-                        json!({"product": "Chrome/131.0.0.0", "protocolVersion": "1.3"}),
-                    )),
-                    "protocol-mismatch" => Some(Reply::Result(
-                        json!({"product": "Chrome/132.0.6834.110", "protocolVersion": "1.2"}),
-                    )),
-                    "get-version-refused" => Some(Reply::Error("unsupported".into())),
-                    "transport-drop-version" => None,
-                    _ => Some(Reply::Result(
-                        json!({"product": "Chrome/132.0.6834.110", "protocolVersion": "1.3"}),
-                    )),
-                },
-                "SystemInfo.getProcessInfo" => match case {
-                    "process-info-refused" => Some(Reply::Error("unsupported".into())),
-                    "no-process-array" => Some(Reply::Result(json!({}))),
-                    "malformed-process-row" => Some(Reply::Result(
-                        json!({"processInfo": [{"type": "browser", "id": 0}]}),
-                    )),
-                    "two-browsers" => Some(Reply::Result(json!({
-                        "processInfo": [
-                            {"type": "browser", "id": 1},
-                            {"type": "browser", "id": 2}
-                        ]
-                    }))),
-                    _ => Some(Reply::Result(
-                        json!({"processInfo": [{"type": "browser", "id": 7}]}),
-                    )),
-                },
-                other => panic!("unexpected CDP method during negative case {case}: {other}"),
-            },
-        )
-        .await;
-        let mut input = json!({
-            "manualLoginProfileDir": home.path(),
-            "remoteChrome": {"host": "127.0.0.1", "port": port}
-        });
-        if use_ws {
-            input["remoteChromeBrowserWSEndpoint"] =
-                json!(format!("ws://127.0.0.1:{port}/devtools/browser/REMOTE"));
-        }
-        let result = crate::browser_chrome::TEST_STARTUP_LOCK
-            .scope(
-                home.path().join("startup.lock"),
-                inspect(
-                    &input,
-                    &env,
-                    home.path(),
-                    Duration::from_secs(3),
-                    &CancellationToken::new(),
-                ),
-            )
-            .await
-            .unwrap();
-        assert_eq!(result["status"], "controls_broken", "{case}: {result}");
-        assert_eq!(result["reason"], expected_reason, "{case}: {result}");
-        assert_eq!(result["observations"]["browserConnected"], false, "{case}");
-        assert_eq!(result["cleanupComplete"], true, "{case}");
-        server.abort();
-    }
-}
-
-#[tokio::test]
 async fn remote_chrome_rejects_invalid_config_and_local_path_stays_unchanged() {
     let home = tempfile::tempdir().unwrap();
     let env = test_env(home.path());
@@ -441,9 +372,6 @@ async fn remote_chrome_rejects_invalid_config_and_local_path_stays_unchanged() {
         assert_eq!(result["observations"]["browserConnected"], false);
         assert_eq!(result["cleanupComplete"], true);
     }
-    let cancelled = CancellationToken::new();
-    cancelled.cancel();
-    assert!(remote::classify_cdp_error(anyhow::anyhow!("cancelled"), &cancelled).is_err());
     let local = TEST_DETECTED
         .scope(
             None,

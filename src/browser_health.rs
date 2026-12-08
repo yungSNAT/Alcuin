@@ -296,6 +296,7 @@ pub async fn inspect(
                         input["remoteChrome"].as_object().unwrap(),
                         timeout.saturating_sub(started.elapsed()),
                         cancel,
+                        external_cancel,
                     )
                     .await?
                     {
@@ -312,6 +313,10 @@ pub async fn inspect(
                         RemoteConnectOutcome::Unreachable(chrome, detail) => {
                             connection = Some(chrome);
                             return Err(anyhow::Error::new(RemoteChromeUnreachable(detail)));
+                        }
+                        RemoteConnectOutcome::Cancelled(chrome, detail) => {
+                            connection = Some(chrome);
+                            anyhow::bail!("{detail}");
                         }
                     }
                 }
