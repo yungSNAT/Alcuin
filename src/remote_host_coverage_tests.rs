@@ -61,6 +61,8 @@ async fn start_host(
         Duration::from_secs(60),
         receive_timeout,
         MAX_RUN_BODY_BYTES,
+        #[cfg(all(test, target_os = "linux"))]
+        None,
     )
     .await
     .unwrap();
