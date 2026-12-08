@@ -1497,7 +1497,7 @@ mod tests {
     const PROJECT: &str = "https://chatgpt.com/g/g-p-public/project?tab=sources";
 
     /// An in-memory DevTools peer: `reply` answers each command, and every command is kept.
-    async fn fake_devtools(
+    pub(super) async fn fake_devtools(
         mut reply: impl FnMut(&Value) -> Value + Send + 'static,
     ) -> (crate::cdp::Cdp, Commands, tokio::task::JoinHandle<()>) {
         use futures_util::{SinkExt, StreamExt};
@@ -1855,7 +1855,9 @@ mod tests {
 
     /// The browser a Project Sources run drives, in memory. `fault` names the one step that
     /// misbehaves.
-    fn sources_browser(fault: &'static str) -> impl FnMut(&Value) -> Value + Send + 'static {
+    pub(super) fn sources_browser(
+        fault: &'static str,
+    ) -> impl FnMut(&Value) -> Value + Send + 'static {
         let mut url = String::from("about:blank");
         let mut closed = false;
         let mut loaded = 0;
@@ -2289,3 +2291,6 @@ mod coverage2_tests;
 #[cfg(test)]
 #[path = "project_sources_coverage_tests.rs"]
 mod coverage_tests;
+#[cfg(test)]
+#[path = "project_sources_w6a2_tests.rs"]
+mod w6a2_tests;

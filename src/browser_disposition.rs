@@ -1713,38 +1713,33 @@ mod tests {
             b"PUBLIC malformed unicode filename",
         )
         .unwrap();
+        let never_close = |_, _| async { unreachable!() };
         let visited = std::sync::Mutex::new(vec![]);
         let results = journal
-            .reconcile(
-                |_, _| async { panic!("This record cannot issue another close") },
-                |creator, _, _| {
-                    let cursor: Value = serde_json::from_slice(
-                        &fs::read(journal.path.join("reconcile-cursor.json")).unwrap(),
-                    )
-                    .unwrap();
-                    assert_eq!(
-                        cursor["after"],
-                        format!("{}.json", creator["allocationId"].as_str().unwrap())
-                    );
-                    visited
-                        .lock()
-                        .unwrap()
-                        .push(creator["allocationId"].clone());
-                    Ok(())
-                },
-            )
+            .reconcile(never_close, |creator, _, _| {
+                let cursor: Value = serde_json::from_slice(
+                    &fs::read(journal.path.join("reconcile-cursor.json")).unwrap(),
+                )
+                .unwrap();
+                assert_eq!(
+                    cursor["after"],
+                    format!("{}.json", creator["allocationId"].as_str().unwrap())
+                );
+                visited
+                    .lock()
+                    .unwrap()
+                    .push(creator["allocationId"].clone());
+                Ok(())
+            })
             .await
             .unwrap();
         assert_eq!(results.len(), 4);
         let first = visited.lock().unwrap().clone();
         let next = journal
-            .reconcile(
-                |_, _| async { panic!("This record cannot issue another close") },
-                |creator, _, _| {
-                    assert!(!first.contains(&creator["allocationId"]));
-                    Ok(())
-                },
-            )
+            .reconcile(never_close, |creator, _, _| {
+                assert!(!first.contains(&creator["allocationId"]));
+                Ok(())
+            })
             .await
             .unwrap();
         assert_eq!(next.len(), 2);
@@ -1777,12 +1772,14 @@ mod tests {
             Duration::from_secs(1),
         )
         .unwrap();
+        let mut never_close = |_, _| async { unreachable!() };
+        let mut never_release = |_: &Value, _: &Value, _| unreachable!();
         let started = Instant::now();
         let rows = journal
             .reconcile_until(
                 started + Duration::from_millis(150),
-                &mut |_: Value, _| async { panic!("This record cannot issue another close") },
-                &mut |_: &Value, _: &Value, _| panic!("A locked record cannot release a lease"),
+                &mut never_close,
+                &mut never_release,
             )
             .await
             .unwrap();
@@ -1794,16 +1791,13 @@ mod tests {
         assert_eq!(cursor["after"], names[0]);
         blocked.release().unwrap();
         let rows = journal
-            .reconcile(
-                |_, _| async { panic!("This record cannot issue another close") },
-                |owner, _, _| {
-                    assert_eq!(
-                        format!("{}.json", owner["allocationId"].as_str().unwrap()),
-                        names[1]
-                    );
-                    Ok(())
-                },
-            )
+            .reconcile(never_close, |owner, _, _| {
+                assert_eq!(
+                    format!("{}.json", owner["allocationId"].as_str().unwrap()),
+                    names[1]
+                );
+                Ok(())
+            })
             .await
             .unwrap();
         assert_eq!(rows.len(), 1);
@@ -1811,15 +1805,13 @@ mod tests {
     #[tokio::test]
     async fn reconciliation_preserves_active_owners_and_does_not_retire_when_cursor_write_fails() {
         let home = tempfile::tempdir().unwrap();
+        let never_close = |_, _| async { unreachable!() };
         let (journal, creator, commit) = native(home.path());
         journal.commit(&creator, &commit).unwrap();
         journal.finalise(&commit).unwrap();
         assert!(
             journal
-                .reconcile(
-                    |_, _| async { panic!("This record cannot issue another close") },
-                    |_, _, _| Ok(())
-                )
+                .reconcile(never_close, |_, _, _| Ok(()))
                 .await
                 .unwrap()
                 .is_empty()
@@ -1830,10 +1822,7 @@ mod tests {
         fs::create_dir(journal.path.join("reconcile-cursor.json")).unwrap();
         assert!(
             journal
-                .reconcile(
-                    |_, _| async { panic!("This record cannot issue another close") },
-                    |_, _, _| Ok(())
-                )
+                .reconcile(never_close, |_, _, _| Ok(()))
                 .await
                 .unwrap()
                 .is_empty()
@@ -1856,20 +1845,18 @@ mod tests {
         let creator = abandoned(&journal, &creator);
         let saved = journal.read(&creator["allocationId"]).unwrap();
         let calls = std::cell::Cell::new(0);
+        let never_close = |_, _| async { unreachable!() };
         for _ in 0..3 {
             journal
-                .reconcile(
-                    |_, _| async { panic!("This record cannot issue another close") },
-                    |owner, disposition, _| {
-                        assert_eq!(owner, &creator);
-                        assert_eq!(disposition, &saved["disposition"]);
-                        calls.set(calls.get() + 1);
-                        if calls.get() == 1 {
-                            anyhow::bail!("PUBLIC transient settlement failure");
-                        }
-                        Ok(())
-                    },
-                )
+                .reconcile(never_close, |owner, disposition, _| {
+                    assert_eq!(owner, &creator);
+                    assert_eq!(disposition, &saved["disposition"]);
+                    calls.set(calls.get() + 1);
+                    if calls.get() == 1 {
+                        anyhow::bail!("PUBLIC transient settlement failure");
+                    }
+                    Ok(())
+                })
                 .await
                 .unwrap();
         }
@@ -1903,16 +1890,14 @@ mod tests {
             .unwrap();
         let creator = abandoned(&journal, &creator);
         let releases = std::cell::Cell::new(0);
+        let never_close = |_, _| async { unreachable!() };
         let results = journal
-            .reconcile(
-                |_, _| async { panic!("This record cannot issue another close") },
-                |owner, disposed, _| {
-                    assert_eq!(owner, &creator);
-                    assert_eq!(disposed["absence"], "confirmed-absent");
-                    releases.set(releases.get() + 1);
-                    Ok(())
-                },
-            )
+            .reconcile(never_close, |owner, disposed, _| {
+                assert_eq!(owner, &creator);
+                assert_eq!(disposed["absence"], "confirmed-absent");
+                releases.set(releases.get() + 1);
+                Ok(())
+            })
             .await
             .unwrap();
         assert_eq!(results.len(), 1);
@@ -1925,11 +1910,12 @@ mod tests {
         journal.commit(&creator, &commit).unwrap();
         journal.finalise(&commit).unwrap();
         let before = journal.read(&creator["allocationId"]).unwrap();
+        let never_retire = |_| async { unreachable!() };
         let result = journal
             .retire_record_until(
                 &creator,
                 Instant::now() + Duration::from_millis(50),
-                |_| async { panic!("An expired budget cannot start retirement") },
+                never_retire,
             )
             .await;
         assert!(result.is_err());

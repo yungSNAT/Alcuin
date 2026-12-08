@@ -11572,3 +11572,5 @@ mod w4a1_tests;
 mod w5a1_tests;
 #[path = "browser_runner_w5a4_tests.rs"]
 mod w5a4_tests;
+#[path = "browser_runner_w6a2_tests.rs"]
+mod w6a2_tests;

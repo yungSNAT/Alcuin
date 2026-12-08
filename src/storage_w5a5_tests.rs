@@ -40,6 +40,24 @@ fn a_replacement_still_busy_after_every_retry_fails_and_keeps_the_record() {
 }
 
 #[test]
+fn a_busy_replacement_waits_no_longer_than_its_publication_deadline() {
+    let home = tempfile::tempdir().unwrap();
+    let path = home.path().join("PUBLIC-record.json");
+    fs::write(&path, b"PUBLIC preserved record").unwrap();
+    TEST_BUSY_REPLACEMENTS.set(9);
+    let error = atomic_json_until(
+        &path,
+        &"PUBLIC replacement",
+        Instant::now() + Duration::from_millis(50),
+    )
+    .unwrap_err();
+    TEST_BUSY_REPLACEMENTS.set(0);
+    assert_eq!(error.to_string(), "Atomic publication deadline reached");
+    assert_eq!(fs::read(&path).unwrap(), b"PUBLIC preserved record");
+    assert_eq!(leftovers(home.path()), ["PUBLIC-record.json"]);
+}
+
+#[test]
 fn a_waiter_never_takes_a_lock_from_a_live_owner() {
     let home = tempfile::tempdir().unwrap();
     let path = home.path().join("PUBLIC-held.lock");
