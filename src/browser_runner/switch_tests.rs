@@ -351,19 +351,28 @@ async fn a_fresh_tab_retry_that_returns_is_adopted_rather_than_reported_failed()
     assert_eq!(run.store.require(&run.id).unwrap()["status"], "error");
 }
 
+pub(super) fn alloc_target(
+    store: &SessionStore,
+    id: &str,
+    target_id: &str,
+) -> Result<(BrowserRequest, ProcessIdentity, String, Value)> {
+    let req = request(store, id)?;
+    let identity = ProcessIdentity::current()?;
+    let journal = TargetJournal::open(store)?;
+    let claim_id = Uuid::new_v4().to_string();
+    let creator = journal.record_creation(
+        &crate::browser_disposition::TargetCreation::allocated(target_id),
+        &json!({"host":"127.0.0.1","port":9222,"targetId":target_id,"claimId":claim_id}),
+        &identity,
+        Some(id),
+        None,
+    )?;
+    Ok((req, identity, claim_id, creator))
+}
+
 pub(super) fn captured_alternate(provider: &'static str, answer: &'static str) -> ScriptedAttempt {
     Box::new(move |store: &SessionStore, id: &str| {
-        let req = request(store, id)?;
-        let identity = ProcessIdentity::current()?;
-        let journal = TargetJournal::open(store)?;
-        let claim_id = Uuid::new_v4().to_string();
-        let creator = journal.record_creation(
-            &crate::browser_disposition::TargetCreation::allocated("TARGET-SWITCH"),
-            &json!({"host":"127.0.0.1","port":9222,"targetId":"TARGET-SWITCH","claimId":claim_id}),
-            &identity,
-            Some(id),
-            None,
-        )?;
+        let (req, identity, claim_id, creator) = alloc_target(store, id, "TARGET-SWITCH")?;
         let capture = artifacts::capture(
             store,
             id,

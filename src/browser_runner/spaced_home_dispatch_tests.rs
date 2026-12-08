@@ -26,17 +26,8 @@ fn recovered_chatgpt_capture(store: &SessionStore, id: &str, answer: &str) -> Re
         store.require(id)?["browser"]["attempt"]["provider"],
         "chatgpt"
     );
-    let req = request(store, id)?;
-    let identity = ProcessIdentity::current()?;
-    let journal = TargetJournal::open(store)?;
-    let claim_id = Uuid::new_v4().to_string();
-    let creator = journal.record_creation(
-        &crate::browser_disposition::TargetCreation::allocated("TARGET-SPACED"),
-        &json!({"host":"127.0.0.1","port":9222,"targetId":"TARGET-SPACED","claimId":claim_id}),
-        &identity,
-        Some(id),
-        None,
-    )?;
+    let (req, identity, claim_id, creator) =
+        super::switch_tests::alloc_target(store, id, "TARGET-SPACED")?;
     store.update(id, |_| {
         Ok(Some(json!({
             "dispatch": {"state": "uncertain", "reservationId": req.reservation_id}
