@@ -44,22 +44,16 @@ struct Run {
     /// Scripts left unrun: an extra attempt never started.
     left: usize,
 }
-async fn run_consultation(
+pub(super) async fn run_in_home(
+    home: &Path,
     input: Value,
     scripts: Vec<ScriptedAttempt>,
     capture: Option<CaptureHook>,
-) -> (
-    tempfile::TempDir,
-    SessionStore,
-    String,
-    Result<Value>,
-    usize,
-) {
-    let home = tempfile::tempdir().unwrap();
-    let store = SessionStore::new(home.path().join(".oracle"));
-    let environment = super::alternate_support_tests::fixture_env(home.path(), &store);
-    let mut request =
-        json!({"prompt":"PUBLIC provider choice","engine":"browser","model":"gpt-6-pro"});
+) -> (SessionStore, String, Result<Value>, usize) {
+    TEST_SCRIPTED_ATTEMPTS.with_borrow(|q| assert!(q.is_empty(), "stale scripted attempts"));
+    let store = SessionStore::new(home.join(".oracle"));
+    let environment = super::alternate_support_tests::fixture_env(home, &store);
+    let mut request = json!({"prompt":"PUBLIC provider choice","engine":"browser","model":"gpt-6-pro","notify":false});
     for (key, value) in input.as_object().unwrap() {
         request[key] = value.clone();
     }
@@ -67,10 +61,10 @@ async fn run_consultation(
         &request,
         &json!({"browser":{"cookieSync":false,"manualLogin":true}}),
         &environment,
-        home.path(),
+        home,
     )
     .unwrap();
-    let id = prepare(&store, &resolved, home.path()).unwrap()["id"]
+    let id = prepare(&store, &resolved, home).unwrap()["id"]
         .as_str()
         .unwrap()
         .to_owned();
@@ -88,6 +82,21 @@ async fn run_consultation(
     )
     .await;
     let left = TEST_SCRIPTED_ATTEMPTS.with_borrow_mut(|queue| queue.drain(..).count());
+    (store, id, outcome, left)
+}
+async fn run_consultation(
+    input: Value,
+    scripts: Vec<ScriptedAttempt>,
+    capture: Option<CaptureHook>,
+) -> (
+    tempfile::TempDir,
+    SessionStore,
+    String,
+    Result<Value>,
+    usize,
+) {
+    let home = tempfile::tempdir().unwrap();
+    let (store, id, outcome, left) = run_in_home(home.path(), input, scripts, capture).await;
     (home, store, id, outcome, left)
 }
 async fn consult(input: Value, scripts: Vec<ScriptedAttempt>, capture: Option<CaptureHook>) -> Run {

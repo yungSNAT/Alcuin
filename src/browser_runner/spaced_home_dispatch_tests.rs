@@ -142,44 +142,7 @@ async fn run_spaced(
     input: Value,
     scripts: Vec<ScriptedAttempt>,
 ) -> (SessionStore, String, Result<Value>, usize) {
-    TEST_SCRIPTED_ATTEMPTS.with_borrow(|q| assert!(q.is_empty(), "stale scripted attempts"));
-    let store = SessionStore::new(home.join(".oracle"));
-    let environment = super::alternate_support_tests::fixture_env(home, &store);
-    let mut request = json!({
-        "prompt": "PUBLIC spaced-home dispatch",
-        "engine": "browser",
-        "model": "gpt-6-pro",
-        "notify": false
-    });
-    for (key, value) in input.as_object().unwrap() {
-        request[key] = value.clone();
-    }
-    let resolved = crate::execution::resolve(
-        &request,
-        &json!({"browser": {"cookieSync": false, "manualLogin": true}}),
-        &environment,
-        home,
-    )
-    .unwrap();
-    let id = prepare(&store, &resolved, home).unwrap()["id"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-    let identity = ProcessIdentity::current().unwrap();
-    start_owner(&store, &id, &identity).unwrap();
-    TEST_SCRIPTED_ATTEMPTS.with_borrow_mut(|queue| queue.extend(scripts));
-    let outcome = run_native_consultation(
-        &store,
-        &id,
-        &environment,
-        &identity,
-        &CancellationToken::new(),
-        None,
-        None,
-    )
-    .await;
-    let left = TEST_SCRIPTED_ATTEMPTS.with_borrow_mut(|queue| queue.drain(..).count());
-    (store, id, outcome, left)
+    super::switch_tests::run_in_home(home, input, scripts, None).await
 }
 
 #[tokio::test]
