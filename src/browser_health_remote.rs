@@ -1,4 +1,6 @@
-//! Read-only remote Chrome attachment, identity verification, and formatting for `browser-health`.
+//! Non-destructive remote Chrome attachment, CDP identity verification, and formatting for
+//! `browser-health`. Attaches to a configured remote endpoint, verifies Chromium CDP identity
+//! (not profile authentication), and inspects a temporary tab without closing the browser.
 use crate::{
     browser_chrome::{AttachmentEndpoint, ChromeConnection},
     cdp::{self, Cdp},
@@ -18,44 +20,100 @@ impl std::fmt::Display for RemoteChromeUnreachable {
 }
 impl std::error::Error for RemoteChromeUnreachable {}
 
+pub(super) enum RemoteConnectOutcome {
+    Verified(ChromeConnection),
+    Unverified(Option<ChromeConnection>),
+    Unreachable(ChromeConnection, String),
+}
+
+pub(super) enum IdentityCheck {
+    Verified,
+    Unverified,
+    Unreachable(String),
+}
+
 fn is_chromium_product(product: &str) -> bool {
     ["Chrome/", "Chromium/", "HeadlessChrome/", "Edg/", "Brave/"]
         .iter()
-        .any(|prefix| product.starts_with(prefix))
+        .any(|prefix| {
+            product
+                .strip_prefix(prefix)
+                .is_some_and(|rest| rest.as_bytes().first().is_some_and(u8::is_ascii_digit))
+        })
+}
+
+fn is_protocol_version(value: &str) -> bool {
+    value.split_once('.').is_some_and(|(major, minor)| {
+        !major.is_empty()
+            && !minor.is_empty()
+            && major.bytes().all(|b| b.is_ascii_digit())
+            && minor.bytes().all(|b| b.is_ascii_digit())
+    })
+}
+
+pub(super) fn classify_cdp_error(
+    error: anyhow::Error,
+    cancel: &CancellationToken,
+) -> Result<IdentityCheck> {
+    if cancel.is_cancelled() {
+        return Err(error);
+    }
+    let text = format!("{error:#}");
+    if text.contains("was refused by the endpoint.") || text.contains("did not return a result") {
+        Ok(IdentityCheck::Unverified)
+    } else {
+        Ok(IdentityCheck::Unreachable(text))
+    }
 }
 
 async fn verify_remote_identity(
     browser: &Cdp,
-    expected_product: Option<&str>,
-    expected_protocol: Option<&str>,
-    timeout: Duration,
+    expected_product: &str,
+    expected_protocol: &str,
+    deadline: Instant,
     cancel: &CancellationToken,
-) -> Result<bool> {
-    let version = browser
-        .call("Browser.getVersion", json!({}), timeout, cancel)
-        .await?;
+) -> Result<IdentityCheck> {
+    let version = match browser
+        .call(
+            "Browser.getVersion",
+            json!({}),
+            deadline.saturating_duration_since(Instant::now()),
+            cancel,
+        )
+        .await
+    {
+        Ok(value) => value,
+        Err(error) => return classify_cdp_error(error, cancel),
+    };
     let Some(product) = version["product"]
         .as_str()
         .filter(|s| is_chromium_product(s))
     else {
-        return Ok(false);
+        return Ok(IdentityCheck::Unverified);
     };
     let Some(protocol) = version["protocolVersion"]
         .as_str()
-        .filter(|s| !policy::trim(s).is_empty())
+        .filter(|s| is_protocol_version(s))
     else {
-        return Ok(false);
+        return Ok(IdentityCheck::Unverified);
     };
-    if expected_product.is_some_and(|expected| expected != product)
-        || expected_protocol.is_some_and(|expected| expected != protocol)
-    {
-        return Ok(false);
+    if expected_product != product || expected_protocol != protocol {
+        return Ok(IdentityCheck::Unverified);
     }
-    let info = browser
-        .call("SystemInfo.getProcessInfo", json!({}), timeout, cancel)
-        .await?;
+    let info = match browser
+        .call(
+            "SystemInfo.getProcessInfo",
+            json!({}),
+            deadline.saturating_duration_since(Instant::now()),
+            cancel,
+        )
+        .await
+    {
+        Ok(value) => value,
+        Err(error) => return classify_cdp_error(error, cancel),
+    };
     let Some(rows) = info["processInfo"].as_array() else {
-        return Ok(false);
+        return Ok(IdentityCheck::Unverified);
     };
     if !rows.iter().all(|row| {
         row["type"].is_string()
@@ -63,24 +121,28 @@ async fn verify_remote_identity(
                 .as_u64()
                 .is_some_and(|id| id > 0 && id <= u32::MAX as u64)
     }) {
-        return Ok(false);
+        return Ok(IdentityCheck::Unverified);
     }
     let mut browsers = rows.iter().filter(|row| row["type"] == "browser");
-    Ok(matches!(
-        (browsers.next(), browsers.next()),
-        (Some(_), None)
-    ))
+    Ok(
+        if matches!((browsers.next(), browsers.next()), (Some(_), None)) {
+            IdentityCheck::Verified
+        } else {
+            IdentityCheck::Unverified
+        },
+    )
 }
 
-/// Connects read-only to a configured `remoteChrome` endpoint without launching a local browser
-/// or invoking `remoteChromeLauncher`.
+/// Attaches non-destructively to a configured `remoteChrome` endpoint without launching a local
+/// browser or invoking `remoteChromeLauncher`. Always fetches `/json/version` to cross-check
+/// `Browser` and `Protocol-Version` against live CDP `Browser.getVersion`.
 pub(super) async fn connect_remote(
     input: &Value,
     remote: &serde_json::Map<String, Value>,
     timeout: Duration,
     cancel: &CancellationToken,
-) -> Result<(ChromeConnection, bool)> {
-    let started = Instant::now();
+) -> Result<RemoteConnectOutcome> {
+    let deadline = Instant::now() + timeout;
     let host = remote
         .get("host")
         .and_then(Value::as_str)
@@ -97,11 +159,10 @@ pub(super) async fn connect_remote(
         .and_then(|n| u16::try_from(n).ok())
         .filter(|n| *n > 0)
         .context("Remote CDP port is required")?;
-    let (endpoint, expected_product, expected_protocol) = if let Some(ws) =
-        input["remoteChromeBrowserWSEndpoint"]
-            .as_str()
-            .map(policy::trim)
-            .filter(|s| !s.is_empty())
+    let explicit_endpoint = if let Some(ws) = input["remoteChromeBrowserWSEndpoint"]
+        .as_str()
+        .map(policy::trim)
+        .filter(|s| !s.is_empty())
     {
         let endpoint = AttachmentEndpoint {
             host: host.into(),
@@ -109,45 +170,66 @@ pub(super) async fn connect_remote(
             browser_ws_endpoint: ws.into(),
         };
         endpoint.validate()?;
-        (endpoint, None, None)
+        Some(endpoint)
     } else {
-        let base = if host.contains(':') && !host.starts_with('[') {
-            format!("http://[{host}]:{port}")
-        } else {
-            format!("http://{host}:{port}")
-        };
-        let raw = cdp::endpoint_json(&base, "/json/version", timeout, cancel)
-            .await
-            .map_err(|error| anyhow::Error::new(RemoteChromeUnreachable(format!("{error:#}"))))?;
-        let endpoint = AttachmentEndpoint {
-            host: host.into(),
-            port,
-            browser_ws_endpoint: raw["webSocketDebuggerUrl"]
-                .as_str()
-                .context("Browser version has no browser WebSocket endpoint")?
-                .into(),
-        };
-        endpoint.validate()?;
-        (
-            endpoint,
-            raw["Browser"].as_str().map(str::to_owned),
-            raw["Protocol-Version"].as_str().map(str::to_owned),
-        )
+        None
     };
-    let chrome =
-        ChromeConnection::attach(endpoint, timeout.saturating_sub(started.elapsed()), cancel)
-            .await
-            .map_err(|error| anyhow::Error::new(RemoteChromeUnreachable(format!("{error:#}"))))?;
-    let verified = verify_remote_identity(
-        &chrome.browser,
-        expected_product.as_deref(),
-        expected_protocol.as_deref(),
-        timeout.saturating_sub(started.elapsed()),
+    let base = if host.contains(':') && !host.starts_with('[') {
+        format!("http://[{host}]:{port}")
+    } else {
+        format!("http://{host}:{port}")
+    };
+    let raw = cdp::endpoint_json(
+        &base,
+        "/json/version",
+        deadline.saturating_duration_since(Instant::now()),
         cancel,
     )
     .await
-    .unwrap_or(false);
-    Ok((chrome, verified))
+    .map_err(|error| anyhow::Error::new(RemoteChromeUnreachable(format!("{error:#}"))))?;
+    let (Some(expected_product), Some(expected_protocol)) = (
+        raw["Browser"].as_str().filter(|s| is_chromium_product(s)),
+        raw["Protocol-Version"]
+            .as_str()
+            .filter(|s| is_protocol_version(s)),
+    ) else {
+        return Ok(RemoteConnectOutcome::Unverified(None));
+    };
+    let endpoint = match explicit_endpoint {
+        Some(endpoint) => endpoint,
+        None => {
+            let endpoint = AttachmentEndpoint {
+                host: host.into(),
+                port,
+                browser_ws_endpoint: raw["webSocketDebuggerUrl"]
+                    .as_str()
+                    .context("Browser version has no browser WebSocket endpoint")?
+                    .into(),
+            };
+            endpoint.validate()?;
+            endpoint
+        }
+    };
+    let chrome = ChromeConnection::attach(
+        endpoint,
+        deadline.saturating_duration_since(Instant::now()),
+        cancel,
+    )
+    .await
+    .map_err(|error| anyhow::Error::new(RemoteChromeUnreachable(format!("{error:#}"))))?;
+    match verify_remote_identity(
+        &chrome.browser,
+        expected_product,
+        expected_protocol,
+        deadline,
+        cancel,
+    )
+    .await?
+    {
+        IdentityCheck::Verified => Ok(RemoteConnectOutcome::Verified(chrome)),
+        IdentityCheck::Unverified => Ok(RemoteConnectOutcome::Unverified(Some(chrome))),
+        IdentityCheck::Unreachable(detail) => Ok(RemoteConnectOutcome::Unreachable(chrome, detail)),
+    }
 }
 
 pub(super) fn nonempty(value: &Value) -> Value {
@@ -182,14 +264,7 @@ pub(super) fn model(value: &Value) -> Value {
 pub(super) fn version(value: &Value) -> Value {
     value
         .as_str()
-        .filter(|s| {
-            s.split_once('.').is_some_and(|(left, right)| {
-                !left.is_empty()
-                    && !right.is_empty()
-                    && left.bytes().all(|b| b.is_ascii_digit())
-                    && right.bytes().all(|b| b.is_ascii_digit())
-            })
-        })
+        .filter(|s| is_protocol_version(s))
         .map_or(Value::Null, |s| json!(s))
 }
 

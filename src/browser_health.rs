@@ -48,7 +48,7 @@ mod remote;
 pub use remote::format;
 #[cfg(test)]
 use remote::version;
-use remote::{RemoteChromeUnreachable, effort, latest, model};
+use remote::{RemoteChromeUnreachable, RemoteConnectOutcome, effort, latest, model};
 pub(crate) fn tab_limit(value: &Value) -> usize {
     let number = match value {
         Value::String(s) => {
@@ -291,13 +291,29 @@ pub async fn inspect(
             let (chrome, verified) = match injected {
                 Some(chrome) => (chrome, true),
                 None if is_remote => {
-                    remote::connect_remote(
+                    match remote::connect_remote(
                         input,
                         input["remoteChrome"].as_object().unwrap(),
                         timeout.saturating_sub(started.elapsed()),
                         cancel,
                     )
                     .await?
+                    {
+                        RemoteConnectOutcome::Verified(chrome) => (chrome, true),
+                        RemoteConnectOutcome::Unverified(Some(chrome)) => (chrome, false),
+                        RemoteConnectOutcome::Unverified(None) => {
+                            capture(
+                                &mut result,
+                                "controls_broken",
+                                Some("browser_identity_unverified"),
+                            );
+                            return Ok(());
+                        }
+                        RemoteConnectOutcome::Unreachable(chrome, detail) => {
+                            connection = Some(chrome);
+                            return Err(anyhow::Error::new(RemoteChromeUnreachable(detail)));
+                        }
+                    }
                 }
                 None => {
                     let Some(executable) = input["chromePath"]

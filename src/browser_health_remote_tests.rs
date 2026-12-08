@@ -99,36 +99,33 @@ fn health_page_reply(
     }
 }
 
-/// Minimal fake DevTools HTTP + WebSocket server whose `/json/version` advertises a real Chromium
-/// product and protocol version matching `Browser.getVersion`.
-async fn spawn_chromium_remote(
-    closed: Arc<AtomicBool>,
-    browser_closed: Arc<AtomicBool>,
-) -> (u16, tokio::task::JoinHandle<()>) {
+async fn spawn_remote_server<F>(
+    version_body: impl Fn(u16) -> Value + Send + Sync + 'static,
+    respond: F,
+) -> (u16, tokio::task::JoinHandle<()>)
+where
+    F: Fn(&fake::Request) -> Option<Reply> + Send + Sync + 'static,
+{
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
+    let version_body = Arc::new(version_body);
+    let respond = Arc::new(respond);
     let task = tokio::spawn(async move {
         loop {
             let Ok((mut stream, _)) = listener.accept().await else {
                 break;
             };
-            let closed = closed.clone();
-            let browser_closed = browser_closed.clone();
+            let version_body = version_body.clone();
+            let respond = respond.clone();
             tokio::spawn(async move {
                 let mut peek = [0u8; 512];
                 let Ok(n) = stream.peek(&mut peek).await else {
                     return;
                 };
-                let head = String::from_utf8_lossy(&peek[..n]);
-                if head.starts_with("GET /json/version ") {
+                if String::from_utf8_lossy(&peek[..n]).starts_with("GET /json/version ") {
                     let mut drain = [0u8; 1024];
                     let _ = stream.read(&mut drain).await;
-                    let body = json!({
-                        "Browser": "Chrome/132.0.6834.110",
-                        "Protocol-Version": "1.3",
-                        "webSocketDebuggerUrl": format!("ws://127.0.0.1:{port}/devtools/browser/REMOTE")
-                    })
-                    .to_string();
+                    let body = version_body(port).to_string();
                     let resp = format!(
                         "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                         body.len()
@@ -146,7 +143,9 @@ async fn spawn_chromium_remote(
                         params: raw["params"].clone(),
                         session: raw["sessionId"].as_str().map(str::to_owned),
                     };
-                    let reply = health_page_reply(&req, &closed, &browser_closed);
+                    let Some(reply) = respond(&req) else {
+                        break;
+                    };
                     let payload = match reply {
                         Reply::Result(res) => json!({"id": raw["id"], "result": res}),
                         Reply::Error(msg) => json!({"id": raw["id"], "error": {"message": msg}}),
@@ -167,14 +166,52 @@ async fn spawn_chromium_remote(
     (port, task)
 }
 
+fn default_version_body(port: u16) -> Value {
+    json!({
+        "Browser": "Chrome/132.0.6834.110",
+        "Protocol-Version": "1.3",
+        "webSocketDebuggerUrl": format!("ws://127.0.0.1:{port}/devtools/browser/REMOTE")
+    })
+}
+
+fn write_executable_launcher(dir: &Path, marker: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        let script = dir.join("fake-launcher.cmd");
+        std::fs::write(
+            &script,
+            format!("@echo off\r\necho ran>\"{}\"\r\n", marker.display()),
+        )
+        .unwrap();
+        script
+    }
+    #[cfg(not(windows))]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let script = dir.join("fake-launcher.sh");
+        std::fs::write(
+            &script,
+            format!("#!/bin/sh\necho ran > \"{}\"\n", marker.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        script
+    }
+}
+
 #[tokio::test]
-async fn healthy_remote_chrome_connects_read_only_and_leaves_browser_alive() {
+async fn healthy_remote_chrome_connects_non_destructively_and_leaves_browser_alive() {
     let home = tempfile::tempdir().unwrap();
     let env = test_env(home.path());
     for use_ws in [false, true] {
         let closed = Arc::new(AtomicBool::new(false));
         let browser_closed = Arc::new(AtomicBool::new(false));
-        let (port, server) = spawn_chromium_remote(closed.clone(), browser_closed.clone()).await;
+        let c = closed.clone();
+        let bc = browser_closed.clone();
+        let (port, server) = spawn_remote_server(default_version_body, move |req| {
+            Some(health_page_reply(req, &c, &bc))
+        })
+        .await;
         let mut input = json!({
             "manualLoginProfileDir": home.path(),
             "remoteChrome": {"host": "127.0.0.1", "port": port}
@@ -206,17 +243,13 @@ async fn healthy_remote_chrome_connects_read_only_and_leaves_browser_alive() {
         assert_eq!(result["observations"]["effortVerified"], true);
         assert_eq!(result["cleanupComplete"], true);
         assert!(closed.load(Ordering::SeqCst), "health tab should close");
+        assert!(!browser_closed.load(Ordering::SeqCst));
+        assert!(!home.path().join("oracle-browser-bringup.lock").exists());
         assert!(
-            !browser_closed.load(Ordering::SeqCst),
-            "remote browser must never be closed"
+            tokio::net::TcpStream::connect(("127.0.0.1", port))
+                .await
+                .is_ok()
         );
-        assert!(
-            !home.path().join("oracle-browser-bringup.lock").exists(),
-            "remote health must not create a local bringup lock"
-        );
-        // Remote browser stays reachable after health disconnects.
-        let still_alive = tokio::net::TcpStream::connect(("127.0.0.1", port)).await;
-        assert!(still_alive.is_ok(), "remote browser must remain alive");
         server.abort();
     }
 }
@@ -229,8 +262,7 @@ async fn unreachable_remote_chrome_fails_explicitly_without_local_fallback_or_la
     let port = unused.local_addr().unwrap().port();
     drop(unused);
     let launcher_marker = home.path().join("launcher-ran");
-    let fake_launcher = home.path().join("fake-launcher");
-    std::fs::write(&fake_launcher, "not executed").unwrap();
+    let fake_launcher = write_executable_launcher(home.path(), &launcher_marker);
     let result = TEST_DETECTED
         .scope(
             Some(std::env::current_exe().unwrap()),
@@ -255,16 +287,13 @@ async fn unreachable_remote_chrome_fails_explicitly_without_local_fallback_or_la
     assert_eq!(result["reason"], "remote_chrome_unreachable");
     assert_eq!(result["observations"]["browserConnected"], false);
     assert_eq!(result["cleanupComplete"], true);
-    assert!(!launcher_marker.exists());
+    assert!(!launcher_marker.exists(), "launcher must never be executed");
     let formatted = format(&result);
     assert!(
         formatted.contains("remote_chrome_unreachable"),
         "{formatted}"
     );
-    assert!(
-        formatted.contains("configured remote Chrome endpoint"),
-        "{formatted}"
-    );
+    assert!(formatted.contains("configured remote Chrome endpoint"));
     assert_eq!(
         RemoteChromeUnreachable("refused".into()).to_string(),
         "Remote Chrome endpoint is unreachable: refused"
@@ -272,55 +301,100 @@ async fn unreachable_remote_chrome_fails_explicitly_without_local_fallback_or_la
 }
 
 #[tokio::test]
-async fn remote_chrome_with_wrong_identity_fails_closed() {
+async fn remote_chrome_with_wrong_identity_or_drop_fails_closed_without_opening_tabs() {
     let home = tempfile::tempdir().unwrap();
     let env = test_env(home.path());
-    for case in [
-        "non-chromium-product",
-        "empty-protocol",
-        "version-mismatch",
-        "no-process-array",
-        "malformed-process-row",
-        "two-browsers",
-        "get-version-error",
+    for (case, use_ws, expected_reason) in [
+        ("missing-http-browser", false, "browser_identity_unverified"),
+        ("missing-http-protocol", true, "browser_identity_unverified"),
+        ("bare-http-product", false, "browser_identity_unverified"),
+        ("non-chromium-product", false, "browser_identity_unverified"),
+        ("bare-cdp-product", false, "browser_identity_unverified"),
+        ("invalid-cdp-protocol", false, "browser_identity_unverified"),
+        (
+            "explicit-ws-product-mismatch",
+            true,
+            "browser_identity_unverified",
+        ),
+        ("protocol-mismatch", false, "browser_identity_unverified"),
+        ("get-version-refused", false, "browser_identity_unverified"),
+        ("process-info-refused", false, "browser_identity_unverified"),
+        ("no-process-array", false, "browser_identity_unverified"),
+        (
+            "malformed-process-row",
+            false,
+            "browser_identity_unverified",
+        ),
+        ("two-browsers", false, "browser_identity_unverified"),
+        ("transport-drop-version", false, "remote_chrome_unreachable"),
     ] {
-        let remote = fake::browser(json!([]), move |req| match req.method.as_str() {
-            "Browser.getVersion" => match case {
-                "non-chromium-product" => {
-                    Reply::Result(json!({"product": "node.js/v22.0.0", "protocolVersion": "1.3"}))
-                }
-                "empty-protocol" => {
-                    Reply::Result(json!({"product": "Chrome/132.0.0.0", "protocolVersion": " "}))
-                }
-                "get-version-error" => Reply::Error("unsupported".into()),
-                _ => {
-                    Reply::Result(json!({"product": "Chrome/132.0.0.0", "protocolVersion": "1.3"}))
-                }
+        let (port, server) = spawn_remote_server(
+            move |port| match case {
+                "missing-http-browser" => json!({
+                    "Protocol-Version": "1.3",
+                    "webSocketDebuggerUrl": format!("ws://127.0.0.1:{port}/devtools/browser/REMOTE")
+                }),
+                "missing-http-protocol" => json!({
+                    "Browser": "Chrome/132.0.6834.110",
+                    "webSocketDebuggerUrl": format!("ws://127.0.0.1:{port}/devtools/browser/REMOTE")
+                }),
+                "bare-http-product" => json!({
+                    "Browser": "Chrome/",
+                    "Protocol-Version": "1.3",
+                    "webSocketDebuggerUrl": format!("ws://127.0.0.1:{port}/devtools/browser/REMOTE")
+                }),
+                _ => default_version_body(port),
             },
-            "SystemInfo.getProcessInfo" => match case {
-                "no-process-array" => Reply::Result(json!({})),
-                "malformed-process-row" => {
-                    Reply::Result(json!({"processInfo": [{"type": "browser", "id": 0}]}))
-                }
-                "two-browsers" => Reply::Result(json!({
-                    "processInfo": [
-                        {"type": "browser", "id": 1},
-                        {"type": "browser", "id": 2}
-                    ]
-                })),
-                _ => Reply::Result(json!({"processInfo": [{"type": "browser", "id": 7}]})),
+            move |req| match req.method.as_str() {
+                "Browser.getVersion" => match case {
+                    "non-chromium-product" => Some(Reply::Result(
+                        json!({"product": "node.js/v22.0.0", "protocolVersion": "1.3"}),
+                    )),
+                    "bare-cdp-product" => Some(Reply::Result(
+                        json!({"product": "Chrome/", "protocolVersion": "1.3"}),
+                    )),
+                    "invalid-cdp-protocol" => Some(Reply::Result(
+                        json!({"product": "Chrome/132.0.6834.110", "protocolVersion": "bad"}),
+                    )),
+                    "explicit-ws-product-mismatch" => Some(Reply::Result(
+                        json!({"product": "Chrome/131.0.0.0", "protocolVersion": "1.3"}),
+                    )),
+                    "protocol-mismatch" => Some(Reply::Result(
+                        json!({"product": "Chrome/132.0.6834.110", "protocolVersion": "1.2"}),
+                    )),
+                    "get-version-refused" => Some(Reply::Error("unsupported".into())),
+                    "transport-drop-version" => None,
+                    _ => Some(Reply::Result(
+                        json!({"product": "Chrome/132.0.6834.110", "protocolVersion": "1.3"}),
+                    )),
+                },
+                "SystemInfo.getProcessInfo" => match case {
+                    "process-info-refused" => Some(Reply::Error("unsupported".into())),
+                    "no-process-array" => Some(Reply::Result(json!({}))),
+                    "malformed-process-row" => Some(Reply::Result(
+                        json!({"processInfo": [{"type": "browser", "id": 0}]}),
+                    )),
+                    "two-browsers" => Some(Reply::Result(json!({
+                        "processInfo": [
+                            {"type": "browser", "id": 1},
+                            {"type": "browser", "id": 2}
+                        ]
+                    }))),
+                    _ => Some(Reply::Result(
+                        json!({"processInfo": [{"type": "browser", "id": 7}]}),
+                    )),
+                },
+                other => panic!("unexpected CDP method during negative case {case}: {other}"),
             },
-            _ => Reply::ok(),
-        })
+        )
         .await;
         let mut input = json!({
             "manualLoginProfileDir": home.path(),
-            "remoteChrome": {"host": "127.0.0.1", "port": remote.port}
+            "remoteChrome": {"host": "127.0.0.1", "port": port}
         });
-        // For `version-mismatch`, use `/json/version` discovery where fake::browser advertises
-        // `"Browser": "PUBLIC"` whilst `Browser.getVersion` returns `"Chrome/132.0.0.0"`.
-        if case != "version-mismatch" {
-            input["remoteChromeBrowserWSEndpoint"] = json!(remote.browser_ws());
+        if use_ws {
+            input["remoteChromeBrowserWSEndpoint"] =
+                json!(format!("ws://127.0.0.1:{port}/devtools/browser/REMOTE"));
         }
         let result = crate::browser_chrome::TEST_STARTUP_LOCK
             .scope(
@@ -336,12 +410,10 @@ async fn remote_chrome_with_wrong_identity_fails_closed() {
             .await
             .unwrap();
         assert_eq!(result["status"], "controls_broken", "{case}: {result}");
-        assert_eq!(
-            result["reason"], "browser_identity_unverified",
-            "{case}: {result}"
-        );
+        assert_eq!(result["reason"], expected_reason, "{case}: {result}");
         assert_eq!(result["observations"]["browserConnected"], false, "{case}");
         assert_eq!(result["cleanupComplete"], true, "{case}");
+        server.abort();
     }
 }
 
@@ -369,7 +441,9 @@ async fn remote_chrome_rejects_invalid_config_and_local_path_stays_unchanged() {
         assert_eq!(result["observations"]["browserConnected"], false);
         assert_eq!(result["cleanupComplete"], true);
     }
-    // Non-remote local path remains unchanged: missing Chrome still reports `browser_missing`.
+    let cancelled = CancellationToken::new();
+    cancelled.cancel();
+    assert!(remote::classify_cdp_error(anyhow::anyhow!("cancelled"), &cancelled).is_err());
     let local = TEST_DETECTED
         .scope(
             None,
