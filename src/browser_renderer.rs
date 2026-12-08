@@ -1720,6 +1720,37 @@ mod model_button_tests {
             "{parts:?}"
         );
     }
+
+    /// All picker inspection copies scope nested candidates to top-level roots, tolerate
+    /// transient `aria-controls` before portal paint, fall back to owned Escape on close, and
+    /// avoid reporting a cleanup failure when nothing was opened.
+    #[test]
+    fn picker_scripts_guard_unhydrated_triggers_and_root_cleanup() {
+        assert_eq!(
+            super::MODEL
+                .matches("if (!trigger.id && !trigger.getAttribute('aria-controls'))")
+                .count(),
+            2,
+            "model.js should guard both inspection paths against unhydrated triggers"
+        );
+        for (name, script, expected) in [
+            ("model.js", super::MODEL, 2),
+            ("thinking.js", super::THINKING, 1),
+        ] {
+            for snippet in [
+                "const topLevel = nodes =>",
+                "if (linked.length === 0 && !rootNode && !openedControls) return current;",
+                "const cleanupEscape = target =>",
+                "const nothingOpened = () => !rootClicked && !rootNode && opened.length === 0;",
+            ] {
+                assert_eq!(
+                    script.matches(snippet).count(),
+                    expected,
+                    "browser-scripts/{name} is missing {snippet:?}"
+                );
+            }
+        }
+    }
 }
 #[cfg(test)]
 #[path = "browser_renderer_coverage_tests.rs"]
