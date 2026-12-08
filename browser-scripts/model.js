@@ -898,7 +898,7 @@ return (() => {
             cleanupClick(current);
           }
           if (await waitClosed(rootGone, Math.min(until, performance.now() + 750))) rootClosed = true;
-          else if (!rootEscaped && !rootAmbiguous && allowed() && rootNode.isConnected !== false) {
+          else if (!rootEscaped && !ambiguous && allowed() && !rootGone() && root() === rootNode && !ambiguous) {
             rootEscaped = true;
             cleanupEscape(rootNode);
             if (await waitClosed(rootGone)) rootClosed = true;
@@ -1451,7 +1451,7 @@ return (() => {
             cleanupClick(current);
           }
           if (await waitClosed(rootGone, Math.min(until, performance.now() + 750))) rootClosed = true;
-          else if (!rootEscaped && !rootAmbiguous && allowed() && rootNode.isConnected !== false) {
+          else if (!rootEscaped && !ambiguous && allowed() && !rootGone() && root() === rootNode && !ambiguous) {
             rootEscaped = true;
             cleanupEscape(rootNode);
             if (await waitClosed(rootGone)) rootClosed = true;

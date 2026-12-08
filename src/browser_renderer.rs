@@ -1741,6 +1741,7 @@ mod model_button_tests {
                 "const topLevel = nodes =>",
                 "if (linked.length === 0 && !rootNode && !openedControls) return current;",
                 "const cleanupEscape = target =>",
+                "else if (!rootEscaped && !ambiguous && allowed() && !rootGone() && root() === rootNode && !ambiguous) {",
                 "const nothingOpened = () => !rootClicked && !rootNode && opened.length === 0;",
             ] {
                 assert_eq!(
