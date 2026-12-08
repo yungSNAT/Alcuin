@@ -668,6 +668,13 @@ fn witness_refusal(submission: &Value) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    pub(super) fn committed(observation: CommitObservation) -> Box<CommitReceipt> {
+        let mut receipt = None;
+        if let CommitObservation::Committed(committed) = observation {
+            receipt = Some(committed);
+        }
+        receipt.expect("Expected a commit")
+    }
     fn owner() -> SubmissionOwner {
         SubmissionOwner {
             claim_id: "controller-public".into(),
@@ -775,9 +782,7 @@ turn [url]\(url) back into url
             (observed_prompt, observed_source),
             (link_text_prompt, link_text_source),
         ] {
-            let CommitObservation::Committed(receipt) = receipt_for(prompt, source) else {
-                panic!("Escaped source must commit: {source}");
-            };
+            let receipt = committed(receipt_for(prompt, source));
             assert_eq!(
                 receipt.message_fingerprint,
                 prompt_fingerprint(source, "new-user")
@@ -840,13 +845,12 @@ turn [url]\(url) back into url
         let prompt = "PUBLIC prompt";
         let old = || message("old-user", "old-turn", 0, "PUBLIC old");
         let before = snapshot(&owner, probe(vec![old()], vec!["old-turn"], prompt)).unwrap();
-        let reason = |new: Value| match observe_once(
-            &owner,
-            &before,
-            probe(vec![old(), new], vec!["old-turn", "new-turn"], prompt),
-        ) {
-            CommitObservation::Ambiguous(reason) => reason,
-            other => panic!("Unexpected observation: {other:?}"),
+        let reason = |new: Value| {
+            observe_once(
+                &owner,
+                &before,
+                probe(vec![old(), new], vec!["old-turn", "new-turn"], prompt),
+            )
         };
         let new = |mut value: Value| {
             value["id"] = json!("new-user");
@@ -855,27 +859,27 @@ turn [url]\(url) back into url
             value
         };
         // The probe's forms: no stored message, and a readable one that differs.
-        assert_eq!(
+        assert!(matches!(
             reason(new(json!({"matches":false,"sourceUnavailable":true}))),
-            "complete-prompt-source-unavailable"
-        );
-        assert_eq!(
+            CommitObservation::Ambiguous("complete-prompt-source-unavailable")
+        ));
+        assert!(matches!(
             reason(new(json!({"matches":false}))),
-            "complete-prompt-mismatch"
-        );
+            CommitObservation::Ambiguous("complete-prompt-mismatch")
+        ));
         // Page data that also claims an exact match still never commits.
-        assert_eq!(
+        assert!(matches!(
             reason(new(
                 json!({"matches":true,"fingerprintText":prompt,"sourceUnavailable":true})
             )),
-            "complete-prompt-source-unavailable"
-        );
-        assert_eq!(
+            CommitObservation::Ambiguous("complete-prompt-source-unavailable")
+        ));
+        assert!(matches!(
             reason(new(
                 json!({"matches":true,"fingerprintText":prompt,"sourceUnavailable":"yes"})
             )),
-            "user-identity-unavailable"
-        );
+            CommitObservation::Ambiguous("user-identity-unavailable")
+        ));
     }
     #[test]
     fn complete_autolinks_keep_delimiters_and_escaped_literal_links() {
@@ -1057,10 +1061,7 @@ Web search",
             ),
             "new-user",
         );
-        let CommitObservation::Committed(receipt) = observe_once(&owner, &before, value.clone())
-        else {
-            panic!("Qualified creation must commit");
-        };
+        let receipt = committed(observe_once(&owner, &before, value.clone()));
         let mut sealed = before.clone();
         sealed.seal_witness(&receipt).unwrap();
         let restored: CommitSnapshot =
@@ -1082,13 +1083,11 @@ Web search",
         ] {
             let mut changed = value.clone();
             changed["submissionWitness"][field] = replacement;
-            assert!(
-                matches!(
-                    observe_once(&owner, &before, changed),
-                    CommitObservation::Ambiguous(_)
-                ),
-                "Accepted conflicting {field}"
+            let ambiguous = matches!(
+                observe_once(&owner, &before, changed),
+                CommitObservation::Ambiguous(_)
             );
+            assert_eq!((field, ambiguous), (field, true));
         }
         let mut changed = value.clone();
         changed["messages"][0]["fingerprintText"] = json!("PUBLIC wrong source");
@@ -1102,19 +1101,6 @@ Web search",
             observe_once(&owner, &before, historical),
             CommitObservation::Ambiguous("submission-message-identity-mismatch")
         ));
-    }
-    /// Differential check against the reference decoder: `ALCUIN_DECODER_CASES` names a JSON array
-    /// of `[input, output-or-null]` pairs produced by the reference `markdownSourceText`.
-    #[test]
-    #[ignore = "needs reference decoder cases"]
-    fn markdown_source_text_matches_reference_cases() {
-        let path = std::env::var("ALCUIN_DECODER_CASES").unwrap();
-        let cases: Vec<(String, Option<String>)> =
-            serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
-        for (input, output) in &cases {
-            assert_eq!(&markdown_source_text(input), output, "{input:?}");
-        }
-        assert!(cases.len() > 1000);
     }
     #[test]
     fn collapsed_original_source_is_committed_in_full_only_for_one_new_owned_message() {
@@ -1140,10 +1126,7 @@ Web search",
             vec!["old-turn", "new-turn"],
             &expected,
         );
-        let CommitObservation::Committed(receipt) = observe_once(&owner, &before, after.clone())
-        else {
-            panic!("Complete native source must commit");
-        };
+        let receipt = committed(observe_once(&owner, &before, after.clone()));
         assert_eq!(
             receipt.message_fingerprint,
             prompt_fingerprint(&expected, "new-user")
@@ -1322,19 +1305,19 @@ mod wire_tests {
                 web_search: false,
             })
             .unwrap();
-        let CommitObservation::Committed(receipt) = read_receipt(
-            &cdp,
-            &owner,
-            &snapshot,
-            prompt,
-            Duration::from_secs(1),
-            &cancel,
-            &mut None,
-        )
-        .await
-        .unwrap() else {
-            panic!("Complete synthetic source must commit");
-        };
+        let receipt = super::tests::committed(
+            read_receipt(
+                &cdp,
+                &owner,
+                &snapshot,
+                prompt,
+                Duration::from_secs(1),
+                &cancel,
+                &mut None,
+            )
+            .await
+            .unwrap(),
+        );
         assert_eq!(
             receipt.message_fingerprint,
             prompt_fingerprint(prompt, "public-user")

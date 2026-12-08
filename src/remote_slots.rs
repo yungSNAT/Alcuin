@@ -217,6 +217,8 @@ fn release(inner: &Arc<Inner>) {
         let Some(sender) = sender else {
             return;
         };
+        #[cfg(test)]
+        BEFORE_HANDOFF.with_borrow_mut(|hook| hook.take().map(|hook| hook()));
         match sender.send(RunSlot {
             inner: Some(inner.clone()),
         }) {
@@ -228,8 +230,30 @@ fn release(inner: &Arc<Inner>) {
     }
 }
 #[cfg(test)]
+thread_local! {
+    /// Runs once on this thread after a waiter is chosen, before its slot is sent.
+    static BEFORE_HANDOFF: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+#[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn a_waiter_gone_after_it_is_chosen_passes_its_slot_to_the_next() {
+        let slots = RunSlots::new(1, 2).unwrap();
+        let cancel = CancellationToken::new();
+        let first = slots.reserve(&cancel).unwrap().wait().await.unwrap();
+        let second = slots.reserve(&cancel).unwrap();
+        let third = slots.reserve(&cancel).unwrap();
+        BEFORE_HANDOFF.set(Some(Box::new(move || drop(second))));
+        first.release();
+        assert!(BEFORE_HANDOFF.with_borrow(Option::is_none));
+        assert_eq!(slots.snapshot().active, 1);
+        assert_eq!(slots.snapshot().queued, 0);
+        let third = third.wait().await.unwrap();
+        third.release();
+        assert_eq!(slots.snapshot().active, 0);
+    }
     #[tokio::test]
     async fn reservation_is_synchronous_bounded_and_fifo() {
         let slots = RunSlots::new(1, 2).unwrap();

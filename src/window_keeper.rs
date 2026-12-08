@@ -460,3 +460,16 @@ mod native {
         }
     }
 }
+#[cfg(all(test, not(windows)))]
+mod portable_tests {
+    #[test]
+    fn the_keeper_refuses_to_run_off_windows() {
+        let identity = crate::process::ProcessIdentity::current().unwrap();
+        assert_eq!(
+            super::run(&identity, std::path::Path::new("PUBLIC-profile"))
+                .unwrap_err()
+                .to_string(),
+            "The Chrome window keeper is only supported on Windows"
+        );
+    }
+}

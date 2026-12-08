@@ -216,11 +216,10 @@ pub(crate) fn synthetic_source(home: &Path) -> (PathBuf, Environment) {
         crate::browser_cookie_keys::synthetic_local_state(),
     )
     .unwrap();
-    let hex = if cfg!(windows) {
-        "7631302424242424242424242424241792d43a8fc0d3add833278b0c41f5376f5ea3889d1dae96fa7c9c32a95aec82525e13c93407877fba29dbde3783d4f3d4cc623e1bd975878e24f7a1a1d2569143d0fc"
-    } else {
-        "763130b6bfa63c66774b16309c3b492b56bc030f5dbcf34e106dd42f933295edd1dec4e164c358c7f2b717359ba1a626ceb27fc4797ce337e7360a34da93a063f1b9ca"
-    };
+    #[cfg(windows)]
+    let hex = "7631302424242424242424242424241792d43a8fc0d3add833278b0c41f5376f5ea3889d1dae96fa7c9c32a95aec82525e13c93407877fba29dbde3783d4f3d4cc623e1bd975878e24f7a1a1d2569143d0fc";
+    #[cfg(not(windows))]
+    let hex = "763130b6bfa63c66774b16309c3b492b56bc030f5dbcf34e106dd42f933295edd1dec4e164c358c7f2b717359ba1a626ceb27fc4797ce337e7360a34da93a063f1b9ca";
     let encrypted: Vec<u8> = hex
         .as_bytes()
         .as_chunks::<2>()
@@ -297,6 +296,7 @@ mod tests {
     }
     #[test]
     fn queued_extraction_keeps_the_original_deadline_and_never_enters_late_source_work() {
+        use std::sync::atomic::Ordering::SeqCst;
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .max_blocking_threads(1)
@@ -311,16 +311,11 @@ mod tests {
                 held.recv().unwrap();
             });
             running.await.unwrap();
-            let observed = entered.clone();
+            let seen = entered.clone();
             let cancel = CancellationToken::new();
-            let extraction = blocking(
-                Instant::now() + std::time::Duration::from_millis(50),
-                &cancel,
-                move |_| {
-                    observed.store(true, std::sync::atomic::Ordering::SeqCst);
-                    Ok(())
-                },
-            );
+            let deadline = Instant::now() + std::time::Duration::from_millis(50);
+            // Late work would record its entry; the final assertion proves it never ran.
+            let extraction = blocking(deadline, &cancel, move |_| Ok(seen.swap(true, SeqCst)));
             let release_after_expiry = async {
                 tokio::time::sleep(std::time::Duration::from_millis(150)).await;
                 release.send(()).unwrap();

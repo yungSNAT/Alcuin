@@ -96,3 +96,36 @@ fn display_log_reports_a_missing_session_but_skips_unmatched_runs() {
         "an unmatched run filter must return an empty log even if the session is missing"
     );
 }
+
+#[test]
+fn display_log_prefers_the_filtered_model_log_for_a_single_model_session() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = SessionStore::new(temp.path().join("oracle"));
+    let created = store
+        .create(
+            json!({"prompt": "PUBLIC single model log", "model": policy::DEFAULT_API_MODEL}),
+            temp.path(),
+            None,
+        )
+        .unwrap();
+    let id = created["id"].as_str().unwrap();
+    std::fs::write(
+        store.directory(id).unwrap().join("output.log"),
+        "PUBLIC model output\n",
+    )
+    .unwrap();
+    let meta = json!({"model": policy::DEFAULT_API_MODEL});
+
+    let log = display_log(
+        &store,
+        id,
+        &meta,
+        Some(&policy::DEFAULT_API_MODEL.to_uppercase()),
+    )
+    .unwrap();
+    assert!(log.contains("PUBLIC model output"), "{log:?}");
+    assert_eq!(
+        log,
+        store.log_for_model(id, policy::DEFAULT_API_MODEL).unwrap()
+    );
+}

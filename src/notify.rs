@@ -38,7 +38,10 @@ pub fn resolve(input: &Value, env: &Environment, config: &Value) -> Value {
 
 /// Reference test-environment guard, read from this process.
 fn disabled_here() -> bool {
-    let var = |key: &str| std::env::var(key).ok();
+    disabled_by(|key| std::env::var(key).ok())
+}
+
+fn disabled_by(var: impl Fn(&str) -> Option<String>) -> bool {
     var("ORACLE_DISABLE_NOTIFICATIONS").as_deref() == Some("1")
         || var("NODE_ENV").as_deref() == Some("test")
         || ["VITEST", "VITEST_WORKER_ID", "JEST_WORKER_ID"]
@@ -268,23 +271,26 @@ mod tests {
             true
         );
     }
-    /// Manual check on a desktop: `cargo test --lib notify -- --ignored`. Shows one toast.
-    #[tokio::test]
-    #[ignore]
-    async fn delivers_a_real_notification() {
-        deliver(
-            TITLE,
-            "PUBLIC notification check \u{b7} 12 chars \u{b7} delivery works",
-            false,
-        )
-        .await
-        .unwrap();
-    }
     #[test]
     fn cargo_test_processes_never_deliver() {
         // rust/.cargo/config.toml sets this for every cargo-run process; tests that clear the
         // environment of a launched binary set it themselves.
         assert!(disabled_here());
+    }
+    #[test]
+    fn reference_test_runners_disable_notifications() {
+        let disabled = |pairs: &[(&str, &str)]| {
+            let env: std::collections::BTreeMap<_, _> = pairs.iter().copied().collect();
+            disabled_by(|key| env.get(key).map(|value| (*value).to_owned()))
+        };
+        assert!(!disabled(&[]));
+        assert!(!disabled(&[("ORACLE_DISABLE_NOTIFICATIONS", "0")]));
+        assert!(disabled(&[("NODE_ENV", "test")]));
+        assert!(!disabled(&[("NODE_ENV", "production")]));
+        for key in ["VITEST", "VITEST_WORKER_ID", "JEST_WORKER_ID"] {
+            assert!(disabled(&[(key, "1")]), "{key}");
+            assert!(!disabled(&[(key, "")]), "{key}");
+        }
     }
     #[test]
     fn message_matches_the_reference_layout_and_preview_cleaning() {
@@ -323,3 +329,6 @@ mod coverage2_tests;
 #[cfg(test)]
 #[path = "notify_coverage_tests.rs"]
 mod coverage_tests;
+#[cfg(test)]
+#[path = "notify_w4a6_tests.rs"]
+mod w4a6_tests;

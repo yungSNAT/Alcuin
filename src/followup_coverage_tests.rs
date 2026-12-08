@@ -129,3 +129,29 @@ fn browser_parent_refuses_a_grok_or_gemini_session_before_any_follow_up_is_sent(
         );
     }
 }
+
+#[test]
+fn a_missing_reference_suggests_close_session_ids() {
+    let home = tempfile::tempdir().unwrap();
+    let store = SessionStore::new(home.path().join("oracle"));
+    let session = store
+        .create(
+            json!({"prompt":"PUBLIC followup suggestion fixture","model":"gpt-6-pro","engine":"browser"}),
+            home.path(),
+            None,
+        )
+        .unwrap();
+    let id = session["id"].as_str().unwrap();
+    let near = format!("{id}x");
+
+    assert_eq!(
+        missing_reference(&store, &near).to_string(),
+        format!(
+            "No session found with ID {near}. Did you mean: \"{id}\"? Run \"alcuin status --hours 72 --limit 20\" to list recent sessions."
+        )
+    );
+    assert_eq!(
+        missing_reference(&store, "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz").to_string(),
+        "No session found with ID zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz. Run \"alcuin status --hours 72 --limit 20\" to list recent sessions."
+    );
+}

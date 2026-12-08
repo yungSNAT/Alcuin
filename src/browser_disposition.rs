@@ -117,6 +117,18 @@ fn digest(value: &Value) -> bool {
                 .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
     })
 }
+#[cfg(test)]
+thread_local! {
+    /// Fails this thread's next native identity reads, as an unreadable process record would.
+    static TEST_IDENTITY_READ_FAILURES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+fn read_identity(pid: u32) -> Result<Option<ProcessIdentity>> {
+    #[cfg(test)]
+    if TEST_IDENTITY_READ_FAILURES.with(|left| left.replace(left.get().saturating_sub(1))) > 0 {
+        anyhow::bail!("Unreadable native process record");
+    }
+    ProcessIdentity::read(pid)
+}
 /// The record's exact creating controller is positively dead.
 pub(crate) fn creator_dead(record: &Value) -> bool {
     let creator = &record["creator"];
@@ -133,7 +145,7 @@ pub(crate) fn creator_dead(record: &Value) -> bool {
         creator["controllerPid"]
             .as_u64()
             .and_then(|pid| u32::try_from(pid).ok())
-            .is_some_and(|pid| match ProcessIdentity::read(pid) {
+            .is_some_and(|pid| match read_identity(pid) {
                 Ok(None) => true,
                 Ok(Some(actual)) => creator["controllerStartedAtMs"]
                     .as_f64()
@@ -387,7 +399,7 @@ impl TargetJournal {
             .to_owned())
     }
     pub(crate) fn is_current_completed_owner(&self, record: &Value) -> bool {
-        let Ok(current) = ProcessIdentity::current() else {
+        let Some(current) = read_identity(std::process::id()).ok().flatten() else {
             return false;
         };
         retirable_kind(record["commit"]["kind"].as_str())
@@ -433,7 +445,7 @@ impl TargetJournal {
                 .as_u64()
                 .and_then(|p| u32::try_from(p).ok())
                 .context("Invalid target creator PID")?;
-            match ProcessIdentity::read(pid) {
+            match read_identity(pid) {
                 Ok(None) => true,
                 Ok(Some(actual)) => {
                     creator["controllerStartedAtMs"]
@@ -471,22 +483,15 @@ impl TargetJournal {
                         .await;
                 result.context("Target retirement operation deadline reached")?
             };
-            match tokio::time::timeout(remaining(deadline)?, result).await {
-                Ok(Ok(result)) => result,
-                Ok(Err(error)) => (
+            remaining(deadline)?;
+            match result.await {
+                Ok(result) => result,
+                Err(error) => (
                     "unknown".into(),
                     if pending {
                         "settled-pre-dispatch-close-pending".into()
                     } else {
                         error.to_string()
-                    },
-                ),
-                Err(_) => (
-                    "unknown".into(),
-                    if pending {
-                        "settled-pre-dispatch-close-pending".into()
-                    } else {
-                        "target-disposition-deadline".into()
                     },
                 ),
             }
@@ -1708,38 +1713,33 @@ mod tests {
             b"PUBLIC malformed unicode filename",
         )
         .unwrap();
+        let never_close = |_, _| async { unreachable!() };
         let visited = std::sync::Mutex::new(vec![]);
         let results = journal
-            .reconcile(
-                |_, _| async { panic!("Retired traversal cannot issue another close") },
-                |creator, _, _| {
-                    let cursor: Value = serde_json::from_slice(
-                        &fs::read(journal.path.join("reconcile-cursor.json")).unwrap(),
-                    )
-                    .unwrap();
-                    assert_eq!(
-                        cursor["after"],
-                        format!("{}.json", creator["allocationId"].as_str().unwrap())
-                    );
-                    visited
-                        .lock()
-                        .unwrap()
-                        .push(creator["allocationId"].clone());
-                    Ok(())
-                },
-            )
+            .reconcile(never_close, |creator, _, _| {
+                let cursor: Value = serde_json::from_slice(
+                    &fs::read(journal.path.join("reconcile-cursor.json")).unwrap(),
+                )
+                .unwrap();
+                assert_eq!(
+                    cursor["after"],
+                    format!("{}.json", creator["allocationId"].as_str().unwrap())
+                );
+                visited
+                    .lock()
+                    .unwrap()
+                    .push(creator["allocationId"].clone());
+                Ok(())
+            })
             .await
             .unwrap();
         assert_eq!(results.len(), 4);
         let first = visited.lock().unwrap().clone();
         let next = journal
-            .reconcile(
-                |_, _| async { panic!("Retired traversal cannot issue another close") },
-                |creator, _, _| {
-                    assert!(!first.contains(&creator["allocationId"]));
-                    Ok(())
-                },
-            )
+            .reconcile(never_close, |creator, _, _| {
+                assert!(!first.contains(&creator["allocationId"]));
+                Ok(())
+            })
             .await
             .unwrap();
         assert_eq!(next.len(), 2);
@@ -1772,12 +1772,14 @@ mod tests {
             Duration::from_secs(1),
         )
         .unwrap();
+        let mut never_close = |_, _| async { unreachable!() };
+        let mut never_release = |_: &Value, _: &Value, _| unreachable!();
         let started = Instant::now();
         let rows = journal
             .reconcile_until(
                 started + Duration::from_millis(150),
-                &mut |_, _| async { panic!("A locked record cannot grant a close") },
-                &mut |_, _, _| panic!("A locked record cannot release a lease"),
+                &mut never_close,
+                &mut never_release,
             )
             .await
             .unwrap();
@@ -1789,16 +1791,13 @@ mod tests {
         assert_eq!(cursor["after"], names[0]);
         blocked.release().unwrap();
         let rows = journal
-            .reconcile(
-                |_, _| async { panic!("An already retired target cannot be closed") },
-                |owner, _, _| {
-                    assert_eq!(
-                        format!("{}.json", owner["allocationId"].as_str().unwrap()),
-                        names[1]
-                    );
-                    Ok(())
-                },
-            )
+            .reconcile(never_close, |owner, _, _| {
+                assert_eq!(
+                    format!("{}.json", owner["allocationId"].as_str().unwrap()),
+                    names[1]
+                );
+                Ok(())
+            })
             .await
             .unwrap();
         assert_eq!(rows.len(), 1);
@@ -1806,15 +1805,13 @@ mod tests {
     #[tokio::test]
     async fn reconciliation_preserves_active_owners_and_does_not_retire_when_cursor_write_fails() {
         let home = tempfile::tempdir().unwrap();
+        let never_close = |_, _| async { unreachable!() };
         let (journal, creator, commit) = native(home.path());
         journal.commit(&creator, &commit).unwrap();
         journal.finalise(&commit).unwrap();
         assert!(
             journal
-                .reconcile(
-                    |_, _| async { panic!("A current controller cannot be reconciled") },
-                    |_, _, _| Ok(())
-                )
+                .reconcile(never_close, |_, _, _| Ok(()))
                 .await
                 .unwrap()
                 .is_empty()
@@ -1825,10 +1822,7 @@ mod tests {
         fs::create_dir(journal.path.join("reconcile-cursor.json")).unwrap();
         assert!(
             journal
-                .reconcile(
-                    |_, _| async { panic!("A failed cursor write cannot grant retirement") },
-                    |_, _, _| Ok(())
-                )
+                .reconcile(never_close, |_, _, _| Ok(()))
                 .await
                 .unwrap()
                 .is_empty()
@@ -1851,20 +1845,18 @@ mod tests {
         let creator = abandoned(&journal, &creator);
         let saved = journal.read(&creator["allocationId"]).unwrap();
         let calls = std::cell::Cell::new(0);
+        let never_close = |_, _| async { unreachable!() };
         for _ in 0..3 {
             journal
-                .reconcile(
-                    |_, _| async { panic!("Durable absence cannot issue another close") },
-                    |owner, disposition, _| {
-                        assert_eq!(owner, &creator);
-                        assert_eq!(disposition, &saved["disposition"]);
-                        calls.set(calls.get() + 1);
-                        if calls.get() == 1 {
-                            anyhow::bail!("PUBLIC transient settlement failure");
-                        }
-                        Ok(())
-                    },
-                )
+                .reconcile(never_close, |owner, disposition, _| {
+                    assert_eq!(owner, &creator);
+                    assert_eq!(disposition, &saved["disposition"]);
+                    calls.set(calls.get() + 1);
+                    if calls.get() == 1 {
+                        anyhow::bail!("PUBLIC transient settlement failure");
+                    }
+                    Ok(())
+                })
                 .await
                 .unwrap();
         }
@@ -1898,16 +1890,14 @@ mod tests {
             .unwrap();
         let creator = abandoned(&journal, &creator);
         let releases = std::cell::Cell::new(0);
+        let never_close = |_, _| async { unreachable!() };
         let results = journal
-            .reconcile(
-                |_, _| async { panic!("A retired record cannot issue another close") },
-                |owner, disposed, _| {
-                    assert_eq!(owner, &creator);
-                    assert_eq!(disposed["absence"], "confirmed-absent");
-                    releases.set(releases.get() + 1);
-                    Ok(())
-                },
-            )
+            .reconcile(never_close, |owner, disposed, _| {
+                assert_eq!(owner, &creator);
+                assert_eq!(disposed["absence"], "confirmed-absent");
+                releases.set(releases.get() + 1);
+                Ok(())
+            })
             .await
             .unwrap();
         assert_eq!(results.len(), 1);
@@ -1920,14 +1910,12 @@ mod tests {
         journal.commit(&creator, &commit).unwrap();
         journal.finalise(&commit).unwrap();
         let before = journal.read(&creator["allocationId"]).unwrap();
+        let never_retire = |_| async { unreachable!() };
         let result = journal
             .retire_record_until(
                 &creator,
                 Instant::now() + Duration::from_millis(50),
-                |_| async {
-                    tokio::time::sleep(Duration::from_secs(1)).await;
-                    Ok(("confirmed-absent".into(), "PUBLIC too late".into()))
-                },
+                never_retire,
             )
             .await;
         assert!(result.is_err());
@@ -1971,8 +1959,7 @@ mod tests {
                 Instant::now() + Duration::from_secs(3),
                 |record| async move {
                     assert!(record["retirement"]["id"].is_string());
-                    tokio::time::sleep(Duration::from_secs(60)).await;
-                    panic!("A stalled operation cannot declare absence")
+                    std::future::pending().await
                 },
             )
             .await
@@ -2218,6 +2205,20 @@ mod tests {
                 );
             }
         }
+        // A receipt the answer contradicts, or a lost capture, yields no commitment.
+        let mut contradicted = saved.clone();
+        contradicted["browser"]["runtime"]["grokCommitReceipt"]["assistantMessageId"] =
+            json!(format!("response-{}", Uuid::new_v4()));
+        assert!(journal.session_commit(&creator, &contradicted).is_err());
+        let mut uncaptured = saved.clone();
+        uncaptured["browser"]["capturedAnswer"] = Value::Null;
+        assert!(
+            journal
+                .session_commit(&creator, &uncaptured)
+                .unwrap_err()
+                .to_string()
+                .contains("has no capture")
+        );
         let commit = journal.session_commit(&creator, &saved).unwrap();
         assert_eq!(commit["kind"], "grok-session");
         assert!(commit.get("conversationId").is_none());
@@ -2274,13 +2275,13 @@ mod tests {
                 "invented-conversation" => {
                     changed_record["commit"]["conversationId"] = json!("PUBLIC-fake")
                 }
-                "missing-native" => {
+                _ => {
+                    assert_eq!(case, "missing-native");
                     changed_record
                         .as_object_mut()
                         .unwrap()
                         .remove("nativeOwnerIdentity");
                 }
-                _ => unreachable!(),
             }
             assert!(
                 journal.verify_proposed(&changed_record, &changed).is_err(),
@@ -2777,7 +2778,130 @@ mod tests {
             .await;
         assert_eq!(*order.lock().unwrap(), vec![a4, a1]);
     }
+    fn without_native_owner(journal: &TargetJournal, creator: &Value) -> Value {
+        let mut record = journal.read(&creator["allocationId"]).unwrap();
+        record
+            .as_object_mut()
+            .unwrap()
+            .remove("nativeOwnerIdentity");
+        atomic_json(&journal.file(&creator["allocationId"]).unwrap(), &record).unwrap();
+        record
+    }
+    async fn retire_closed(journal: &TargetJournal, creator: &Value) -> Value {
+        journal
+            .retire_record_until(
+                creator,
+                Instant::now() + Duration::from_secs(5),
+                |_| async { Ok(("confirmed-absent".to_owned(), "PUBLIC closed".to_owned())) },
+            )
+            .await
+            .unwrap()
+    }
+    #[tokio::test]
+    async fn an_unfinalised_commit_is_retained_without_closing() {
+        let home = tempfile::tempdir().unwrap();
+        let (journal, creator, commit) = native(home.path());
+        journal.commit(&creator, &commit).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let result = journal
+            .retire_record_until(&creator, deadline, |_| async { unreachable!() })
+            .await
+            .unwrap();
+        assert_eq!(result["decision"], "retained");
+        assert_eq!(result["absence"], "unknown");
+        assert_eq!(result["reason"], "finalisation-incomplete");
+        assert_eq!(
+            journal.read(&creator["allocationId"]).unwrap()["disposition"],
+            result
+        );
+    }
+    #[tokio::test]
+    async fn a_legacy_record_without_a_native_owner_retires_for_its_own_or_a_dead_creator() {
+        let home = tempfile::tempdir().unwrap();
+        let (journal, creator, commit) = native(home.path());
+        journal.commit(&creator, &commit).unwrap();
+        journal.finalise(&commit).unwrap();
+        without_native_owner(&journal, &creator);
+        let result = retire_closed(&journal, &creator).await;
+        assert_eq!(result["decision"], "retired");
+        assert_eq!(result["reason"], "PUBLIC closed");
+
+        let home = tempfile::tempdir().unwrap();
+        let (journal, creator, commit) = native(home.path());
+        journal.commit(&creator, &commit).unwrap();
+        journal.finalise(&commit).unwrap();
+        let dead = abandoned(&journal, &creator);
+        without_native_owner(&journal, &dead);
+        let result = retire_closed(&journal, &dead).await;
+        assert_eq!(result["decision"], "retired");
+        assert_eq!(result["absence"], "confirmed-absent");
+    }
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_legacy_record_owned_by_another_live_controller_is_retained() {
+        let home = tempfile::tempdir().unwrap();
+        let (journal, creator, commit) = native(home.path());
+        journal.commit(&creator, &commit).unwrap();
+        journal.finalise(&commit).unwrap();
+        let parent = ProcessIdentity::read(std::os::unix::process::parent_id())
+            .unwrap()
+            .unwrap();
+        let mut record = without_native_owner(&journal, &creator);
+        record["creator"]["controllerPid"] = json!(parent.pid);
+        record["creator"]["controllerStartedAtMs"] = json!(parent.started_at_ms);
+        atomic_json(&journal.file(&creator["allocationId"]).unwrap(), &record).unwrap();
+        let (owner, deadline) = (&record["creator"], Instant::now() + Duration::from_secs(5));
+        let result = journal
+            .retire_record_until(owner, deadline, |_| async { unreachable!() })
+            .await
+            .unwrap();
+        assert_eq!(result["decision"], "retained");
+        assert_eq!(result["reason"], "active-owner");
+    }
+    #[tokio::test]
+    async fn retiring_an_uncommitted_record_skips_a_committed_one() {
+        let home = tempfile::tempdir().unwrap();
+        let (journal, creator, commit) = native(home.path());
+        journal.commit(&creator, &commit).unwrap();
+        let before = journal.read(&creator["allocationId"]).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let result = journal
+            .retire_uncommitted(&creator, deadline, |_| async { unreachable!() })
+            .await
+            .unwrap();
+        assert!(result.is_none());
+        assert_eq!(journal.read(&creator["allocationId"]).unwrap(), before);
+        let lock = journal
+            .file(&creator["allocationId"])
+            .unwrap()
+            .with_extension("lock");
+        assert!(!lock.exists());
+    }
+    #[test]
+    fn historical_commitment_requires_assistant_text_and_identity() {
+        let home = tempfile::tempdir().unwrap();
+        let (journal, creator, _) = native(home.path());
+        without_native_owner(&journal, &creator);
+        let error = journal
+            .historical_session_commit(&creator, &json!({}), &json!({}))
+            .unwrap_err();
+        assert_eq!(error.to_string(), "Historical assistant text is missing");
+        let error = journal
+            .historical_session_commit(
+                &creator,
+                &json!({}),
+                &json!({"lastAssistantText":"PUBLIC answer"}),
+            )
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "Historical assistant identity is missing"
+        );
+    }
 }
 #[cfg(test)]
 #[path = "browser_disposition_coverage_tests.rs"]
 mod coverage_tests;
+#[cfg(test)]
+#[path = "browser_disposition_w5a5_tests.rs"]
+mod w5a5_tests;

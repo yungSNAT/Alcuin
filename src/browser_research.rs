@@ -953,7 +953,8 @@ mod tests {
                         ) && !(fault == "inline" && child);
                         json!({"result":{"value":{"completed":completed,"researchStarted":if fault == "missing-status" {Value::Null}else{json!(fault == "active-plan")},"textLength":match fault.as_str() {"blank-loading"=>0,"tool-stub"=>11,_=>80},"planSteps":if matches!(fault.as_str(),"awaiting-plan"|"active-plan") {json!(["PUBLIC next research step","PUBLIC second step"])}else{Value::Null},"planTitle":if matches!(fault.as_str(),"awaiting-plan"|"active-plan") {json!("PUBLIC plan title")}else{Value::Null},"planActionText":if fault == "awaiting-plan" {json!("Edit")}else{Value::Null},"text":completed.then_some("PUBLIC completed report with more than forty characters of exact report content."),"html":completed.then_some("<p>PUBLIC completed report</p>")}}})
                     }
-                    "Target.detachFromTarget" => {
+                    other => {
+                        assert_eq!(other, "Target.detachFromTarget");
                         assert!(request.get("sessionId").is_none());
                         assert!(matches!(
                             request["params"]["sessionId"].as_str(),
@@ -961,19 +962,14 @@ mod tests {
                         ));
                         json!({})
                     }
-                    other => panic!("Unexpected research operation {other}"),
                 };
-                if peer
+                let _ = peer
                     .send(Message::Text(
                         json!({"id":request["id"],"result":result})
                             .to_string()
                             .into(),
                     ))
-                    .await
-                    .is_err()
-                {
-                    break;
-                }
+                    .await;
             }
             trace
         });

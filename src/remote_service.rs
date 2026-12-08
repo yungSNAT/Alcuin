@@ -317,13 +317,8 @@ pub async fn serve(
         &sessions, None,
     ))
     .await;
-    match (stopped, shutdown) {
-        (Err(error), Err(cleanup)) => {
-            Err(error.context(format!("Service shutdown also failed: {cleanup:#}")))
-        }
-        (Err(error), _) | (_, Err(error)) => Err(error),
-        (Ok(()), Ok(())) => Ok(()),
-    }
+    crate::session_attach::with_cleanup(stopped, shutdown, None, "Service shutdown also failed")
+        .map(|_| ())
 }
 
 #[cfg(test)]
@@ -380,6 +375,61 @@ mod tests {
                 .is_err()
         );
     }
+    #[tokio::test]
+    async fn serve_declines_to_listen_when_cookie_warm_up_finds_no_host_session() {
+        let home = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(home.path().join("sessions"));
+        let browser = json!({"manualLogin":false,"cookieSync":true,"manualLoginProfileDir":home.path().join("profile")});
+        let options = HostOptions {
+            address: "127.0.0.1:0".parse().unwrap(),
+            token: "PUBLIC-token".into(),
+            max_concurrent_runs: None,
+            max_queued_runs: None,
+            max_browser_tabs: 1,
+        };
+        serve(
+            store,
+            options,
+            false,
+            browser,
+            Environment::new(),
+            home.path().into(),
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        // Neither the session store nor the profile was created.
+        assert!(std::fs::read_dir(home.path()).unwrap().next().is_none());
+    }
+    #[test]
+    fn a_refused_default_profile_needs_an_explicit_service_profile() {
+        let env = Environment::from_iter([
+            ("HOME".into(), "PUBLIC-home".into()),
+            ("USERPROFILE".into(), "PUBLIC-home".into()),
+            (crate::config::REFUSE_DEFAULT_PROFILE_ENV.into(), "1".into()),
+        ]);
+        let error =
+            browser_config(&json!({}), &json!({}), &env, Path::new("PUBLIC-cwd")).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("refuses the default signed-in browser profile"),
+            "{error:#}"
+        );
+        let browser = browser_config(
+            &json!({}),
+            &json!({"manualLoginProfileDir":"PUBLIC-profile"}),
+            &env,
+            Path::new("PUBLIC-cwd"),
+        )
+        .unwrap();
+        assert!(
+            browser["manualLoginProfileDir"]
+                .as_str()
+                .is_some_and(|dir| dir.ends_with("PUBLIC-profile")),
+            "{browser}"
+        );
+    }
     #[test]
     fn ordinary_service_sync_uses_only_the_host_default_profile_and_a_fresh_destination() {
         let env = Environment::from_iter([
@@ -394,11 +444,14 @@ mod tests {
             Path::new("PUBLIC-cwd"),
         )
         .unwrap();
-        if cfg!(windows) {
+        #[cfg(windows)]
+        {
             assert_eq!(browser["manualLogin"], true);
             assert_eq!(browser["cookieSync"], false);
             assert_eq!(browser["keepBrowser"], true);
-        } else {
+        }
+        #[cfg(not(windows))]
+        {
             assert_eq!(browser["manualLogin"], false);
             assert!(crate::browser_auth::ordinary_sync(&browser));
             assert_eq!(browser["chromeProfile"], "Default");

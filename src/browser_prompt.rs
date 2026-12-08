@@ -17,6 +17,17 @@ use std::{
     path::{Path, PathBuf},
 };
 
+/// The hidden-window guidance and launch description.
+#[cfg(target_os = "macos")]
+const HIDE_WINDOW: (&str, &str) = (
+    "On macOS, Alcuin launches Chrome off-screen while keeping the page rendered.",
+    "launch Chrome in hidden-window mode",
+);
+#[cfg(not(target_os = "macos"))]
+const HIDE_WINDOW: (&str, &str) = (
+    "--browser-hide-window has no effect on Windows or Linux; Chrome stays visible.",
+    "launch visible Chrome",
+);
 const MEDIA: &[&str] = &[
     "mp4", "mov", "avi", "mkv", "webm", "m4v", "mp3", "wav", "aac", "flac", "ogg", "m4a", "jpg",
     "jpeg", "png", "gif", "webp", "bmp", "svg", "heic", "heif", "pdf",
@@ -68,23 +79,9 @@ pub(crate) fn control_plan_lines(config: &Value, label: &str) -> Vec<String> {
         );
         ("launch headless Chrome", false)
     } else if config["hideWindow"] == true {
-        guidance.push(
-            if cfg!(target_os = "macos") {
-                "On macOS, Alcuin launches Chrome off-screen while keeping the page rendered."
-            } else {
-                "--browser-hide-window has no effect on Windows or Linux; Chrome stays visible."
-            }
-            .into(),
-        );
+        guidance.push(HIDE_WINDOW.0.into());
         guidance.push("For the calmest shared-desktop flow, prefer --browser-attach-running or --remote-chrome.".into());
-        (
-            if cfg!(target_os = "macos") {
-                "launch Chrome in hidden-window mode"
-            } else {
-                "launch visible Chrome"
-            },
-            true,
-        )
+        (HIDE_WINDOW.1, true)
     } else {
         guidance.push(if config["manualLogin"]==true {"Manual-login mode may show the persistent Alcuin Chrome profile for sign-in or automation."}else{"A visible automation Chrome window may take focus while Alcuin controls ChatGPT."}.into());
         guidance.push(
@@ -921,7 +918,7 @@ mod tests {
             fixture["sourceRevision"],
             "0c1ac91b72761b1cca91bc3a31cbbd12b4732a33"
         );
-        let mut differences = Vec::new();
+        let (mut observed, mut expected) = (Vec::new(), Vec::new());
         for case in fixture["cases"].as_array().unwrap() {
             let root = tempfile::tempdir().unwrap();
             let mut inputs = vec![];
@@ -954,36 +951,26 @@ mod tests {
                     root.path(),
                 )
             });
-            let mut plan = match result {
-                Ok(plan) => plan,
-                Err(error) => {
-                    let observed = error
-                        .to_string()
-                        .replace(root.path().to_str().unwrap(), "<ROOT>")
-                        .replace('\\', "/");
-                    if case["error"].as_str() != Some(observed.as_str()) {
-                        differences.push(format!(
-                            "{}: error {observed}; expected {}",
-                            case["name"], case["error"]
-                        ));
-                    }
-                    continue;
+            let (result, reference) = match result {
+                Ok(mut plan) => {
+                    let actual = json!({"markdown":plan.markdown,"composerText":plan.composer_text,"estimatedInputTokens":plan.estimated_input_tokens,"attachments":attachments(&plan.attachments),"inlineFileCount":plan.inline_file_count,"tokenEstimateIncludesInlineFiles":plan.token_estimate_includes_inline_files,"attachmentsPolicy":plan.attachments_policy,"attachmentMode":plan.attachment_mode,"bundled":bundled(plan.bundled.as_ref()),"fallback":null,"materializedFallback":null});
+                    plan.cleanup().unwrap();
+                    (actual, &case["expected"])
                 }
+                Err(error) => (
+                    json!(
+                        error
+                            .to_string()
+                            .replace(root.path().to_str().unwrap(), "<ROOT>")
+                            .replace('\\', "/")
+                    ),
+                    &case["error"],
+                ),
             };
-            let actual = json!({"markdown":plan.markdown,"composerText":plan.composer_text,"estimatedInputTokens":plan.estimated_input_tokens,"attachments":attachments(&plan.attachments),"inlineFileCount":plan.inline_file_count,"tokenEstimateIncludesInlineFiles":plan.token_estimate_includes_inline_files,"attachmentsPolicy":plan.attachments_policy,"attachmentMode":plan.attachment_mode,"bundled":bundled(plan.bundled.as_ref()),"fallback":null,"materializedFallback":null});
-            if actual != case["expected"] {
-                for (key, value) in actual.as_object().unwrap() {
-                    if *value != case["expected"][key] {
-                        differences.push(format!(
-                            "{}: {key}: candidate={value}; expected={}",
-                            case["name"], case["expected"][key]
-                        ));
-                    }
-                }
-            }
-            plan.cleanup().unwrap();
+            observed.push(json!({"name":case["name"],"result":result}));
+            expected.push(json!({"name":case["name"],"result":reference}));
         }
-        assert!(differences.is_empty(), "{}", differences.join("\n"));
+        assert_eq!(observed, expected);
     }
     #[test]
     fn a_text_file_changed_after_its_scan_is_not_read_into_the_prompt() {

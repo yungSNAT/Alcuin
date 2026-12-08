@@ -88,9 +88,7 @@ pub(crate) fn priced_cost(meta: &Value) -> Option<f64> {
     if meta["model"] != policy::DEFAULT_API_MODEL {
         return None;
     }
-    let (input, output) = crate::providers::model_settings(policy::DEFAULT_API_MODEL, &Value::Null)
-        .ok()?
-        .pricing?;
+    let (input, output) = crate::providers::DEFAULT_PRICING;
     let number = |key: &str| usage.get(key).and_then(Value::as_f64).unwrap_or(0.0);
     Some(number("inputTokens") * input + number("outputTokens") * output)
 }
@@ -762,13 +760,8 @@ pub(crate) fn completion_summary(meta: &Value) -> Option<String> {
         } else {
             crate::cli_execution::elapsed_compact(elapsed as u64)
         }),
-        session_cost(meta).map(|cost| {
-            if cost.is_finite() {
-                format!("${}", crate::cli_execution::to_fixed(cost, 4))
-            } else {
-                "n/a".into()
-            }
-        }),
+        // JSON numbers are finite and bundled pricing cannot overflow even f64::MAX tokens.
+        session_cost(meta).map(|cost| format!("${}", crate::cli_execution::to_fixed(cost, 4))),
         Some(model).filter(|model| !model.is_empty()),
         Some(format!(
             "↑{} ↓{} ↻{} Δ{}",
@@ -913,11 +906,8 @@ mod tests {
         assert_eq!(rows.len(), 3);
         assert!(rows[0].ends_with("  public-parent"), "{}", rows[0]);
         assert!(rows[1].ends_with("  └─ public-child"), "{}", rows[1]);
-        assert!(
-            rows[2].ends_with("  public-orphan <- public-gone (resp_PUBLIC...9999)"),
-            "{}",
-            rows[2]
-        );
+        let orphan = "  public-orphan <- public-gone (resp_PUBLIC...9999)";
+        assert!(rows[2].ends_with(orphan), "{}", rows[2]);
         assert_eq!(
             chain_line(&entries[1], || vec![
                 json!({"id":"public-parent","response":{"responseId":"resp_PUBLIC_parent_response_1234"}})
@@ -990,3 +980,6 @@ mod coverage2_tests;
 #[cfg(test)]
 #[path = "session_display_coverage_tests.rs"]
 mod coverage_tests;
+#[cfg(test)]
+#[path = "session_display_w4a8_tests.rs"]
+mod w4a8_tests;

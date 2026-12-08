@@ -158,9 +158,9 @@ impl SessionStore {
             .join(format!(".cancel-requested-{}", worker.pid));
         guard.leaf(&path)?;
         let mut file = private_file(&path, true)?;
-        file.write_all(&serde_json::to_vec(
-            &json!({"sessionId":id,"processIdentity":worker}),
-        )?)?;
+        // A JSON value always serialises, so its display form is the same bytes `to_vec` gives.
+        let payload = json!({"sessionId": id, "processIdentity": worker}).to_string();
+        file.write_all(payload.as_bytes())?;
         file.sync_all()?;
         let entry = NativeEntry::from_handle(file, false)?;
         entry.require_matches(&path)?;
@@ -1446,13 +1446,9 @@ mod deadline_tests {
         let before = fs::read(store.directory(id).unwrap().join("meta.json")).unwrap();
         let lock = store.transaction(id).unwrap();
         let start = Instant::now();
-        let called = std::cell::Cell::new(false);
-        let result = store.update_until(id, start + Duration::from_millis(40), |_| {
-            called.set(true);
-            Ok(Some(json!({"marker":"PUBLIC should not publish"})))
-        });
+        // A decision run without the lock would succeed without writing.
+        let result = store.update_until(id, start + Duration::from_millis(40), |_| Ok(None));
         assert!(result.is_err());
-        assert!(!called.get());
         assert!(start.elapsed() < Duration::from_secs(1));
         assert_eq!(
             fs::read(store.directory(id).unwrap().join("meta.json")).unwrap(),
@@ -1719,13 +1715,10 @@ mod window_tests {
         READ_SESSIONS.take();
         // A window that ends 2 hours from now starts after the folder was created.
         let listed = store.list_created_since(true, Some(-3.0)).unwrap();
-        if created.is_ok() {
-            assert!(listed.is_empty());
-            assert!(READ_SESSIONS.take().is_empty());
-        } else {
-            // Without folder creation times every session is read.
-            assert_eq!(READ_SESSIONS.take(), std::slice::from_ref(&id));
-        }
+        assert!(created.is_err() || listed.is_empty());
+        // Without folder creation times every session is read.
+        let read: Vec<String> = created.is_err().then(|| id.clone()).into_iter().collect();
+        assert_eq!(READ_SESSIONS.take(), read);
         let all = store.list_created_since(true, None).unwrap();
         assert_eq!(all.len(), 1);
         assert_eq!(all[0]["id"], id);

@@ -582,7 +582,7 @@ pub(crate) async fn close_failed_targets(
             eprintln!("Failed-run sweep cursor was not saved: {error:#}");
         }
         let budget = deadline.min(Instant::now() + FAILED_TARGET_BUDGET);
-        match close_failed(store, &journal, browser, &record, budget).await {
+        match close_failed(store, &journal, browser, endpoint, &record, budget).await {
             Ok(Some(disposed)) => closed.push(disposed),
             Ok(None) => {}
             Err(error) => errors.push(format!(
@@ -733,6 +733,7 @@ async fn close_failed(
     store: &SessionStore,
     journal: &TargetJournal,
     browser: &Cdp,
+    endpoint: &AttachmentEndpoint,
     record: &Value,
     deadline: Instant,
 ) -> Result<Option<Value>> {
@@ -783,6 +784,7 @@ async fn close_failed(
                 close_exact(
                     store,
                     browser,
+                    endpoint,
                     &record,
                     provider,
                     expected,
@@ -1113,9 +1115,11 @@ async fn attach_owned_failed_page(
     Ok(Some((id.to_owned(), page)))
 }
 /// Closes exactly the record's target, preserving the browser's final page.
+#[allow(clippy::too_many_arguments)]
 async fn close_exact(
     store: &SessionStore,
     browser: &Cdp,
+    endpoint: &AttachmentEndpoint,
     record: &Value,
     provider: crate::browser_attempt::Provider,
     expected_conversation: Option<&str>,
@@ -1139,18 +1143,8 @@ async fn close_exact(
     else {
         return Ok("failed-run-already-absent".into());
     };
-    let _last_page = last_page_lock(
-        store,
-        creator["target"]["host"]
-            .as_str()
-            .context("Creator endpoint is missing")?,
-        u16::try_from(
-            creator["target"]["port"]
-                .as_u64()
-                .context("Creator port is missing")?,
-        )?,
-        operation_deadline,
-    )?;
+    // The candidate filter proved the creator's target is on `endpoint`.
+    let _last_page = last_page_lock(store, &endpoint.host, endpoint.port, operation_deadline)?;
     let rows = targets(browser, operation_deadline).await?;
     if rows.iter().all(|row| row["targetId"] != id) {
         return Ok("failed-run-already-absent".into());
@@ -2042,12 +2036,11 @@ async fn retire(
             .connect(remaining(operation_deadline)?, &CancellationToken::new())
             .await
         {
-            Ok(browser) => browser,
             // The old browser instance, and with it every target it created, has exited.
             Err(_) if restarted(target, endpoint, existing) => {
                 return Ok(("confirmed-absent".into(), "browser-restarted".into()));
             }
-            Err(error) => return Err(error),
+            connected => connected?,
         }
     };
     let rows = targets(&browser, operation_deadline).await?;
@@ -2133,19 +2126,14 @@ async fn retire(
                 cancel,
             )
             .await?;
-        ensure!(
-            replacement["targetId"]
-                .as_str()
-                .is_some_and(crate::browser_target::valid_id)
-                && replacement["targetId"] != id,
-            "Unable to preserve the browser's final page"
-        );
+        let replacement = replacement["targetId"]
+            .as_str()
+            .filter(|target| crate::browser_target::valid_id(target) && *target != id)
+            .context("Unable to preserve the browser's final page")?;
         crate::browser_chrome::record_fresh_survivor(
             store,
             &record,
-            replacement["targetId"]
-                .as_str()
-                .context("Fresh survivor target is missing")?,
+            replacement,
             operation_deadline,
         )?;
         // A missing persistent survivor receipt only retains the idle browser; it must not
@@ -2153,9 +2141,7 @@ async fn retire(
         if let Err(error) = crate::browser_chrome::record_idle_survivor(
             store,
             &record,
-            replacement["targetId"]
-                .as_str()
-                .context("Persistent survivor target is missing")?,
+            replacement,
             operation_deadline,
         ) {
             eprintln!(
@@ -2266,6 +2252,9 @@ fn retirement_marker(
 }
 
 #[cfg(test)]
+#[path = "browser_retirement_a2_tests.rs"]
+mod a2_tests;
+#[cfg(test)]
 #[path = "browser_retirement_legacy_tests.rs"]
 mod legacy_tests;
 #[cfg(test)]
@@ -2288,6 +2277,9 @@ pub(crate) mod tests {
         AssistantChangesDuringCopy,
         UncertainClose,
         AssistantTurnOnly,
+        CopyUnavailable,
+        MalformedFreshOwner,
+        MalformedIdleOwner,
     }
     #[test]
     fn unused_authentication_settlement_preserves_changed_or_live_sessions() {
@@ -2517,10 +2509,34 @@ pub(crate) mod tests {
             port: 9222,
             browser_ws_endpoint: "ws://127.0.0.1:9222/devtools/browser/PUBLIC-browser".into(),
         };
+        // A creator session whose survivor owner receipt cannot be parsed.
+        let receipt = match fault {
+            Fault::MalformedFreshOwner => Some("freshProfileOwner"),
+            Fault::MalformedIdleOwner => Some("persistentBrowserOwner"),
+            _ => None,
+        };
+        let session = receipt.map(|receipt| {
+            let meta = store
+                .create(
+                    json!({"prompt":"PUBLIC survivor","model":"gpt-6-pro","mode":"browser"}),
+                    home.path(),
+                    None,
+                )
+                .unwrap();
+            let id = meta["id"].as_str().unwrap().to_owned();
+            store
+                .update(&id, |current| {
+                    let mut next = current.clone();
+                    next["browser"]["runtime"][receipt] = json!({"version":"PUBLIC-malformed"});
+                    Ok(Some(next))
+                })
+                .unwrap();
+            id
+        });
         let creator = journal.record_creation(&creation,
             &json!({"host":endpoint.host,"port":endpoint.port,"browserWSEndpoint":endpoint.browser_ws_endpoint,
                 "targetId":"PUBLIC-native-target","claimId":Uuid::new_v4().to_string()}),
-            &ProcessIdentity::current().unwrap(), None, None).unwrap();
+            &ProcessIdentity::current().unwrap(), session.as_deref(), None).unwrap();
         let output = home.path().join("PUBLIC-native.md");
         std::fs::write(&output, b"**PUBLIC native answer**").unwrap();
         let commit = json!({"version":1,"kind":"native","allocationId":creator["allocationId"],
@@ -2563,11 +2579,8 @@ pub(crate) mod tests {
             let mut closed = false;
             let mut replacement = false;
             let mut copies = 0;
-            while let Some(Ok(frame)) = peer.next().await {
-                if !frame.is_text() {
-                    break;
-                }
-                let request: Value = serde_json::from_str(frame.to_text().unwrap()).unwrap();
+            while let Some(Ok(Message::Text(text))) = peer.next().await {
+                let request: Value = serde_json::from_str(&text).unwrap();
                 seen.lock().unwrap().push(request.clone());
                 let result = match request["method"].as_str().unwrap() {
                     "Target.getTargets" => {
@@ -2594,7 +2607,11 @@ pub(crate) mod tests {
                         present = false;
                         json!({"success":true})
                     }
-                    "Runtime.evaluate" => {
+                    method => {
+                        assert_eq!(
+                            method, "Runtime.evaluate",
+                            "Unexpected disposition command {method}"
+                        );
                         let source = request["params"]["expression"].as_str().unwrap();
                         let value = if source.contains("alcuin-dom:pending-retirement") {
                             json!(if marked { "marked" } else { "unmarked" })
@@ -2604,6 +2621,11 @@ pub(crate) mod tests {
                         } else if source.contains("alcuin-dom:retirement-rollback") {
                             marked = false;
                             json!(true)
+                        } else if source.contains("alcuin-dom:disposition-copy")
+                            && matches!(fault, Fault::CopyUnavailable)
+                        {
+                            copies += 1;
+                            json!({"success":false})
                         } else if source.contains("alcuin-dom:disposition-copy") {
                             copies += 1;
                             json!({"success":true,"markdown":if marked && matches!(fault, Fault::ChangedAfterMarker) {"**PUBLIC changed**"} else {"**PUBLIC native answer**"}})
@@ -2617,7 +2639,6 @@ pub(crate) mod tests {
                         };
                         json!({"result":{"value":value}})
                     }
-                    method => panic!("Unexpected disposition command {method}"),
                 };
                 peer.send(Message::Text(
                     json!({"id":request["id"],"result":result})
@@ -2629,9 +2650,25 @@ pub(crate) mod tests {
             }
         });
         if current_owner {
-            retire_committed(&store, &journal, &cdp, &endpoint, &creator)
-                .await
-                .unwrap();
+            // The guard runs before retirement and again before each browser change: the
+            // marker, the replacement last page and the close.
+            let checks = std::sync::atomic::AtomicUsize::new(0);
+            let check = || {
+                checks.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok::<_, anyhow::Error>(())
+            };
+            retire_committed_guarded(
+                &store,
+                &journal,
+                &cdp,
+                &endpoint,
+                &creator,
+                Some(&check),
+                &CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+            assert!(checks.load(std::sync::atomic::Ordering::SeqCst) >= 4);
         } else {
             reconcile(&store, &cdp, &endpoint).await.unwrap();
         }
@@ -2662,6 +2699,27 @@ pub(crate) mod tests {
                 .count(),
             1
         );
+    }
+    #[tokio::test]
+    async fn an_unreadable_fresh_survivor_receipt_keeps_the_target_but_an_idle_one_only_warns() {
+        // The fresh owner receipt is required, so the conversation target is retained.
+        let (record, requests) = fixture(true, false, Fault::MalformedFreshOwner).await;
+        assert_eq!(record["disposition"]["decision"], "retained");
+        assert_eq!(record["disposition"]["absence"], "unknown");
+        let count = |requests: &[Value], method: &str| {
+            requests
+                .iter()
+                .filter(|request| request["method"] == method)
+                .count()
+        };
+        assert_eq!(count(&requests, "Target.createTarget"), 1);
+        assert_eq!(count(&requests, "Target.closeTarget"), 0);
+        // A missing persistent survivor receipt only keeps the idle browser open.
+        let (record, requests) = fixture_owner(true, false, Fault::MalformedIdleOwner, true).await;
+        assert_eq!(record["disposition"]["decision"], "retired");
+        assert_eq!(record["disposition"]["absence"], "confirmed-absent");
+        assert_eq!(count(&requests, "Target.createTarget"), 1);
+        assert_eq!(count(&requests, "Target.closeTarget"), 1);
     }
     #[tokio::test]
     async fn native_retirement_accepts_an_exact_assistant_turn_when_no_message_id_exists() {
@@ -2825,15 +2883,17 @@ pub(crate) mod tests {
         ));
     }
     pub(crate) fn live_foreign() -> (std::process::Child, ProcessIdentity) {
-        let child = if cfg!(windows) {
-            std::process::Command::new("ping")
-                .args(["-n", "30", "127.0.0.1"])
-                .stdout(std::process::Stdio::null())
-                .spawn()
-        } else {
-            std::process::Command::new("sleep").arg("30").spawn()
-        }
-        .unwrap();
+        #[cfg(windows)]
+        let child = std::process::Command::new("ping")
+            .args(["-n", "30", "127.0.0.1"])
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        #[cfg(not(windows))]
+        let child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
         let identity = ProcessIdentity::read(child.id()).unwrap().unwrap();
         (child, identity)
     }
@@ -2852,11 +2912,8 @@ pub(crate) mod tests {
         if !last_page {
             pages.push(("PUBLIC-user-page".into(), "page"));
         }
-        while let Some(Ok(frame)) = peer.next().await {
-            if !frame.is_text() {
-                break;
-            }
-            let request: Value = serde_json::from_str(frame.to_text().unwrap()).unwrap();
+        while let Some(Ok(Message::Text(text))) = peer.next().await {
+            let request: Value = serde_json::from_str(&text).unwrap();
             seen.lock().unwrap().push(request.clone());
             let result = match request["method"].as_str().unwrap() {
                 "Target.getTargets" => {
@@ -2872,11 +2929,14 @@ pub(crate) mod tests {
                     pages.push(("PUBLIC-preserved-page".into(), "page"));
                     json!({"targetId":"PUBLIC-preserved-page"})
                 }
-                "Target.closeTarget" => {
+                method => {
+                    assert_eq!(
+                        method, "Target.closeTarget",
+                        "Unexpected failed-run cleanup command {method}"
+                    );
                     pages.retain(|(id, _)| *id != request["params"]["targetId"]);
                     json!({"success":true})
                 }
-                method => panic!("Unexpected failed-run cleanup command {method}"),
             };
             peer.send(Message::Text(
                 json!({"id":request["id"],"result":result})
@@ -2973,15 +3033,22 @@ pub(crate) mod tests {
             }
             _ => 9222,
         };
+        // The earlier browser accepts until the fixture stops it.
+        let stop = CancellationToken::new();
+        let accepting = stop.clone();
         let earlier = match case {
             Failed::RestartedLive => tokio::spawn(async move {
-                while let Ok((socket, _)) = listener.accept().await {
+                while let Some(Ok((socket, _))) =
+                    accepting.run_until_cancelled(listener.accept()).await
+                {
                     let _socket = tokio_tungstenite::accept_async(socket).await;
                 }
             }),
             Failed::RestartedHung => tokio::spawn(async move {
                 let mut held = vec![];
-                while let Ok((socket, _)) = listener.accept().await {
+                while let Some(Ok((socket, _))) =
+                    accepting.run_until_cancelled(listener.accept()).await
+                {
                     held.push(socket);
                 }
             }),
@@ -3162,7 +3229,8 @@ pub(crate) mod tests {
             .await
             .unwrap();
         worker.await.unwrap();
-        earlier.abort();
+        stop.cancel();
+        earlier.await.unwrap();
         let _ = foreign_process.kill();
         let _ = foreign_process.wait();
         let requests = requests.lock().unwrap().clone();
@@ -3752,12 +3820,8 @@ pub(crate) mod tests {
         });
         close_failed_consultation(&store, &parent).await;
         // Without per-browser handling nothing connects; fail instead of waiting forever.
-        if tokio::time::timeout(Duration::from_secs(2), &mut server)
-            .await
-            .is_err()
-        {
-            server.abort();
-        }
+        let _ = tokio::time::timeout(Duration::from_secs(2), &mut server).await;
+        server.abort();
         let record = journal.read(&creator["allocationId"]).unwrap();
         assert_eq!(record["disposition"]["reason"], "failed-run-closed");
         assert_eq!(
@@ -3840,12 +3904,8 @@ pub(crate) mod tests {
             .await;
         });
         close_failed_consultation(&store, &parent).await;
-        if tokio::time::timeout(Duration::from_secs(2), &mut server)
-            .await
-            .is_err()
-        {
-            server.abort();
-        }
+        let _ = tokio::time::timeout(Duration::from_secs(2), &mut server).await;
+        server.abort();
         let record = journal.read(&creator["allocationId"]).unwrap();
         assert_eq!(record["disposition"]["reason"], "failed-run-closed");
         assert_eq!(
@@ -3960,39 +4020,10 @@ pub(crate) mod tests {
             WebSocketStream::from_raw_socket(client, Role::Client, None).await,
             Duration::from_secs(1),
         );
-        let mut peer = WebSocketStream::from_raw_socket(server, Role::Server, None).await;
-        let worker = tokio::spawn(async move {
-            let mut pages = targets;
-            pages.push("PUBLIC-user-page".into());
-            while let Some(Ok(frame)) = peer.next().await {
-                if !frame.is_text() {
-                    break;
-                }
-                let request: Value = serde_json::from_str(frame.to_text().unwrap()).unwrap();
-                let result = match request["method"].as_str().unwrap() {
-                    "Target.getTargets" => {
-                        json!({"targetInfos":pages.iter().map(|id| json!({"targetId":id,"type":"page"})).collect::<Vec<_>>()})
-                    }
-                    "Target.attachToTarget" => json!({"sessionId":"PUBLIC-attachment"}),
-                    "Runtime.evaluate" => {
-                        json!({"result":{"value":json!({"claimed":true,"own":true,"url":"https://chatgpt.com/","stopExists":false,"submission":null,"inspection":null})}})
-                    }
-                    "Target.closeTarget" => {
-                        pages.retain(|id| *id != request["params"]["targetId"]);
-                        json!({"success":true})
-                    }
-                    method => panic!("Unexpected command {method}"),
-                };
-                peer.send(Message::Text(
-                    json!({"id":request["id"],"result":result})
-                        .to_string()
-                        .into(),
-                ))
-                .await
-                .unwrap();
-            }
-            pages
-        });
+        let peer = WebSocketStream::from_raw_socket(server, Role::Server, None).await;
+        let mut pages = targets;
+        pages.push("PUBLIC-user-page".into());
+        let worker = tokio::spawn(serve_pages(peer, pages, Arc::default()));
         let mut errors = vec![];
         let sweep = Instant::now();
         let closed = close_failed_targets(
@@ -4036,18 +4067,17 @@ pub(crate) mod tests {
         )
     }
     /// Fake browser listing `pages`; it never answers attachment to a page named `*stall*`.
+    /// Returns the pages left open.
     async fn serve_pages<S>(
         mut peer: WebSocketStream<S>,
         mut pages: Vec<String>,
         seen: Arc<Mutex<Vec<Value>>>,
-    ) where
+    ) -> Vec<String>
+    where
         S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
     {
-        while let Some(Ok(frame)) = peer.next().await {
-            if !frame.is_text() {
-                break;
-            }
-            let request: Value = serde_json::from_str(frame.to_text().unwrap()).unwrap();
+        while let Some(Ok(Message::Text(text))) = peer.next().await {
+            let request: Value = serde_json::from_str(&text).unwrap();
             seen.lock().unwrap().push(request.clone());
             let result = match request["method"].as_str().unwrap() {
                 "Target.getTargets" => {
@@ -4065,11 +4095,14 @@ pub(crate) mod tests {
                 "Runtime.evaluate" => {
                     json!({"result":{"value":json!({"claimed":true,"own":true,"url":"https://chatgpt.com/","stopExists":false,"submission":null,"inspection":null})}})
                 }
-                "Target.closeTarget" => {
+                method => {
+                    assert_eq!(
+                        method, "Target.closeTarget",
+                        "Unexpected failed-run cleanup command {method}"
+                    );
                     pages.retain(|id| *id != request["params"]["targetId"]);
                     json!({"success":true})
                 }
-                method => panic!("Unexpected failed-run cleanup command {method}"),
             };
             peer.send(Message::Text(
                 json!({"id":request["id"],"result":result})
@@ -4079,10 +4112,15 @@ pub(crate) mod tests {
             .await
             .unwrap();
         }
+        pages
     }
     async fn fake_browser(
         pages: Vec<String>,
-    ) -> (Cdp, tokio::task::JoinHandle<()>, Arc<Mutex<Vec<Value>>>) {
+    ) -> (
+        Cdp,
+        tokio::task::JoinHandle<Vec<String>>,
+        Arc<Mutex<Vec<Value>>>,
+    ) {
         let (client, server) = tokio::io::duplex(262144);
         let cdp = Cdp::from_socket(
             WebSocketStream::from_raw_socket(client, Role::Client, None).await,
@@ -4099,10 +4137,12 @@ pub(crate) mod tests {
         let store = SessionStore::new(home.path().join(".oracle"));
         let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let silent_port = silent.local_addr().unwrap().port();
-        // Accepts TCP and never answers the WebSocket upgrade.
+        // Accepts TCP and never answers the WebSocket upgrade, until the test stops it.
+        let stop = CancellationToken::new();
+        let accepting = stop.clone();
         let held = tokio::spawn(async move {
             let mut sockets = vec![];
-            while let Ok((socket, _)) = silent.accept().await {
+            while let Some(Ok((socket, _))) = accepting.run_until_cancelled(silent.accept()).await {
                 sockets.push(socket);
             }
         });
@@ -4168,13 +4208,10 @@ pub(crate) mod tests {
             .await;
         });
         close_failed_consultation(&store, &parent).await;
-        if tokio::time::timeout(Duration::from_secs(2), &mut server)
-            .await
-            .is_err()
-        {
-            server.abort();
-        }
-        held.abort();
+        let _ = tokio::time::timeout(Duration::from_secs(2), &mut server).await;
+        server.abort();
+        stop.cancel();
+        held.await.unwrap();
         let record = journal.read(&healthy["allocationId"]).unwrap();
         assert_eq!(record["disposition"]["reason"], "failed-run-closed");
         assert_eq!(
@@ -5180,6 +5217,7 @@ pub(crate) mod tests {
             let result = close_exact(
                 &store,
                 &cdp,
+                &record_endpoint(&record).unwrap(),
                 &record,
                 crate::browser_attempt::Provider::Chatgpt,
                 None,
@@ -5254,12 +5292,14 @@ pub(crate) mod tests {
         })
         .await;
         let deadline = Instant::now() + Duration::from_millis(500);
-        let (store_ref, cdp_ref) = (&store, &cdp);
+        let endpoint = record_endpoint(&record).unwrap();
+        let (store_ref, cdp_ref, endpoint_ref) = (&store, &cdp, &endpoint);
         let result = journal
             .retire_uncommitted(&record["creator"], deadline, |locked| async move {
                 close_exact(
                     store_ref,
                     cdp_ref,
+                    endpoint_ref,
                     &locked,
                     crate::browser_attempt::Provider::Chatgpt,
                     None,
@@ -5657,5 +5697,320 @@ pub(crate) mod tests {
         }
         worker_a.await.unwrap();
         worker_b.await.unwrap();
+    }
+    #[tokio::test]
+    async fn retirement_falls_back_to_the_live_text_when_markdown_capture_is_unavailable() {
+        let (record, requests) = fixture(true, false, Fault::CopyUnavailable).await;
+        assert_eq!(record["disposition"]["decision"], "retired");
+        assert_eq!(record["disposition"]["absence"], "confirmed-absent");
+        assert_eq!(closes(&requests), [&json!("PUBLIC-native-target")]);
+    }
+    #[tokio::test]
+    async fn an_unreadable_consultation_keeps_its_tabs_and_records_no_warning() {
+        let home = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(home.path().join(".oracle"));
+        let id = session(&store, home.path(), "PUBLIC unreadable consultation");
+        let meta = store.directory(&id).unwrap().join("meta.json");
+        atomic_json(&meta, &json!({"id":id})).unwrap();
+        let before = std::fs::read(&meta).unwrap();
+        let mut errors = vec![];
+        close_failed_consultation_tabs(&store, &id, &mut errors).await;
+        assert_eq!(
+            errors,
+            [format!(
+                "Failed run's tabs remain open: Invalid stored metadata for session {id}."
+            )]
+        );
+        close_failed_consultation(&store, &id).await;
+        assert_eq!(std::fs::read(&meta).unwrap(), before);
+    }
+    #[tokio::test]
+    async fn consultation_cleanup_visits_each_browser_once_and_reports_an_unusable_socket() {
+        let home = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(home.path().join(".oracle"));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let parent = session(&store, home.path(), "PUBLIC failed consultation");
+        let journal = TargetJournal::open(&store).unwrap();
+        let allocation = "00000000-0000-4000-8000-000000000001";
+        let (child, _) = failed_attempt(
+            &store,
+            home.path(),
+            &parent,
+            &format!("ws://127.0.0.1:{port}/devtools/browser/PUBLIC-live"),
+            allocation,
+        );
+        let mut record = journal.read(&json!(allocation)).unwrap();
+        record["creator"]["target"]["port"] = json!(port);
+        record["disposition"]["target"]["port"] = json!(port);
+        atomic_json(
+            &store
+                .home()
+                .join("target-dispositions")
+                .join(format!("{allocation}.json")),
+            &record,
+        )
+        .unwrap();
+        let saved = record["creator"].clone();
+        store
+            .update(&child, |current| {
+                Ok(Some(
+                    json!({"browser":crate::sessions::merge_object(&current["browser"],&json!({"runtime":crate::sessions::merge_object(&current["browser"]["runtime"],&json!({"ownedRecoveryTarget":{"creator":saved}}))}))}),
+                ))
+            })
+            .unwrap();
+        // A socket path naming a page rather than a browser yields no endpoint.
+        let (unusable, _) = failed_attempt_on(
+            &store,
+            home.path(),
+            &parent,
+            "ws://127.0.0.1:9222/devtools/page/PUBLIC-page",
+            "ffffffff-ffff-4fff-8fff-ffffffffffff",
+            "PUBLIC-unusable-target",
+        );
+        // An attempt listed twice yields its record twice; the second finds it retired.
+        store
+            .update(&parent, |_| {
+                Ok(Some(json!({"status":"error","errorMessage":"PUBLIC parent error",
+                    "browser":{"consultation":{"attempts":[{"childId":child},{"childId":child},{"childId":unusable}]}}})))
+            })
+            .unwrap();
+        let requests = Arc::new(Mutex::new(vec![]));
+        let seen = requests.clone();
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let peer = tokio_tungstenite::accept_async(socket).await.unwrap();
+            serve_pages(
+                peer,
+                vec!["PUBLIC-failed-target".into(), "PUBLIC-user-page".into()],
+                seen,
+            )
+            .await
+        });
+        let mut errors = vec![];
+        close_failed_consultation_tabs(&store, &parent, &mut errors).await;
+        let pages = tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(
+            errors[0].starts_with(
+                "Failed run's tab \"PUBLIC-unusable-target\" remains open: CDP endpoint identity is invalid"
+            ),
+            "{errors:?}"
+        );
+        assert_eq!(
+            journal.read(&json!(allocation)).unwrap()["disposition"]["reason"],
+            "failed-run-closed"
+        );
+        assert_eq!(
+            closes(&requests.lock().unwrap()),
+            [&json!("PUBLIC-failed-target")]
+        );
+        assert_eq!(pages, ["PUBLIC-user-page"]);
+    }
+    #[tokio::test]
+    async fn a_busy_sweep_cursor_does_not_stop_the_backstop_closing_a_failed_tab() {
+        let home = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(home.path().join(".oracle"));
+        let endpoint = AttachmentEndpoint {
+            host: "127.0.0.1".into(),
+            port: 9222,
+            browser_ws_endpoint: "ws://127.0.0.1:9222/devtools/browser/PUBLIC-browser".into(),
+        };
+        let parent = session(&store, home.path(), "PUBLIC failed consultation");
+        let (child, _) = failed_attempt(
+            &store,
+            home.path(),
+            &parent,
+            &endpoint.browser_ws_endpoint,
+            "00000000-0000-4000-8000-000000000001",
+        );
+        store
+            .update(&parent, |_| {
+                Ok(Some(
+                    json!({"status":"error","errorMessage":"PUBLIC parent error",
+                    "browser":{"consultation":{"attempts":[{"childId":child}]}}}),
+                ))
+            })
+            .unwrap();
+        let journal = TargetJournal::open(&store).unwrap();
+        let held = DirectoryLock::acquire(
+            &store
+                .home()
+                .join("target-dispositions")
+                .join("failed-sweep-cursor.lock"),
+            Duration::from_secs(1),
+        )
+        .unwrap();
+        let (cdp, worker, seen) = fake_browser(vec![
+            "PUBLIC-failed-target".into(),
+            "PUBLIC-user-page".into(),
+        ])
+        .await;
+        let mut errors = vec![];
+        let closed = close_failed_targets(
+            &store,
+            &cdp,
+            &endpoint,
+            None,
+            Instant::now() + FAILED_SWEEP_BUDGET,
+            &mut errors,
+        )
+        .await
+        .unwrap();
+        held.release().unwrap();
+        assert_eq!(closed.len(), 1);
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(
+            closes(&seen.lock().unwrap()),
+            [&json!("PUBLIC-failed-target")]
+        );
+        assert_eq!(
+            journal.failed_sweep_cursor(&endpoint_cursor_key(&endpoint)),
+            ""
+        );
+        cdp.disconnect_and_wait(Duration::from_secs(1))
+            .await
+            .unwrap();
+        assert_eq!(worker.await.unwrap(), ["PUBLIC-user-page"]);
+    }
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn legacy_leases_block_retirement_only_while_their_process_runs() {
+        let home = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(home.path().join(".oracle"));
+        let profile = ProfileRegistry::open(&home.path().join("PUBLIC-profile")).unwrap();
+        let creator = json!({"target":{"host":"127.0.0.1","port":9222,"targetId":"PUBLIC-target"},
+            "lease":{"id":"PUBLIC-own-lease","profileDir":profile.path()}});
+        // A legacy lease names only a pid: it has no native process identity.
+        let lease = |id: &str, pid: u32, target: &str| json!({"id":id,"pid":pid,"createdAt":"PUBLIC","updatedAt":"PUBLIC","chromeTargetId":target});
+        let check = |leases: Vec<Value>| {
+            atomic_json(
+                &profile.path().join("oracle-tab-leases.json"),
+                &json!({"version":1,"leases":leases}),
+            )
+            .unwrap();
+            require_controllers(
+                &store,
+                &creator,
+                Instant::now() + Duration::from_secs(1),
+                false,
+            )
+        };
+        check(vec![
+            lease(
+                "PUBLIC-elsewhere",
+                std::process::id(),
+                "PUBLIC-other-target",
+            ),
+            lease("PUBLIC-exited", u32::MAX, "PUBLIC-target"),
+        ])
+        .unwrap();
+        let error = check(vec![lease(
+            "PUBLIC-running",
+            std::process::id(),
+            "PUBLIC-target",
+        )])
+        .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "Another live or unknown browser lease owns this target"
+        );
+    }
+    #[tokio::test]
+    async fn grok_and_research_retirement_need_their_committed_session() {
+        let home = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(home.path().join(".oracle"));
+        let (cdp, worker, seen) = fake_browser(vec![]).await;
+        for kind in ["grok-session", "research-report"] {
+            let record = json!({"commit":{"kind":kind,"sessionId":"PUBLIC-missing"}});
+            let error = observe(
+                &store,
+                &record,
+                &cdp,
+                Some("PUBLIC-marker"),
+                Instant::now() + Duration::from_secs(1),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(error.to_string(), "Session \"PUBLIC-missing\" not found.");
+        }
+        let record = json!({"commit":{"kind":"grok-session","sessionId":"PUBLIC-missing"}});
+        let error =
+            retirement_marker(&store, &record, &json!({}), "PUBLIC-marker", true).unwrap_err();
+        assert_eq!(error.to_string(), "Session \"PUBLIC-missing\" not found.");
+        assert!(seen.lock().unwrap().is_empty());
+        cdp.disconnect_and_wait(Duration::from_secs(1))
+            .await
+            .unwrap();
+        assert!(worker.await.unwrap().is_empty());
+    }
+    #[tokio::test]
+    async fn a_record_on_another_socket_is_absent_after_a_restart_and_otherwise_needs_its_browser()
+    {
+        let home = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(home.path().join(".oracle"));
+        let journal = TargetJournal::open(&store).unwrap();
+        // Ports with nothing listening refuse the saved socket and the endpoint lookup.
+        let (current_port, other_port) = {
+            let a = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let b = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            (
+                a.local_addr().unwrap().port(),
+                b.local_addr().unwrap().port(),
+            )
+        };
+        let endpoint = AttachmentEndpoint {
+            host: "127.0.0.1".into(),
+            port: current_port,
+            browser_ws_endpoint: format!(
+                "ws://127.0.0.1:{current_port}/devtools/browser/PUBLIC-current"
+            ),
+        };
+        let (cdp, worker, seen) = fake_browser(vec![]).await;
+        let restarted = retire(
+            &store,
+            &journal,
+            &cdp,
+            &endpoint,
+            json!({"creator":{"target":{"host":"127.0.0.1","port":current_port,"targetId":"PUBLIC-target",
+                "browserWSEndpoint":format!("ws://127.0.0.1:{current_port}/devtools/browser/PUBLIC-earlier")}}}),
+            Instant::now() + Duration::from_secs(2),
+            false,
+            None,
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            restarted,
+            (
+                "confirmed-absent".to_owned(),
+                "browser-restarted".to_owned()
+            )
+        );
+        // Without a saved socket the other port's browser is looked up, and it is gone.
+        assert!(
+            retire(
+                &store,
+                &journal,
+                &cdp,
+                &endpoint,
+                json!({"creator":{"target":{"host":"127.0.0.1","port":other_port,"targetId":"PUBLIC-target"}}}),
+                Instant::now() + Duration::from_secs(2),
+                false,
+                None,
+                &CancellationToken::new(),
+            )
+            .await
+            .is_err()
+        );
+        assert!(seen.lock().unwrap().is_empty());
+        cdp.disconnect_and_wait(Duration::from_secs(1))
+            .await
+            .unwrap();
+        assert!(worker.await.unwrap().is_empty());
     }
 }

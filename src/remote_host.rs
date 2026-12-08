@@ -197,6 +197,26 @@ impl RemoteHost {
             Duration::from_secs(60),
             Duration::from_secs(300),
             MAX_RUN_BODY_BYTES,
+            #[cfg(all(test, target_os = "linux"))]
+            None,
+        )
+        .await
+    }
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) async fn start_with_listener(
+        store: SessionStore,
+        options: HostOptions,
+        driver: RunDriver,
+        listener: TcpListener,
+    ) -> Result<Self> {
+        Self::start_with_timeouts(
+            store,
+            options,
+            driver,
+            Duration::from_secs(60),
+            Duration::from_secs(300),
+            MAX_RUN_BODY_BYTES,
+            Some(listener),
         )
         .await
     }
@@ -207,6 +227,7 @@ impl RemoteHost {
         header_timeout: Duration,
         receive_timeout: Duration,
         max_run_body: usize,
+        #[cfg(all(test, target_os = "linux"))] listener: Option<TcpListener>,
     ) -> Result<Self> {
         ensure!(
             options.max_concurrent_runs.is_some() || options.max_queued_runs.is_none(),
@@ -234,6 +255,12 @@ impl RemoteHost {
                 0
             },
         )?;
+        #[cfg(all(test, target_os = "linux"))]
+        let listener = match listener {
+            Some(listener) => listener,
+            None => TcpListener::bind(options.address).await?,
+        };
+        #[cfg(not(all(test, target_os = "linux")))]
         let listener = TcpListener::bind(options.address).await?;
         let address = listener.local_addr()?;
         let stop = CancellationToken::new();
@@ -289,9 +316,9 @@ impl RemoteHost {
     }
     pub async fn shutdown(mut self) -> Result<()> {
         self.stop.cancel();
-        if let Some(worker) = self.worker.take() {
-            worker.await??;
-        }
+        // Start sets the worker and only this consuming call takes it.
+        let worker = self.worker.take().expect("the host worker is still owned");
+        worker.await??;
         Ok(())
     }
 }
@@ -570,9 +597,7 @@ async fn route(
     if artifact_route {
         return Ok(artifact_response(&state, &gone, &artifact_parts[2], &artifact_parts[4]).await);
     }
-    if method != Method::POST || path != "/runs" {
-        return Ok(response(404, "application/json", Bytes::new()));
-    }
+    // Only POST /runs remains: the guard above refused every other route.
     // A declared oversized body is refused before it takes a run slot or is read.
     if request
         .headers()
@@ -888,19 +913,11 @@ async fn artifact_response(
         );
         result.headers_mut().insert(
             "X-Oracle-Artifact-Id",
-            hyper::header::HeaderValue::from_str(
-                descriptor["artifactId"]
-                    .as_str()
-                    .context("Missing artifact ID")?,
-            )?,
+            hyper::header::HeaderValue::from_str(artifact_id)?,
         );
         result.headers_mut().insert(
             "X-Oracle-Artifact-Sha256",
-            hyper::header::HeaderValue::from_str(
-                descriptor["sha256"]
-                    .as_str()
-                    .context("Missing artifact digest")?,
-            )?,
+            hyper::header::HeaderValue::from_str(&verified.hash)?,
         );
         Ok((result, verified, sender))
     };
@@ -983,7 +1000,7 @@ mod tests {
     use super::*;
     use crate::artifacts;
     use std::sync::atomic::AtomicUsize;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
     const TOKEN: &str = "PUBLIC fixture token";
     use super::{test_client as client, test_lines as lines};
     async fn fixture(
@@ -1033,11 +1050,14 @@ mod tests {
             Box::pin(async move {
                 calls.fetch_add(1, Ordering::SeqCst);
                 let id = remote_result::session_id(&context.run_id)?;
-                context.store.create(
-                    json!({"prompt":"PUBLIC remote fixture"}),
-                    context.store.home(),
-                    Some(&id),
-                )?;
+                context
+                    .store
+                    .create(
+                        json!({"prompt":"PUBLIC remote fixture"}),
+                        context.store.home(),
+                        Some(&id),
+                    )
+                    .expect("create the remote fixture session");
                 context.store.update(&id, |_| Ok(Some(json!({"status":"running","browser":{"remoteDelivery":{"runId":context.run_id}}}))))?;
                 context.log("PUBLIC driver log").await;
                 let result = json!({"answerText":"PUBLIC café reply","answerMarkdown":"**PUBLIC café reply**"});
@@ -1066,6 +1086,8 @@ mod tests {
             header_timeout,
             receive_timeout,
             max_run_body,
+            #[cfg(all(test, target_os = "linux"))]
+            None,
         )
         .await
         .unwrap();
@@ -1081,6 +1103,42 @@ mod tests {
             .json()
             .await
             .unwrap()
+    }
+    async fn wait_for_health(client: &reqwest::Client, url: &str, (active, queued): (u64, u64)) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            let status = health(client, url).await;
+            assert!(tokio::time::Instant::now() < deadline, "{status}");
+            status["activeRuns"] != active || status["queuedRuns"] != queued
+        } {}
+    }
+    #[tokio::test]
+    async fn wait_for_health_retries_until_expected_counts_arrive() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            for body in [
+                r#"{"activeRuns":1,"queuedRuns":0}"#,
+                r#"{"activeRuns":0,"queuedRuns":1}"#,
+                r#"{"activeRuns":0,"queuedRuns":0}"#,
+            ] {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut reader = tokio::io::BufReader::new(&mut stream);
+                let mut request = String::new();
+                while reader.read_line(&mut request).await.unwrap() > 0
+                    && !request.ends_with("\r\n\r\n")
+                {}
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(response.as_bytes()).await.unwrap();
+                stream.shutdown().await.unwrap();
+            }
+        });
+        wait_for_health(&client(), &url, (0, 0)).await;
+        server.await.unwrap();
     }
     #[tokio::test]
     async fn stalled_headers_return_timeout_without_changing_malformed_request_errors() {
@@ -1709,15 +1767,7 @@ mod tests {
             let mut socket = tokio::net::TcpStream::connect(host.address).await.unwrap();
             socket.write_all(format!("POST /runs HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {TOKEN}\r\nContent-Length: 100\r\n\r\n{{",host.address).as_bytes()).await.unwrap();
             sockets.push(socket);
-            let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-            loop {
-                let status = health(&client, &url).await;
-                if status["activeRuns"] == expected.0 && status["queuedRuns"] == expected.1 {
-                    break;
-                }
-                assert!(tokio::time::Instant::now() < deadline, "{status}");
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
+            wait_for_health(&client, &url, expected).await;
         }
         let refused = client
             .post(format!("{url}/runs"))
@@ -1730,15 +1780,7 @@ mod tests {
         assert_eq!(refused.headers()["retry-after"], "60");
         assert_eq!(calls.load(Ordering::SeqCst), 0);
         drop(sockets);
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-        loop {
-            let status = health(&client, &url).await;
-            if status["activeRuns"] == 0 && status["queuedRuns"] == 0 {
-                break;
-            }
-            assert!(tokio::time::Instant::now() < deadline, "{status}");
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
+        wait_for_health(&client, &url, (0, 0)).await;
         assert_eq!(calls.load(Ordering::SeqCst), 0);
         host.shutdown().await.unwrap();
     }
@@ -1821,8 +1863,8 @@ mod tests {
     async fn start(driver: RunDriver) -> (tempfile::TempDir, SessionStore, RemoteHost) {
         test_start_host(TOKEN, driver).await
     }
-    /// A run with one optional owned artifact; the first call waits for `gate`.
-    fn gated(gate: Arc<tokio::sync::Notify>, artifact: bool) -> RunDriver {
+    /// A run with one owned artifact; the first call waits for `gate`.
+    fn gated(gate: Arc<tokio::sync::Notify>) -> RunDriver {
         let calls = Arc::new(AtomicUsize::new(0));
         Arc::new(move |context| {
             let gate = gate.clone();
@@ -1832,21 +1874,21 @@ mod tests {
                     gate.notified().await;
                 }
                 let id = remote_result::session_id(&context.run_id)?;
-                context.store.create(
-                    json!({"prompt":"PUBLIC remote fixture"}),
-                    context.store.home(),
-                    Some(&id),
-                )?;
-                let mut artifacts = json!([]);
-                if artifact {
-                    let directory = context.store.directory(&id)?.join("artifacts");
-                    crate::storage::private_dir(&directory)?;
-                    let path = directory.join("PUBLIC-owned.txt");
-                    let bytes = b"PUBLIC verified artifact";
-                    std::fs::write(&path, bytes)?;
-                    let descriptor = json!({"runId":context.run_id,"artifactId":Uuid::new_v4().to_string(),"kind":"file","filename":"PUBLIC-owned.txt","mimeType":"text/plain","byteSize":bytes.len(),"sha256":artifacts::sha256(bytes),"sourceUrlKind":"browser-download","transferStatus":"ready"});
-                    artifacts = json!([{"descriptor":descriptor,"filePath":path}]);
-                }
+                context
+                    .store
+                    .create(
+                        json!({"prompt":"PUBLIC remote fixture"}),
+                        context.store.home(),
+                        Some(&id),
+                    )
+                    .expect("create the remote fixture session");
+                let directory = context.store.directory(&id)?.join("artifacts");
+                crate::storage::private_dir(&directory)?;
+                let path = directory.join("PUBLIC-owned.txt");
+                let bytes = b"PUBLIC verified artifact";
+                std::fs::write(&path, bytes)?;
+                let descriptor = json!({"runId":context.run_id,"artifactId":Uuid::new_v4().to_string(),"kind":"file","filename":"PUBLIC-owned.txt","mimeType":"text/plain","byteSize":bytes.len(),"sha256":artifacts::sha256(bytes),"sourceUrlKind":"browser-download","transferStatus":"ready"});
+                let artifacts = json!([{"descriptor":descriptor,"filePath":path}]);
                 let result = json!({"answerText":"PUBLIC reply","answerMarkdown":"PUBLIC reply"});
                 Ok(ProducedRun {
                     captured: result.clone(),
@@ -1862,7 +1904,7 @@ mod tests {
     #[tokio::test]
     async fn model_refusals_keep_the_policy_reason_and_malformed_bodies_stay_invalid() {
         let gate = Arc::new(tokio::sync::Notify::new());
-        let (_home, _store, host) = start(gated(gate, false)).await;
+        let (_home, _store, host) = start(gated(gate)).await;
         let client = client();
         let url = format!("http://{}", host.address);
         for (body, expected) in [
@@ -1885,7 +1927,7 @@ mod tests {
     #[tokio::test]
     async fn queued_runs_hear_their_position_and_ready_artifacts_are_announced() {
         let gate = Arc::new(tokio::sync::Notify::new());
-        let (_home, _store, host) = start(gated(gate.clone(), true)).await;
+        let (_home, _store, host) = start(gated(gate.clone())).await;
         let client = client();
         let url = format!("http://{}", host.address);
         let first = post(&client, &url, json!({"prompt":"PUBLIC first"})).await;
@@ -1915,7 +1957,7 @@ mod tests {
     async fn artifact_route_distinguishes_missing_unavailable_and_unverified_files() {
         let gate = Arc::new(tokio::sync::Notify::new());
         gate.notify_one();
-        let (_home, store, host) = start(gated(gate, true)).await;
+        let (_home, store, host) = start(gated(gate)).await;
         let client = client();
         let url = format!("http://{}", host.address);
         let events = lines(
@@ -1990,3 +2032,6 @@ mod coverage2_tests;
 #[cfg(test)]
 #[path = "remote_host_coverage_tests.rs"]
 mod coverage_tests;
+#[cfg(test)]
+#[path = "remote_host_w4a6_tests.rs"]
+mod w4a6_tests;

@@ -1089,7 +1089,8 @@ impl RendererReservation {
         );
         Ok(serde_json::from_value(
             json!({"verified":true,"source":"chatgpt-model-picker","requestedModel":"GPT-6","resolvedLabel":"GPT-6","observedLabel":observed["label"],"ownerKey":observed["ownerKey"],"strategy":strategy,"status":result["status"],"capturedAt":timestamp()}),
-        )?)
+        )
+        .expect("literal model evidence deserialises"))
     }
     pub(crate) async fn inspect_current_model(
         &mut self,
@@ -1469,17 +1470,13 @@ mod settlement_tests {
                 {
                     tokio::time::sleep(delay).await;
                 }
-                if socket
+                let _ = socket
                     .send(Message::Text(
                         json!({"id":request["id"],"result":{"result":{"value":true}}})
                             .to_string()
                             .into(),
                     ))
-                    .await
-                    .is_err()
-                {
-                    break;
-                }
+                    .await;
             }
         });
         let owner = RendererReservation::acquire(

@@ -407,10 +407,11 @@ pub(crate) fn accept_saved_answer(
     let intent = Intent::new(&request.prompt, mode, dispatch)?;
     intent.require(committed, &owner)?;
     intent.require_answer(completed, &owner, observed)?;
-    let effective = match mode {
-        "Auto" => "grok-web-auto",
-        "Fast" => "grok-web-fast",
-        _ => anyhow::bail!("Unsupported saved Grok mode"),
+    // Intent::new admitted only Auto or Fast.
+    let effective = if mode == "Auto" {
+        "grok-web-auto"
+    } else {
+        "grok-web-fast"
     };
     ensure!(
         request.session_id == session["id"]

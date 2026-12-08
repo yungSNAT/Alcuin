@@ -24,19 +24,27 @@ fn identity_line(identity: &ProcessIdentity) -> Vec<u8> {
 #[ignore = "requires piped stdin and a temporary working directory"]
 async fn startup_gate_fixture_records_host_error() {
     let home = std::env::current_dir().unwrap();
-    let options = read_json(&home.join(OPTIONS_FILE));
+    let mut options = read_json(&home.join(OPTIONS_FILE));
+    let listener = if options["bind"].is_null() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        options["bind"] = json!(listener.local_addr().unwrap().to_string());
+        Some(listener)
+    } else {
+        None
+    };
     let env = Environment::from_iter([
         ("HOME".into(), home.to_str().unwrap().into()),
         ("ORACLE_BRIDGE_START_GATE".into(), "1".into()),
     ]);
     // Keep the host's first printed line separate from the test harness prefix.
     println!();
-    let error = run(
+    let error = run_with_listener(
         &options,
         SessionStore::new(home.clone()),
         home.clone(),
         env,
         &CancellationToken::new(),
+        listener,
     )
     .await
     .unwrap_err();
@@ -253,4 +261,90 @@ async fn gated_startup_does_not_publish_readiness_without_an_owner_and_commit() 
             assert!(published_owner["processIdentity"].is_object());
         }
     }
+}
+
+#[tokio::test]
+async fn a_committed_handoff_whose_browser_bootstrap_fails_shuts_the_host_down() {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let home = tempfile::tempdir().unwrap();
+    // A file where the default manual-login profile's parent belongs fails bootstrap before
+    // any Chrome can start, whether or not one is installed.
+    tokio::fs::write(home.path().join(".oracle"), b"PUBLIC-not-a-directory")
+        .await
+        .unwrap();
+    let options = json!({
+        "respawn": true,
+        "token": PUBLIC_TOKEN,
+        "write-connection": CONNECTION_FILE
+    });
+    let (error, _) = run_gate_fixture(
+        home.path(),
+        &options,
+        |pid| {
+            let mut bytes = identity_line(&ProcessIdentity::read(pid).unwrap().unwrap());
+            bytes.extend_from_slice(b"commit\n");
+            bytes
+        },
+        deadline,
+    )
+    .await;
+    assert!(
+        error.starts_with("Bridge browser bootstrap failed; shutdown: Ok(()): "),
+        "{error}"
+    );
+    assert!(read_json(&home.path().join("bridge-host-owner.json"))["processIdentity"].is_object());
+    assert!(
+        !tokio::fs::try_exists(home.path().join("bridge-host-ready.json"))
+            .await
+            .unwrap()
+    );
+}
+
+#[tokio::test]
+async fn a_tunnel_that_cannot_start_stops_the_foreground_host() {
+    let home = tempfile::tempdir().unwrap();
+    // A remote attachment needs no browser bootstrap, and an empty PATH has no ssh.
+    tokio::fs::write(
+        home.path().join("config.json"),
+        br#"{"browser":{"remoteChrome":{"host":"127.0.0.1","port":1}}}"#,
+    )
+    .await
+    .unwrap();
+    let bin = home.path().join("PUBLIC-empty-bin");
+    tokio::fs::create_dir(&bin).await.unwrap();
+    let env = Environment::from_iter([
+        ("HOME".into(), home.path().to_string_lossy().into_owned()),
+        ("PATH".into(), bin.to_string_lossy().into_owned()),
+    ]);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let bind = listener.local_addr().unwrap().to_string();
+    let options = json!({
+        "bind": bind,
+        "ssh": "PUBLIC-user@PUBLIC-host",
+        "token": PUBLIC_TOKEN,
+        "write-connection": CONNECTION_FILE
+    });
+    let error = tokio::time::timeout(
+        Duration::from_secs(10),
+        run_with_listener(
+            &options,
+            SessionStore::new(home.path()),
+            home.path().into(),
+            env,
+            &CancellationToken::new(),
+            Some(listener),
+        ),
+    )
+    .await
+    .expect("the host outlived its failed tunnel")
+    .unwrap_err();
+    assert_eq!(error.to_string(), "Failed to start reverse SSH tunnel");
+    // The host published readiness before its tunnel failed, then awaited `host.shutdown()`
+    // cleanly before returning the tunnel error alone.
+    let ready = read_json(&home.path().join("bridge-host-ready.json"));
+    assert!(ready["processIdentity"].is_object());
+    assert_eq!(
+        ready["connectionArtifact"],
+        json!(home.path().join(CONNECTION_FILE))
+    );
 }

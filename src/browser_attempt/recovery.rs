@@ -1406,7 +1406,8 @@ mod tests {
             crate::storage::atomic_json(
                 &callback_guard.store.directory(id)?.join("meta.json"),
                 &rolled_back,
-            )?;
+            )
+            .unwrap();
             callback_guard.require_session(id, &rolled_back)
         });
         assert!(resumed.issue_capture(&hook, &cancel).is_err());

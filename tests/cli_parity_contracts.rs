@@ -257,6 +257,18 @@ fn excluded_features_refuse_with_the_unsupported_reason() {
             "--browser-approval-wait",
         ),
         (
+            vec!["restart", "PUBLIC-id", "--browser-approval-wait", "5s"],
+            "--browser-approval-wait",
+        ),
+        (
+            vec!["doctor", "--browser-approval-wait", "5s"],
+            "--browser-approval-wait",
+        ),
+        (
+            vec!["--browser-approval-wait", "5s", "doctor"],
+            "--browser-approval-wait",
+        ),
+        (
             vec![
                 "-p",
                 "PUBLIC capture",

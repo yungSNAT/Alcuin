@@ -26,17 +26,16 @@ fn capture(path: &Path, directory: bool) -> Result<Vec<Witness>> {
         path.is_absolute(),
         "Chrome cookie source must resolve to an absolute path"
     );
-    let mut current = PathBuf::new();
+    // Every ancestor of an absolute path is rooted; a bare drive prefix is not one.
+    let mut ancestors: Vec<_> = path.ancestors().collect();
+    ancestors.reverse();
     let mut witnesses = vec![];
-    for part in path.components() {
-        current.push(part);
-        if current.has_root() {
-            witnesses.push(Witness {
-                path: current.clone(),
-                entry: NativeEntry::open(&current, current != path || directory)?,
-                stamp: None,
-            });
-        }
+    for current in ancestors {
+        witnesses.push(Witness {
+            path: current.to_path_buf(),
+            entry: NativeEntry::open(current, current != path || directory)?,
+            stamp: None,
+        });
     }
     Ok(witnesses)
 }
@@ -184,11 +183,10 @@ fn entry_kind(path: &Path) -> Result<Option<bool>> {
     }
 }
 fn database(profile: &Path) -> Result<Option<PathBuf>> {
-    let order = if cfg!(windows) {
-        ["Network/Cookies", "Cookies"]
-    } else {
-        ["Cookies", "Network/Cookies"]
-    };
+    #[cfg(windows)]
+    let order = ["Network/Cookies", "Cookies"];
+    #[cfg(not(windows))]
+    let order = ["Cookies", "Network/Cookies"];
     for relative in order {
         let path = profile.join(relative);
         if let Some(directory) = entry_kind(&path)? {
@@ -352,11 +350,11 @@ mod tests {
         (temp, env, root)
     }
     fn profile(root: &Path, name: &str) -> PathBuf {
-        let path = root.join(name).join(if cfg!(windows) {
-            "Network/Cookies"
-        } else {
-            "Cookies"
-        });
+        #[cfg(windows)]
+        let database = "Network/Cookies";
+        #[cfg(not(windows))]
+        let database = "Cookies";
+        let path = root.join(name).join(database);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(&path, b"PUBLIC synthetic database placeholder").unwrap();
         path

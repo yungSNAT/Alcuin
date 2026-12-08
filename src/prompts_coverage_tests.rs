@@ -37,11 +37,11 @@ fn selection_rejects_a_fifo_and_scanning_rejects_a_directory() {
     let error = resolve_files(&["public.fifo".into()], &root, 0, true).unwrap_err();
     assert_eq!(error.to_string(), "Not a file or directory: public.fifo");
 
-    // Either the native open rejects the directory or the scanner must reject it.
-    let expected = match crate::native_fs::NativeEntry::open(&root, false) {
-        Ok(_) => format!("{} is not a regular file", root.display()),
-        Err(error) => error.to_string(),
-    };
+    // The native open rejects the directory.
+    let expected = crate::native_fs::NativeEntry::open(&root, false)
+        .map(|_| ())
+        .unwrap_err()
+        .to_string();
     assert_eq!(scan_file(&root, 0, true).unwrap_err().to_string(), expected);
 }
 

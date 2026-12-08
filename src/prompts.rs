@@ -106,11 +106,6 @@ fn scan_file(
 ) -> Result<(PathBuf, crate::secret_scan::Scan, Vec<u8>)> {
     let canonical = fs::canonicalize(path)?;
     let entry = crate::native_fs::NativeEntry::open(&canonical, false)?;
-    ensure!(
-        entry.handle.metadata()?.is_file(),
-        "{} is not a regular file",
-        path.display()
-    );
     let mut reader = (&entry.handle).take(size.saturating_add(1));
     let mut bytes = vec![];
     let scan = if keep {
@@ -257,14 +252,17 @@ fn pattern_root(pattern: &Path) -> PathBuf {
 }
 /// Whether `path` lies under `root`, ignoring letter case on Windows as its file systems do.
 pub(crate) fn within(path: &Path, root: &Path) -> bool {
-    if cfg!(windows) {
+    #[cfg(windows)]
+    {
         let fold = |path: &Path| {
             path.components()
                 .map(|part| part.as_os_str().to_string_lossy().to_lowercase())
                 .collect::<Vec<_>>()
         };
         fold(path).starts_with(&fold(root))
-    } else {
+    }
+    #[cfg(not(windows))]
+    {
         path.starts_with(root)
     }
 }

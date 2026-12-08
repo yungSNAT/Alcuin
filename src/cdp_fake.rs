@@ -183,7 +183,8 @@ where
     let trace = Arc::new(Mutex::new(vec![]));
     let recorded = trace.clone();
     let server = tokio::spawn(async move {
-        while let Ok((mut stream, _)) = listener.accept().await {
+        loop {
+            let (mut stream, _) = listener.accept().await.unwrap();
             let mut head = [0; 2048];
             let peeked = stream.peek(&mut head).await.unwrap_or(0);
             let head = String::from_utf8_lossy(&head[..peeked]).to_ascii_lowercase();
@@ -254,13 +255,7 @@ where
                         Reply::Close => break,
                     };
                     for value in std::iter::once(frame).chain(events) {
-                        if socket
-                            .send(Message::Text(value.to_string().into()))
-                            .await
-                            .is_err()
-                        {
-                            return;
-                        }
+                        let _ = socket.send(Message::Text(value.to_string().into())).await;
                     }
                 }
             });
@@ -369,7 +364,11 @@ pub(crate) async fn reopen_fail_close_browser(
 async fn fake_browser_serves_discovery_and_sockets() {
     let cancel = tokio_util::sync::CancellationToken::new();
     let fake = browser(json!([{"id": "PUBLIC-page", "type": "page"}]), |request| {
-        Reply::Result(json!({"path": request.session}))
+        if request.method == "Page.close" {
+            Reply::Close
+        } else {
+            Reply::Result(json!({"path": request.session}))
+        }
     })
     .await;
     let short = Duration::from_secs(1);
@@ -377,6 +376,25 @@ async fn fake_browser_serves_discovery_and_sockets() {
         .await
         .unwrap();
     assert_eq!(version["webSocketDebuggerUrl"], fake.browser_ws());
+    // Other discovery paths are not found.
+    assert!(
+        crate::cdp::endpoint_json(&fake.http(), "/json/protocol", short, &cancel)
+            .await
+            .is_err()
+    );
+    // An upgrade request without a WebSocket key is dropped without a handshake.
+    {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut raw = tokio::net::TcpStream::connect(("127.0.0.1", fake.port))
+            .await
+            .unwrap();
+        raw.write_all(b"GET /devtools/browser/PUBLIC HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\n\r\n")
+            .await
+            .unwrap();
+        let mut response = vec![];
+        let _ = tokio::time::timeout(short, raw.read_to_end(&mut response)).await;
+        assert!(!response.starts_with(b"HTTP/1.1 101"));
+    }
     let list = crate::cdp::endpoint_json(&fake.http(), "/json/list", short, &cancel)
         .await
         .unwrap();
@@ -390,6 +408,13 @@ async fn fake_browser_serves_discovery_and_sockets() {
         .unwrap();
     assert_eq!(answer["path"], "/devtools/browser/PUBLIC");
     assert_eq!(fake.methods(), ["Target.getTargets"]);
+    // A close reply drops the socket, so the command fails.
+    assert!(
+        cdp.call("Page.close", json!({}), short, &cancel)
+            .await
+            .is_err()
+    );
+    assert_eq!(fake.methods(), ["Target.getTargets", "Page.close"]);
 }
 
 #[tokio::test]

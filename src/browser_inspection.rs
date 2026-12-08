@@ -606,3 +606,6 @@ mod coverage_tests;
 #[cfg(test)]
 #[path = "browser_inspection_tests.rs"]
 mod tests;
+#[cfg(test)]
+#[path = "browser_inspection_w4a8_tests.rs"]
+mod w4a8_tests;

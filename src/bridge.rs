@@ -223,7 +223,8 @@ pub fn mcp_snippet(
     } else {
         Ok(serde_json::to_string_pretty(
             &json!({"mcpServers":{"alcuin":{"type":"stdio","command":"alcuin-mcp","args":[],"env":values}}}),
-        )?)
+        )
+        .expect("a JSON value serialises"))
     }
 }
 fn resolve_connection(raw: &str, cwd: &Path) -> Result<Value> {

@@ -278,11 +278,7 @@ pub async fn inspect(
     let cleanup = browser
         .disconnect_and_wait(Duration::from_millis(500))
         .await;
-    match (result, cleanup) {
-        (Ok(result), Ok(())) => Ok(result),
-        (Err(error), _) => Err(error),
-        (_, Err(error)) => Err(error),
-    }
+    result.and_then(|value| cleanup.map(|()| value))
 }
 async fn copy_markdown(
     page: &Cdp,

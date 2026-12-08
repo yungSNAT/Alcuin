@@ -244,3 +244,16 @@ fn detached_options_override_environment_and_failed_flush_is_not_retried() {
     );
     assert_eq!(with(|trace| trace.count), Some(1));
 }
+
+/// /proc/kallsyms reports a size of zero but reads megabytes of symbols, so only the read itself
+/// can see that the input exceeds the bound. (/proc/self/pagemap refuses the bounded read's final
+/// 1-byte request with EINVAL, as it serves only 8-byte entries.)
+#[cfg(target_os = "linux")]
+#[test]
+fn a_trace_larger_than_its_reported_size_is_refused_after_reading() {
+    let error = read_trace(Path::new("/proc/kallsyms"), 3, &mut BTreeSet::new()).unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "perf-summary input 3: file exceeds 2 MiB."
+    );
+}

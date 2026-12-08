@@ -355,9 +355,6 @@ impl ProfileRegistry {
                     let records = waiters["waiters"].as_array_mut().unwrap();
                     records.retain(|w| !leases.iter().any(|l| l["waiterId"] == w["id"] && same_admission(l, w))
                         && (fresh(w, jiff::Timestamp::now().as_millisecond()) || record_liveness(w) != Liveness::Dead));
-                    if let Some(prior) = leases.iter().find(|l| l["id"] == lease_id && l["waiterId"] == waiter_id && l["processIdentity"] == json!(process) && l["sessionId"] == session_id) {
-                        return Ok((Some(prior.clone()), 1, false));
-                    }
                     let index = records.iter().position(|w| w["id"] == waiter_id && w["processIdentity"] == json!(process) && w["sessionId"] == session_id);
                     let index = match index {
                         Some(i) => { records[i]["updatedAt"] = json!(timestamp()); i },
@@ -1917,13 +1914,12 @@ mod tests {
             .unwrap();
         let before = registry.records().unwrap();
         let cancel = CancellationToken::new();
-        let token = cancel.clone();
-        let acquiring = registry.clone();
-        let task = tokio::spawn(async move {
-            acquiring
-                .acquire_with_limit("PUBLIC-abandoned", 1, Duration::from_secs(60), &token)
-                .await
-        });
+        let mut admission = Box::pin(registry.acquire_with_limit(
+            "PUBLIC-abandoned",
+            1,
+            Duration::from_secs(60),
+            &cancel,
+        ));
         let deadline = std::time::Instant::now() + Duration::from_secs(30);
         loop {
             if unlocked_waiters(home.path()).is_some_and(|rows| {
@@ -1933,10 +1929,15 @@ mod tests {
                 break;
             }
             assert!(std::time::Instant::now() < deadline);
-            tokio::time::sleep(Duration::from_millis(20)).await;
+            // The admission stays pending behind the foreign lease while it registers its waiter.
+            assert!(
+                tokio::time::timeout(Duration::from_millis(20), admission.as_mut())
+                    .await
+                    .is_err()
+            );
         }
-        task.abort();
-        assert!(matches!(task.await, Err(error) if error.is_cancelled()));
+        // Dropping the pending admission abandons it exactly as an aborted task would.
+        drop(admission);
         assert!(!cancel.is_cancelled());
         loop {
             if unlocked_waiters(home.path()).is_some_and(|rows| rows.is_empty()) {
@@ -2430,6 +2431,77 @@ mod tests {
                 .unwrap()
         );
     }
+    #[tokio::test]
+    async fn a_historical_receipt_without_a_native_owner_releases_only_for_an_allowed_current_creator()
+     {
+        use crate::{
+            browser_disposition::{TargetCreation, TargetJournal},
+            sessions::SessionStore,
+        };
+        let home = tempfile::tempdir().unwrap();
+        let registry = ProfileRegistry::open(&home.path().join("PUBLIC-profile")).unwrap();
+        let lease = registry
+            .acquire(
+                "PUBLIC-session",
+                // A hang guard: the slot is free, so admission never waits for it.
+                Duration::from_secs(30),
+                &CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        let store = SessionStore::new(home.path().join(".oracle"));
+        let journal = TargetJournal::open(&store).unwrap();
+        let creation = TargetCreation::allocated("PUBLIC-target");
+        lease.update(&json!({"chromeHost":"127.0.0.1","chromePort":9222,"chromeTargetId":"PUBLIC-target","targetDispositionPending":true,"targetDispositionAllocationId":creation.allocation_id()})).unwrap();
+        let creator = journal.record_creation(&creation,
+            &json!({"host":"127.0.0.1","port":9222,"targetId":"PUBLIC-target","claimId":Uuid::new_v4().to_string()}),
+            &ProcessIdentity::current().unwrap(), Some("PUBLIC-session"),
+            Some(json!({"id":lease.id(),"profileDir":registry.path()}))).unwrap();
+        let disposed = journal
+            .record_disposition(&creator, "confirmed-absent", "PUBLIC independently absent")
+            .unwrap();
+        // Records written before native owner identities carry only the creator's pid and start.
+        let mut record = journal.read(&creator["allocationId"]).unwrap();
+        record
+            .as_object_mut()
+            .unwrap()
+            .remove("nativeOwnerIdentity");
+        atomic_json(
+            &store.home().join("target-dispositions").join(format!(
+                "{}.json",
+                creator["allocationId"].as_str().unwrap()
+            )),
+            &record,
+        )
+        .unwrap();
+        // A bound only: neither release waits for it.
+        let deadline = || std::time::Instant::now() + Duration::from_secs(30);
+        let live = registry
+            .release_disposed(&journal, &creator, &disposed, deadline(), false)
+            .unwrap_err();
+        assert!(
+            live.to_string().contains("remains live or unverified"),
+            "{live:#}"
+        );
+        assert_eq!(
+            registry.records().unwrap()["leases"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(
+            registry
+                .release_disposed(&journal, &creator, &disposed, deadline(), true)
+                .unwrap()
+        );
+        assert!(
+            registry.records().unwrap()["leases"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+    }
     #[test]
     fn a_live_legacy_worker_retains_capacity_at_the_reference_timestamp_resolution() {
         let home = tempfile::tempdir().unwrap();
@@ -2708,9 +2780,8 @@ mod tests {
         ));
         let marker = std::env::var_os("ALCUIN_SYNTHETIC_WORKER_MARKER").unwrap();
         atomic_json(Path::new(&marker), &ProcessIdentity::current().unwrap()).unwrap();
-        loop {
-            std::thread::sleep(Duration::from_secs(1));
-        }
+        // The worker lives until its parent closes stdin, then exits so its coverage is kept.
+        std::io::copy(&mut std::io::stdin(), &mut std::io::sink()).unwrap();
     }
     #[test]
     fn actual_child_death_reclaims_capacity_and_preserves_uncertain_submission_recovery() {
@@ -2730,7 +2801,7 @@ mod tests {
             .env("USERPROFILE", home.path())
             .env("ALCUIN_SYNTHETIC_WORKER_MARKER", &marker)
             .current_dir(home.path())
-            .stdin(Stdio::null())
+            .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
@@ -2753,8 +2824,8 @@ mod tests {
             profile.reclaim_dead_capacity().unwrap()["leases"][0]["capacityReleased"],
             true
         );
-        child.kill().unwrap();
-        child.wait().unwrap();
+        drop(child.stdin.take());
+        assert!(child.wait().unwrap().success());
         assert_eq!(identity.liveness(), Liveness::Dead);
         let retained = profile.reclaim_dead_capacity().unwrap();
         assert_eq!(retained["leases"][0]["capacityReleased"], true);
@@ -3171,3 +3242,6 @@ mod coverage2_tests;
 #[cfg(test)]
 #[path = "browser_profile_coverage_tests.rs"]
 mod coverage_tests;
+#[cfg(test)]
+#[path = "browser_profile_w4a4_tests.rs"]
+mod w4a4_tests;

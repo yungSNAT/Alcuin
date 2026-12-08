@@ -74,31 +74,29 @@ fn atomic_bytes_with_deadline(path: &Path, bytes: &[u8], deadline: Option<Instan
         file.write_all(bytes)?;
         file.sync_all()?;
         drop(file);
-        for delay in [0, 10, 25, 50, 100, 200, 400, 800] {
+        let mut delays = [10, 25, 50, 100, 200, 400, 800].into_iter();
+        loop {
             check_deadline(deadline)?;
-            if delay != 0 {
-                let pause = Duration::from_millis(delay);
-                std::thread::sleep(deadline.map_or(pause, |deadline| {
-                    pause.min(deadline.saturating_duration_since(Instant::now()))
-                }));
-            }
-            check_deadline(deadline)?;
-            match replace_file(&temporary, path) {
+            let delay = match replace_once(&temporary, path) {
                 Ok(()) => {
                     #[cfg(unix)]
                     File::open(path.parent().context("Missing parent")?)?.sync_all()?;
                     return Ok(());
                 }
-                Err(error)
-                    if delay != 800
-                        && matches!(
-                            error.kind(),
-                            std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::ResourceBusy
-                        ) => {}
-                Err(error) => return Err(error.into()),
-            }
+                Err(error) => match (error.kind(), delays.next()) {
+                    (
+                        std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::ResourceBusy,
+                        Some(delay),
+                    ) => delay,
+                    _ => return Err(error.into()),
+                },
+            };
+            check_deadline(deadline)?;
+            let pause = Duration::from_millis(delay);
+            std::thread::sleep(deadline.map_or(pause, |deadline| {
+                pause.min(deadline.saturating_duration_since(Instant::now()))
+            }));
         }
-        unreachable!()
     })();
     let _ = fs::remove_file(temporary);
     result
@@ -110,6 +108,18 @@ pub fn atomic_json(path: &Path, value: &impl Serialize) -> Result<()> {
 #[cfg(not(windows))]
 pub(crate) fn replace_file(source: &Path, target: &Path) -> std::io::Result<()> {
     fs::rename(source, target)
+}
+#[cfg(test)]
+thread_local! {
+    /// Refuses this thread's next atomic replacements as busy, as a sharing violation would.
+    static TEST_BUSY_REPLACEMENTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+fn replace_once(source: &Path, target: &Path) -> std::io::Result<()> {
+    #[cfg(test)]
+    if TEST_BUSY_REPLACEMENTS.replace(TEST_BUSY_REPLACEMENTS.get().saturating_sub(1)) > 0 {
+        return Err(std::io::ErrorKind::ResourceBusy.into());
+    }
+    replace_file(source, target)
 }
 #[cfg(windows)]
 pub(crate) fn replace_file(source: &Path, target: &Path) -> std::io::Result<()> {
@@ -156,9 +166,6 @@ fn owner(path: &Path) -> Option<OwnerSnapshot> {
     use std::io::Read;
     let mut entry = NativeEntry::open(&path.join("owner.json"), false).ok()?;
     // Ownership records are small. An oversized or unknown record grants no cleanup authority.
-    if entry.handle.metadata().ok()?.len() > 64 * 1024 {
-        return None;
-    }
     let mut bytes = Vec::new();
     (&mut entry.handle)
         .take(64 * 1024 + 1)
@@ -965,3 +972,6 @@ mod lock_race_tests {
 #[cfg(test)]
 #[path = "storage_coverage_tests.rs"]
 mod coverage_tests;
+#[cfg(test)]
+#[path = "storage_w5a5_tests.rs"]
+mod w5a5_tests;

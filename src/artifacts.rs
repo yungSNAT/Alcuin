@@ -38,6 +38,14 @@ fn check(cancel: &CancellationToken) -> Result<()> {
     }
     Ok(())
 }
+/// The canonical session directory must be a child of the canonical store root; a link
+/// swapped in after the directory was opened could otherwise send the answer elsewhere.
+fn require_inside_store(root: &Path, dir: &Path) -> Result<()> {
+    if !dir.starts_with(root) || dir == root {
+        bail!("The captured answer directory must be inside its session store.");
+    }
+    Ok(())
+}
 pub fn capture(
     store: &SessionStore,
     id: &str,
@@ -84,9 +92,7 @@ fn capture_with_until(
     let directory = NativeEntry::open(&original, true)?;
     let root = fs::canonicalize(store.root())?;
     let dir = fs::canonicalize(&original)?;
-    if !dir.starts_with(&root) || dir == root {
-        bail!("The captured answer directory must be inside its session store.");
-    }
+    require_inside_store(&root, &dir)?;
     let target = dir.join(file);
     let mut options = fs::OpenOptions::new();
     options.read(true).write(true).create_new(true);
@@ -811,6 +817,20 @@ mod tests {
         .unwrap();
         assert!(result.cleanup_error.is_some());
         assert_eq!(fs::read(destination).unwrap(), b"PUBLIC");
+    }
+    #[test]
+    fn capture_directory_must_be_a_child_of_the_store_root() {
+        let root = Path::new("PUBLIC-store").join("sessions");
+        require_inside_store(&root, &root.join("PUBLIC-session")).unwrap();
+        for dir in [
+            root.clone(),
+            Path::new("PUBLIC-elsewhere").join("PUBLIC-session"),
+        ] {
+            assert_eq!(
+                require_inside_store(&root, &dir).unwrap_err().to_string(),
+                "The captured answer directory must be inside its session store."
+            );
+        }
     }
 }
 #[cfg(test)]

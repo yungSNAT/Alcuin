@@ -653,6 +653,9 @@ async fn press_chat(
 }
 
 #[cfg(test)]
+#[path = "browser_page_a5_tests.rs"]
+mod a5_tests;
+#[cfg(test)]
 #[path = "browser_page_blocker_tests.rs"]
 mod blocker_tests;
 #[cfg(test)]

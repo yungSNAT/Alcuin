@@ -663,11 +663,13 @@ async fn subcommand(
         "recover-remote" => recover_remote_command(&store, sub, &cwd).await,
         "doctor" => doctor(&store, matches, sub, &env, &cwd),
         "project-sources" => project_sources_command(store, matches, sub, env, cwd).await,
-        "tui" => bail!(
+        // Clap yields only the captured commands (checked against COMMANDS by
+        // `every_captured_command_is_dispatched_and_keeps_its_own_help`), and every other one
+        // has an arm above, so this is `tui`. That test does not check the arms: a new command
+        // needs its own arm here.
+        _ => bail!(
             "alcuin tui is not supported in this build: the terminal UI is not included. Use `alcuin status` and `alcuin session <id>`."
         ),
-        // Clap yields only the captured commands, and every one in COMMANDS has an arm.
-        _ => bail!("Unknown command {name}."),
     }
 }
 /// The `browser-health` command.
@@ -769,13 +771,13 @@ async fn bridge_command(
             "no-test",
             "print-env",
         ],
-        "codex-config" | "claude-config" => &[
+        // cli_commands.json gives bridge only these children, so this is a config snippet.
+        _ => &[
             "print-token",
             "local-browser",
             "oracle-home-dir",
             "browser-profile-dir",
         ],
-        _ => bail!("Bridge {operation} is not yet qualified in the Rust candidate"),
     };
     require_flags(child, allowed)?;
     let mut options = json!({});
@@ -826,23 +828,6 @@ async fn serve_command(
     env: Environment,
     cwd: PathBuf,
 ) -> Result<i32> {
-    require_flags(
-        sub,
-        &[
-            "host",
-            "port",
-            "token",
-            "token-file",
-            "max-concurrent-runs",
-            "max-queued-runs",
-            "manual-login",
-            "manual-login-profile-dir",
-            "browser-cookie-sync",
-            "remote-chrome",
-            "browser-attach-running",
-            "browser-approval-wait",
-        ],
-    )?;
     let count = |name: &str| -> Result<Option<usize>> {
         text(sub, name)
             .map(|raw| {
@@ -938,10 +923,6 @@ async fn restart_command(
     env: &Environment,
     cwd: &Path,
 ) -> Result<i32> {
-    require_flags(
-        sub,
-        &["id", "wait", "no-wait", "remote-host", "remote-token"],
-    )?;
     anyhow::ensure!(
         !(flag(sub, "wait") && flag(sub, "no-wait")),
         "Cannot combine --wait and --no-wait."
@@ -2941,21 +2922,6 @@ fn doctor(
     env: &Environment,
     cwd: &Path,
 ) -> Result<i32> {
-    require_flags(
-        m,
-        &[
-            "providers",
-            "models",
-            "model",
-            "provider",
-            "no-azure",
-            "azure-endpoint",
-            "azure-deployment",
-            "azure-api-version",
-            "base-url",
-            "json",
-        ],
-    )?;
     // Reference optsWithGlobals: program model, provider, Azure and base URL options apply.
     let scoped = |id| option_scope(root, &[m], id);
     if !flag(m, "providers") {
@@ -3611,16 +3577,13 @@ mod heartbeat_option_tests {
                 );
             }
             for argument in command.get_arguments() {
-                if !argument.is_hide_set()
-                    && argument.get_id() != "help"
-                    && argument.get_long().is_some()
-                {
+                let id = argument.get_id();
+                if !argument.is_hide_set() && id != "help" && argument.get_long().is_some() {
                     assert!(
                         argument
                             .get_help()
                             .is_some_and(|help| !help.to_string().is_empty()),
-                        "{path} --{} has no help",
-                        argument.get_id()
+                        "{path} --{id} has no help"
                     );
                 }
             }
@@ -3640,5 +3603,11 @@ mod heartbeat_option_tests {
     }
 }
 #[cfg(test)]
+#[path = "cli_a2_coverage_tests.rs"]
+mod a2_coverage_tests;
+#[cfg(test)]
 #[path = "cli_harvest_tests.rs"]
 mod harvest_tests;
+#[cfg(test)]
+#[path = "cli_w5a3_tests.rs"]
+mod w5a3_tests;

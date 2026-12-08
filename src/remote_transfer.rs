@@ -253,3 +253,6 @@ pub(crate) fn destination(
 #[cfg(test)]
 #[path = "remote_transfer_coverage_tests.rs"]
 mod coverage_tests;
+#[cfg(test)]
+#[path = "remote_transfer_w4a8_tests.rs"]
+mod w4a8_tests;

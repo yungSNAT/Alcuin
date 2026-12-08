@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- A browser run whose Send button does not settle now fails with one error, 'Send button did not settle before input timeout.', in place of 2 deadline messages.
 - ChatGPT model and effort picker inspection no longer fails immediately with 'Picker cleanup is unconfirmed (model picker, still open: root-ambiguous)' when the composer button mounts before its `id` or `aria-controls` attribute hydrates, when `aria-controls` appears one frame before the portal menu paints, or when a popover contains a nested Radix collection root. Picker cleanup now also tries one owned `Escape` keydown if clicking the trigger does not close the menu within 750 ms, and does not report a still-open cleanup failure when nothing was clicked or bound; competing sibling portals and unverified selections still fail closed.
 - The README and the npm launcher's README say that npm 12 and later refuse to install from a tarball URL unless `--allow-remote=all` is added, and name v0.3.0 as the first release with the launcher. The Homebrew formula and the MCP Registry listing in `server.json` now point at v0.3.0.
 

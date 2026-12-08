@@ -11,11 +11,10 @@ pub fn oracle_home(env: &Environment) -> Result<PathBuf> {
     if let Some(path) = env.get("ORACLE_HOME_DIR") {
         return Ok(PathBuf::from(path));
     }
-    let home = if cfg!(windows) {
-        env.get("USERPROFILE")
-    } else {
-        env.get("HOME")
-    };
+    #[cfg(windows)]
+    let home = env.get("USERPROFILE");
+    #[cfg(not(windows))]
+    let home = env.get("HOME");
     Ok(
         PathBuf::from(home.context("Unable to resolve home directory; set ORACLE_HOME_DIR")?)
             .join(".oracle"),
@@ -511,20 +510,11 @@ pub fn resolve_existing_prefix(path: &Path) -> Result<PathBuf> {
     loop {
         match fs::canonicalize(prefix) {
             Ok(mut resolved) => {
+                // Canonical paths and `file_name` segments contain no `.` or `..` components.
                 for segment in tail.iter().rev() {
                     resolved.push(segment);
                 }
-                let mut normalised = PathBuf::new();
-                for component in resolved.components() {
-                    match component {
-                        std::path::Component::CurDir => {}
-                        std::path::Component::ParentDir => {
-                            normalised.pop();
-                        }
-                        _ => normalised.push(component),
-                    }
-                }
-                return Ok(normalised);
+                return Ok(resolved);
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 if fs::symlink_metadata(prefix).is_ok_and(|m| m.is_symlink()) {
@@ -563,13 +553,14 @@ mod tests {
             let system = PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32");
             (system.join("kernel32.dll"), system)
         };
+        // Root owns the system files too.
         #[cfg(unix)]
         // SAFETY: geteuid has no preconditions.
-        if unsafe { libc::geteuid() } == 0 {
-            return; // Root owns the system files too.
-        }
-        assert!(!account.owns(&fs::File::open(&system_file).unwrap()));
-        assert!(!account.owns_directory(&system_directory));
+        let root = unsafe { libc::geteuid() } == 0;
+        #[cfg(windows)]
+        let root = false;
+        assert_eq!(account.owns(&fs::File::open(&system_file).unwrap()), root);
+        assert_eq!(account.owns_directory(&system_directory), root);
     }
     #[test]
     fn the_walk_stops_before_the_accounts_own_home() {

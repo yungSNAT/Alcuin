@@ -683,13 +683,14 @@ impl Parent {
                 && parent["browser"]["capturedAnswer"].is_null(),
             "Captured or adopting consultation cannot reserve another attempt"
         );
+        // A Vec length is at most isize::MAX, so adding 1 cannot overflow usize.
         let ordinal = u32::try_from(
             self.state["attempts"]
                 .as_array()
                 .context("Missing attempts")?
-                .len(),
-        )?
-        .checked_add(1)
+                .len()
+                + 1,
+        )
         .context("Provider attempt count overflow")?;
         let mut options = parent["options"].clone();
         // Children use only committed BrowserRequest bytes, never the original source paths.
@@ -1326,8 +1327,7 @@ mod tests {
                     Ok(Some(json!({"browser":merge_object(&meta["browser"],&json!({"consultation":state}))})))
                 }).unwrap();
                 }
-                "reserved" => {}
-                _ => unreachable!(),
+                _ => {} // "reserved"
             }
             if mutation != "complete" {
                 assert!(
@@ -1523,10 +1523,10 @@ mod tests {
                 "active" => {
                     store.update(&id,|meta|Ok(Some(json!({"browser":merge_object(&meta["browser"],&json!({"consultation":merge_object(&meta["browser"]["consultation"],&json!({"active":null}))}))})))).unwrap();
                 }
-                "reciprocal" => {
+                _ => {
+                    // "reciprocal"
                     store.update(&link.child_id,|meta|Ok(Some(json!({"browser":merge_object(&meta["browser"],&json!({"attempt":null}))})))).unwrap();
                 }
-                _ => unreachable!(),
             }
             assert!(
                 require_child(&store, &link.child_id, &cancel).is_err(),
@@ -1572,10 +1572,10 @@ mod tests {
                         remote_source: None,
                     });
                 }
-                "extra" => {
+                _ => {
+                    // "extra"
                     request.extra.insert("PUBLIC changed".into(), json!(true));
                 }
-                _ => unreachable!(),
             }
             save_request(&store, &request);
             // The ordinary request's self-consistency check cannot establish parent authority.
@@ -1643,9 +1643,6 @@ mod tests {
         store
             .update(&first.child_id, |meta| {
                 let mut runtime = meta["browser"]["runtime"].clone();
-                if !runtime.is_object() {
-                    runtime = json!({});
-                }
                 runtime["chromeTargetId"] = json!("PUBLIC-chatgpt-target");
                 runtime["providerReadRecovery"] = json!({"version":1,"state":"expired",
                     "readOnly":true,"targetId":"PUBLIC-chatgpt-target"});
@@ -2348,11 +2345,9 @@ mod tests {
             // Same identity with another native start: the exact original worker exited.
             patch_meta(&f.store, &f.id, |meta| {
                 let start = meta["lifecycle"]["processIdentity"]["nativeStart"].clone();
-                let next = match &start {
-                    Value::String(text) => json!((text.parse::<u64>().unwrap() + 1).to_string()),
-                    other => json!(other.as_u64().unwrap() + 1),
-                };
-                meta["lifecycle"]["processIdentity"]["nativeStart"] = next;
+                // ProcessIdentity saves its native start as a decimal string.
+                let next = start.as_str().unwrap().parse::<u64>().unwrap() + 1;
+                meta["lifecycle"]["processIdentity"]["nativeStart"] = json!(next.to_string());
             });
             // A real Grok attempt carries the worker's own identity (start_owner).
             if owner != "none" {

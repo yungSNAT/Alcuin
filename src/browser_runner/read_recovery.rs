@@ -341,7 +341,6 @@ impl<'a> Context<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{cell::Cell, task::Poll};
 
     fn budget(deadline: Instant) -> Budget {
         Budget {
@@ -351,11 +350,8 @@ mod tests {
     }
     #[tokio::test]
     async fn an_answer_wait_after_the_budget_is_not_polled_and_reports_the_answer_deadline() {
-        let polls = Cell::new(0);
-        let wait = std::future::poll_fn(|_| {
-            polls.set(polls.get() + 1);
-            Poll::<Result<()>>::Pending
-        });
+        // A polled wait would succeed, so `unwrap_err` proves it never ran.
+        let wait = std::future::ready(Ok(()));
         let error = budget(Instant::now())
             .answer_within(&RunnerLimits::default(), |_| wait)
             .await
@@ -367,7 +363,6 @@ mod tests {
             ),
             "{error:#}"
         );
-        assert_eq!(polls.get(), 0);
     }
     #[tokio::test]
     async fn an_answer_wait_still_unsettled_at_the_deadline_stays_ineligible() {

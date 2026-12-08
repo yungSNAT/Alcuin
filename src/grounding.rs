@@ -1262,3 +1262,6 @@ mod tests {
 #[cfg(test)]
 #[path = "grounding_coverage_tests.rs"]
 mod coverage_tests;
+#[cfg(test)]
+#[path = "grounding_w4a8_tests.rs"]
+mod w4a8_tests;

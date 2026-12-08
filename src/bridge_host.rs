@@ -692,6 +692,7 @@ async fn background(
     });
     let deadline = tokio::time::Instant::now()
         + Duration::from_millis(browser["approvalWaitMs"].as_u64().unwrap_or(20_000) * 2 + 35_000);
+    let log_display = log_path.display();
     loop {
         ensure!(
             !cancel.is_cancelled(),
@@ -699,8 +700,7 @@ async fn background(
         );
         ensure!(
             identity.liveness() == crate::process::Liveness::Alive,
-            "Background bridge host exited during browser bootstrap; inspect {}",
-            log_path.display()
+            "Background bridge host exited during browser bootstrap; inspect {log_display}"
         );
         let ready = std::fs::read(store.home().join("bridge-host-ready.json")) // NOSONAR: brief local file access
             .ok()
@@ -719,14 +719,12 @@ async fn background(
         }
         ensure!(
             tokio::time::Instant::now() < deadline,
-            "Background browser bootstrap deadline expired; preserve the published native owner and inspect {}",
-            log_path.display()
+            "Background browser bootstrap deadline expired; preserve the published native owner and inspect {log_display}"
         );
         tokio::select! {biased; _=cancel.cancelled()=>anyhow::bail!("Background bridge startup cancelled after handoff; preserve the published native owner"),_=tokio::time::sleep(Duration::from_millis(50))=>{}}
     }
     println!(
-        "Bridge host running in background (pid {pid})\n- Log: {}\n- PID: {}",
-        log_path.display(),
+        "Bridge host running in background (pid {pid})\n- Log: {log_display}\n- PID: {}",
         pid_path.display()
     );
     Ok(())
@@ -737,6 +735,25 @@ pub async fn run(
     cwd: PathBuf,
     env: Environment,
     cancel: &CancellationToken,
+) -> Result<()> {
+    run_with_listener(
+        options,
+        store,
+        cwd,
+        env,
+        cancel,
+        #[cfg(all(test, target_os = "linux"))]
+        None,
+    )
+    .await
+}
+async fn run_with_listener(
+    options: &Value,
+    store: SessionStore,
+    cwd: PathBuf,
+    env: Environment,
+    cancel: &CancellationToken,
+    #[cfg(all(test, target_os = "linux"))] listener: Option<tokio::net::TcpListener>,
 ) -> Result<()> {
     ensure!(
         !cancel.is_cancelled(),
@@ -874,18 +891,22 @@ pub async fn run(
     let shutdown = startup_gate
         .is_none()
         .then(crate::remote_service::shutdown_signal);
-    let host = RemoteHost::start(
-        store.clone(),
-        HostOptions {
-            address,
-            token,
-            max_concurrent_runs: None,
-            max_queued_runs: None,
-            max_browser_tabs: crate::browser_profile::MAX_TABS,
-        },
-        driver,
-    )
-    .await?;
+    let host_options = HostOptions {
+        address,
+        token,
+        max_concurrent_runs: None,
+        max_queued_runs: None,
+        max_browser_tabs: crate::browser_profile::MAX_TABS,
+    };
+    #[cfg(all(test, target_os = "linux"))]
+    let host = match listener {
+        Some(listener) => {
+            RemoteHost::start_with_listener(store.clone(), host_options, driver, listener).await?
+        }
+        None => RemoteHost::start(store.clone(), host_options, driver).await?,
+    };
+    #[cfg(not(all(test, target_os = "linux")))]
+    let host = RemoteHost::start(store.clone(), host_options, driver).await?;
     let owner = (|| {
         storage::atomic_json(
             &store.home().join("bridge-host-owner.json"),
@@ -1390,54 +1411,26 @@ mod tests {
             std::process::id().to_string().as_bytes(),
         )
         .unwrap();
-        if std::env::var_os("ALCUIN_PUBLIC_TUNNEL_EXIT").is_some() {
-            use std::io::Write;
-            let path = PathBuf::from(std::env::var_os("ALCUIN_PUBLIC_TUNNEL_MARKER").unwrap())
-                .with_extension("attempts");
-            let mut attempts = std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(path)
-                .unwrap();
-            writeln!(attempts, "{}", std::process::id()).unwrap();
-            std::process::exit(7);
-        }
-        std::thread::sleep(Duration::from_secs(30));
+        use std::io::Write;
+        let path = PathBuf::from(std::env::var_os("ALCUIN_PUBLIC_TUNNEL_MARKER").unwrap())
+            .with_extension("attempts");
+        let mut attempts = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+            .unwrap();
+        writeln!(attempts, "{}", std::process::id()).unwrap();
+        // An exiting attempt fails at once; any other runs until its tunnel stops it.
+        let exiting = std::env::var_os("ALCUIN_PUBLIC_TUNNEL_EXIT").is_some();
+        std::thread::sleep(Duration::from_secs(if exiting { 0 } else { 30 }));
+        std::process::exit(7);
     }
     #[test]
-    #[ignore = "subprocess-only startup tree fixture"]
-    fn startup_tree_fixture() {
-        use std::io::Read;
-        let mut gate = String::new();
-        std::io::stdin().read_to_string(&mut gate).unwrap();
-        assert_eq!(gate, "ready");
-        let mut child = std::process::Command::new(std::env::current_exe().unwrap());
-        child
-            .args([
-                "--exact",
-                "bridge_host::tests::tunnel_child_fixture",
-                "--ignored",
-                "--nocapture",
-            ])
-            .env_clear()
-            .envs(std::env::var_os("LLVM_PROFILE_FILE").map(|value| ("LLVM_PROFILE_FILE", value)))
-            .env(
-                "ALCUIN_PUBLIC_TUNNEL_MARKER",
-                std::env::var_os("ALCUIN_PUBLIC_TUNNEL_MARKER").unwrap(),
-            )
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        if let Some(root) = std::env::var_os("SystemRoot") {
-            child.env("SystemRoot", root);
-        }
-        let mut child = child.spawn().unwrap();
-        std::thread::sleep(Duration::from_secs(30));
-        let _ = child.wait();
-    }
-    #[test]
-    #[ignore = "subprocess-only SSH proxy fixture"]
+    #[ignore = "subprocess-only SSH proxy and startup tree fixture"]
     fn tunnel_proxy_fixture() {
+        use std::io::Read;
+        // A startup owner closes this gate once the process is its own; a tunnel's is empty.
+        std::io::stdin().read_to_end(&mut Vec::new()).unwrap();
         let marker = PathBuf::from(std::env::var_os("ALCUIN_PUBLIC_TUNNEL_MARKER").unwrap());
         std::fs::write(
             marker.with_extension("root"),
@@ -1454,19 +1447,16 @@ mod tests {
             ])
             .env_clear()
             .envs(std::env::var_os("LLVM_PROFILE_FILE").map(|value| ("LLVM_PROFILE_FILE", value)))
+            .envs(std::env::var_os("SystemRoot").map(|root| ("SystemRoot", root)))
             .env("ALCUIN_PUBLIC_TUNNEL_MARKER", &marker)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
-        if let Some(root) = std::env::var_os("SystemRoot") {
-            command.env("SystemRoot", root);
-        }
-        let mut child = command.spawn().unwrap();
-        if std::env::var_os("ALCUIN_PUBLIC_TUNNEL_NATURAL").is_some() {
-            std::thread::sleep(Duration::from_millis(500));
-            std::process::exit(7);
-        }
-        let _ = child.wait();
+        let _descendant = command.spawn().unwrap();
+        // A natural attempt exits whilst its descendant lives; any other runs until stopped.
+        let natural = std::env::var_os("ALCUIN_PUBLIC_TUNNEL_NATURAL").is_some();
+        std::thread::sleep(Duration::from_millis(if natural { 500 } else { 30_000 }));
+        std::process::exit(7);
     }
     #[tokio::test]
     async fn tunnel_proxy_descendants_exit_on_cancellation_and_before_restart() {
@@ -1480,9 +1470,7 @@ mod tests {
             if natural {
                 env.insert("ALCUIN_PUBLIC_TUNNEL_NATURAL".into(), "1".into());
             }
-            if let Ok(root) = std::env::var("SystemRoot") {
-                env.insert("SystemRoot".into(), root);
-            }
+            env.extend(std::env::var("SystemRoot").map(|root| ("SystemRoot".to_owned(), root)));
             let cancel = CancellationToken::new();
             let _cancel_on_failure = cancel.clone().drop_guard();
             let task = tokio::spawn(reverse_tunnel(
@@ -1540,9 +1528,7 @@ mod tests {
             ("ALCUIN_PUBLIC_TUNNEL_EXIT".into(), "1".into()),
             ("SSH_AUTH_SOCK".into(), "PUBLIC-exiting-agent".into()),
         ]));
-        if let Ok(root) = std::env::var("SystemRoot") {
-            env.insert("SystemRoot".into(), root);
-        }
+        env.extend(std::env::var("SystemRoot").map(|root| ("SystemRoot".to_owned(), root)));
         let cancel = CancellationToken::new();
         let _cancel_on_failure = cancel.clone().drop_guard();
         let task = tokio::spawn(reverse_tunnel(
@@ -1605,32 +1591,21 @@ mod tests {
         command
             .args([
                 "--exact",
-                "bridge_host::tests::startup_tree_fixture",
+                "bridge_host::tests::tunnel_proxy_fixture",
                 "--ignored",
                 "--nocapture",
             ])
             .env_clear()
             .envs(std::env::var_os("LLVM_PROFILE_FILE").map(|value| ("LLVM_PROFILE_FILE", value)))
+            .envs(std::env::var_os("SystemRoot").map(|root| ("SystemRoot", root)))
             .env("ALCUIN_PUBLIC_TUNNEL_MARKER", &marker)
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
-        if let Some(root) = std::env::var_os("SystemRoot") {
-            command.env("SystemRoot", root);
-        }
+        // Its own process group, as the background host's, without a pre-exec hook whose
+        // coverage counters the exec discards.
         #[cfg(unix)]
-        {
-            use std::os::unix::process::CommandExt;
-            unsafe {
-                command.pre_exec(|| {
-                    if libc::setsid() < 0 {
-                        Err(std::io::Error::last_os_error())
-                    } else {
-                        Ok(())
-                    }
-                });
-            }
-        }
+        std::os::unix::process::CommandExt::process_group(&mut command, 0);
         #[cfg(windows)]
         let job = startup_job::Job::new().unwrap();
         let mut owner = StartingHost {
@@ -1677,9 +1652,7 @@ mod tests {
             marker.to_string_lossy().into_owned(),
         )]);
         env.insert("SSH_AUTH_SOCK".into(), "PUBLIC-agent-socket".into());
-        if let Ok(root) = std::env::var("SystemRoot") {
-            env.insert("SystemRoot".into(), root);
-        }
+        env.extend(std::env::var("SystemRoot").map(|root| ("SystemRoot".to_owned(), root)));
         let cancel = CancellationToken::new();
         let task = tokio::spawn(reverse_tunnel(
             std::env::current_exe().unwrap(),
@@ -1696,11 +1669,12 @@ mod tests {
         let _cancel_on_drop = cancel.clone().drop_guard();
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
         let identity = loop {
-            if let Ok(pid) = std::fs::read_to_string(&marker) {
-                let pid = pid.parse().unwrap();
-                if let Some(identity) = crate::process::ProcessIdentity::read(pid).unwrap() {
-                    break identity;
-                }
+            if let Some(pid) = std::fs::read_to_string(&marker)
+                .ok()
+                .and_then(|text| text.parse().ok())
+                && let Some(identity) = crate::process::ProcessIdentity::read(pid).unwrap()
+            {
+                break identity;
             }
             assert!(
                 tokio::time::Instant::now() < deadline,

@@ -24,6 +24,15 @@ pub(crate) const GUARD: &str = include_str!("../browser-scripts/health-guard.js"
 #[cfg(test)]
 tokio::task_local! {
     static TEST_CHROME: std::cell::RefCell<Option<ChromeConnection>>;
+    static TEST_DETECTED: Option<PathBuf>;
+}
+/// The installed browser, unless a test scope stands in for detection.
+fn detect(environment: &Environment) -> Option<PathBuf> {
+    #[cfg(test)]
+    if let Ok(detected) = TEST_DETECTED.try_with(Clone::clone) {
+        return detected;
+    }
+    crate::browser_detect::chrome(environment)
 }
 fn capture(result: &mut Value, status: &str, reason: Option<&str>) {
     result["status"] = json!(status);
@@ -329,7 +338,8 @@ pub async fn inspect(
     let level = serde_json::to_value(
         ThinkingTime::parse(ThinkingTime::setting(&input["thinkingTime"])?.unwrap_or("pro"))
             .context("Unknown browser thinking time")?,
-    )?;
+    )
+    .expect("a unit variant serialises");
     let home = environment
         .get(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
         .context("Browser health has no user home")?;
@@ -373,7 +383,7 @@ pub async fn inspect(
                 .as_str()
                 .filter(|s| !policy::trim(s).is_empty())
                 .map(PathBuf::from)
-                .or_else(|| crate::browser_detect::chrome(environment))
+                .or_else(|| detect(environment))
             else {
                 capture(&mut result, "browser_missing", None);
                 return Ok(());
@@ -583,3 +593,6 @@ mod coverage_tests;
 #[cfg(test)]
 #[path = "browser_health_tests.rs"]
 mod tests;
+#[cfg(test)]
+#[path = "browser_health_w5a6_tests.rs"]
+mod w5a6_tests;
