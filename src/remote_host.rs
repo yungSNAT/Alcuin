@@ -197,6 +197,26 @@ impl RemoteHost {
             Duration::from_secs(60),
             Duration::from_secs(300),
             MAX_RUN_BODY_BYTES,
+            #[cfg(all(test, target_os = "linux"))]
+            None,
+        )
+        .await
+    }
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) async fn start_with_listener(
+        store: SessionStore,
+        options: HostOptions,
+        driver: RunDriver,
+        listener: TcpListener,
+    ) -> Result<Self> {
+        Self::start_with_timeouts(
+            store,
+            options,
+            driver,
+            Duration::from_secs(60),
+            Duration::from_secs(300),
+            MAX_RUN_BODY_BYTES,
+            Some(listener),
         )
         .await
     }
@@ -207,6 +227,7 @@ impl RemoteHost {
         header_timeout: Duration,
         receive_timeout: Duration,
         max_run_body: usize,
+        #[cfg(all(test, target_os = "linux"))] listener: Option<TcpListener>,
     ) -> Result<Self> {
         ensure!(
             options.max_concurrent_runs.is_some() || options.max_queued_runs.is_none(),
@@ -234,6 +255,12 @@ impl RemoteHost {
                 0
             },
         )?;
+        #[cfg(all(test, target_os = "linux"))]
+        let listener = match listener {
+            Some(listener) => listener,
+            None => TcpListener::bind(options.address).await?,
+        };
+        #[cfg(not(all(test, target_os = "linux")))]
         let listener = TcpListener::bind(options.address).await?;
         let address = listener.local_addr()?;
         let stop = CancellationToken::new();
@@ -1059,6 +1086,8 @@ mod tests {
             header_timeout,
             receive_timeout,
             max_run_body,
+            #[cfg(all(test, target_os = "linux"))]
+            None,
         )
         .await
         .unwrap();

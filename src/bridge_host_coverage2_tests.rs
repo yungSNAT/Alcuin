@@ -24,19 +24,27 @@ fn identity_line(identity: &ProcessIdentity) -> Vec<u8> {
 #[ignore = "requires piped stdin and a temporary working directory"]
 async fn startup_gate_fixture_records_host_error() {
     let home = std::env::current_dir().unwrap();
-    let options = read_json(&home.join(OPTIONS_FILE));
+    let mut options = read_json(&home.join(OPTIONS_FILE));
+    let listener = if options["bind"].is_null() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        options["bind"] = json!(listener.local_addr().unwrap().to_string());
+        Some(listener)
+    } else {
+        None
+    };
     let env = Environment::from_iter([
         ("HOME".into(), home.to_str().unwrap().into()),
         ("ORACLE_BRIDGE_START_GATE".into(), "1".into()),
     ]);
     // Keep the host's first printed line separate from the test harness prefix.
     println!();
-    let error = run(
+    let error = run_with_listener(
         &options,
         SessionStore::new(home.clone()),
         home.clone(),
         env,
         &CancellationToken::new(),
+        listener,
     )
     .await
     .unwrap_err();
@@ -255,18 +263,6 @@ async fn gated_startup_does_not_publish_readiness_without_an_owner_and_commit() 
     }
 }
 
-/// A loopback address isolated from `127.0.0.1` ephemeral allocations and distinct per call.
-fn isolated_loopback_bind() -> String {
-    static NEXT: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(1);
-    let pid = std::process::id();
-    let oct2 = ((pid >> 8) & 0xfe) as u8 | 1;
-    let oct3 = (pid & 0xff) as u8;
-    let seq = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let oct4 = ((seq & 0xfe) as u8) | 1;
-    let port = 20_000 + (seq % 10_000);
-    format!("127.{oct2}.{oct3}.{oct4}:{port}")
-}
-
 #[tokio::test]
 async fn a_committed_handoff_whose_browser_bootstrap_fails_shuts_the_host_down() {
     let deadline = Instant::now() + Duration::from_secs(10);
@@ -277,7 +273,6 @@ async fn a_committed_handoff_whose_browser_bootstrap_fails_shuts_the_host_down()
         .await
         .unwrap();
     let options = json!({
-        "bind": isolated_loopback_bind(),
         "respawn": true,
         "token": PUBLIC_TOKEN,
         "write-connection": CONNECTION_FILE
@@ -321,7 +316,8 @@ async fn a_tunnel_that_cannot_start_stops_the_foreground_host() {
         ("HOME".into(), home.path().to_string_lossy().into_owned()),
         ("PATH".into(), bin.to_string_lossy().into_owned()),
     ]);
-    let bind = isolated_loopback_bind();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let bind = listener.local_addr().unwrap().to_string();
     let options = json!({
         "bind": bind,
         "ssh": "PUBLIC-user@PUBLIC-host",
@@ -330,12 +326,13 @@ async fn a_tunnel_that_cannot_start_stops_the_foreground_host() {
     });
     let error = tokio::time::timeout(
         Duration::from_secs(10),
-        run(
+        run_with_listener(
             &options,
             SessionStore::new(home.path()),
             home.path().into(),
             env,
             &CancellationToken::new(),
+            Some(listener),
         ),
     )
     .await

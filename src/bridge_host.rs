@@ -736,6 +736,25 @@ pub async fn run(
     env: Environment,
     cancel: &CancellationToken,
 ) -> Result<()> {
+    run_with_listener(
+        options,
+        store,
+        cwd,
+        env,
+        cancel,
+        #[cfg(all(test, target_os = "linux"))]
+        None,
+    )
+    .await
+}
+async fn run_with_listener(
+    options: &Value,
+    store: SessionStore,
+    cwd: PathBuf,
+    env: Environment,
+    cancel: &CancellationToken,
+    #[cfg(all(test, target_os = "linux"))] listener: Option<tokio::net::TcpListener>,
+) -> Result<()> {
     ensure!(
         !cancel.is_cancelled(),
         "Bridge host cancelled before startup"
@@ -872,18 +891,22 @@ pub async fn run(
     let shutdown = startup_gate
         .is_none()
         .then(crate::remote_service::shutdown_signal);
-    let host = RemoteHost::start(
-        store.clone(),
-        HostOptions {
-            address,
-            token,
-            max_concurrent_runs: None,
-            max_queued_runs: None,
-            max_browser_tabs: crate::browser_profile::MAX_TABS,
-        },
-        driver,
-    )
-    .await?;
+    let host_options = HostOptions {
+        address,
+        token,
+        max_concurrent_runs: None,
+        max_queued_runs: None,
+        max_browser_tabs: crate::browser_profile::MAX_TABS,
+    };
+    #[cfg(all(test, target_os = "linux"))]
+    let host = match listener {
+        Some(listener) => {
+            RemoteHost::start_with_listener(store.clone(), host_options, driver, listener).await?
+        }
+        None => RemoteHost::start(store.clone(), host_options, driver).await?,
+    };
+    #[cfg(not(all(test, target_os = "linux")))]
+    let host = RemoteHost::start(store.clone(), host_options, driver).await?;
     let owner = (|| {
         storage::atomic_json(
             &store.home().join("bridge-host-owner.json"),
