@@ -1094,40 +1094,40 @@ return (async () => {
     const token = cfg.token ?? null;
     const record = token ? window.__oraclePickerInspections?.get(token) : null;
     const active = () => !token || record?.active === true;
-    const cleanupClick = target => {
-      if (!record?.finalising) return click(target);
-      const oracleSubmissionIsActive = () => {
-        try {
+    const canDispatchCleanup = () => {
+      if (!record?.finalising) return active() && (typeof oracleSubmissionIsActive !== 'function' || oracleSubmissionIsActive());
+      try {
 
     /* ownership-prelude.js */
 
-          const claim = readOracleTargetClaim();
-          const gate = claim?.inspection;
-          return gate?.token === token && gate.rendererId === window.__oracleOwnershipRendererId &&
-            gate.parentReservationId === (record.parent?.reservationId ?? null) && gate.state === 'finalising' &&
-            (record.parent ? matchesOracleSubmission(claim, record.parent) &&
-              ['active', 'releasing', 'quarantined'].includes(claim.submission.state) : !claim.submission);
-        } catch { return false; }
-      };
-      function dispatchOwnedCleanup(target, validate = () => true){
-    if(typeof oracleSubmissionIsActive === 'function' && !oracleSubmissionIsActive()) return false;
-    if(!target || !(target instanceof EventTarget)) return false;
-    const types = ['pointerdown','mousedown','pointerup','mouseup','click'];
-    for (const type of types) {
-      if(typeof oracleSubmissionIsActive === 'function' && !oracleSubmissionIsActive()) return false;
-      if(!validate()) return false;
-      const common = { bubbles: true, cancelable: true, view: window };
-      let event;
-      if (type.startsWith('pointer') && 'PointerEvent' in window) {
-        event = new PointerEvent(type, { ...common, pointerId: 1, pointerType: 'mouse' });
-      } else {
-        event = new MouseEvent(type, common);
+        const claim = readOracleTargetClaim();
+        const gate = claim?.inspection;
+        return gate?.token === token && gate.rendererId === window.__oracleOwnershipRendererId &&
+          gate.parentReservationId === (record.parent?.reservationId ?? null) && gate.state === 'finalising' &&
+          (record.parent ? matchesOracleSubmission(claim, record.parent) &&
+            ['active', 'releasing', 'quarantined'].includes(claim.submission.state) : !claim.submission);
+      } catch { return false; }
+    };
+    const cleanupClick = target => {
+      if (!record?.finalising) return click(target);
+      if (!canDispatchCleanup() || !target || !(target instanceof EventTarget)) return false;
+      const types = ['pointerdown','mousedown','pointerup','mouseup','click'];
+      for (const type of types) {
+        if (!canDispatchCleanup()) return false;
+        const common = { bubbles: true, cancelable: true, view: window };
+        const event = type.startsWith('pointer') && 'PointerEvent' in window
+          ? new PointerEvent(type, { ...common, pointerId: 1, pointerType: 'mouse' })
+          : new MouseEvent(type, common);
+        target.dispatchEvent(event);
       }
-      target.dispatchEvent(event);
-    }
-    return true;
-  }
-      return dispatchOwnedCleanup(target);
+      return true;
+    };
+    const cleanupEscape = target => {
+      if (!canDispatchCleanup() || !target || !(target instanceof EventTarget)) return false;
+      target.dispatchEvent(new KeyboardEvent('keydown', {
+        key: 'Escape', code: 'Escape', keyCode: 27, bubbles: true, cancelable: true, view: window,
+      }));
+      return true;
     };
     const timers = new Map();
     const sleep = (ms, finalising = false) => {
@@ -1151,6 +1151,7 @@ return (async () => {
     const before = new Set(candidates().filter(visible));
     const controlledNodes = controls => controls ? Array.from(document.querySelectorAll('[id]'))
       .filter(node => node.id === controls && visible(node)) : [];
+    const topLevel = nodes => nodes.filter(node => !nodes.some(other => other !== node && other.contains?.(node)));
     const opened = [];
     let rootNode = null;
     let rootId = null;
@@ -1172,8 +1173,10 @@ return (async () => {
     let rootClickedAt = 0;
     let openedControls = null;
     let rootClosing = false;
+    let rootEscaped = false;
     let ambiguous = !ownerKey;
     let rootAmbiguous = !ownerKey;
+    const nothingOpened = () => !rootClicked && !rootNode && opened.length === 0;
     const currentTrigger = () => {
       const current = resolveTrigger();
       if (!current || current !== trigger || (current.id || null) !== initialId) return null;
@@ -1184,6 +1187,7 @@ return (async () => {
       }
       if (initialControls || !rootClicked || !initialId || current !== trigger || !controls) return null;
       const linked = controlledNodes(controls);
+      if (linked.length === 0 && !rootNode && !openedControls) return current;
       if (linked.length !== 1 || linked[0].getAttribute('aria-labelledby') !== initialId || before.has(linked[0]) ||
           (rootNode && linked[0] !== rootNode) || (openedControls && controls !== openedControls)) return null;
       openedControls = controls;
@@ -1199,9 +1203,9 @@ return (async () => {
         rootAmbiguous = ambiguous = true;
         return null;
       }
-      const linked = menus.filter(menu =>
+      const linked = topLevel(menus.filter(menu =>
         (initialControls && menu.id === initialControls) ||
-        (initialId && menu.getAttribute('aria-labelledby') === initialId));
+        (initialId && menu.getAttribute('aria-labelledby') === initialId)));
       if (linked.length > 1 || linked.some(menu =>
         (initialControls && menu.id !== initialControls) ||
         (menu.getAttribute('aria-labelledby') && menu.getAttribute('aria-labelledby') !== initialId))) {
@@ -1220,8 +1224,8 @@ return (async () => {
         return menus.includes(rootNode) ? bindRoot(rootNode) : null;
       }
       if (!rootClicked) return null;
-      const fresh = menus.filter(menu => !before.has(menu) &&
-        (!menu.getAttribute('aria-labelledby') || menu.getAttribute('aria-labelledby') === initialId));
+      const fresh = topLevel(menus.filter(menu => !before.has(menu) &&
+        (!menu.getAttribute('aria-labelledby') || menu.getAttribute('aria-labelledby') === initialId)));
       if (fresh.length > 1) rootAmbiguous = ambiguous = true;
       if (fresh.length !== 1) return null;
       if (rootNode && fresh[0] !== rootNode) {
@@ -1371,19 +1375,19 @@ return (async () => {
             !(currentControls === initialControls || !currentControls && !visible(rootNode) && current?.getAttribute('aria-expanded') === 'false'))) {
         rootAmbiguous = ambiguous = true;
       }
-      if (controlledNodes(controls).some(node => node !== rootNode) || menus.some(menu => menu !== rootNode &&
+      if (controlledNodes(controls).some(node => node !== rootNode) || menus.some(menu => menu !== rootNode && !rootNode.contains?.(menu) &&
           ((controls && menu.id === controls) || (initialId && menu.getAttribute('aria-labelledby') === initialId))))
         rootAmbiguous = ambiguous = true;
       return !rootAmbiguous && (rootNode.isConnected === false || !visible(rootNode));
     };
     const observeAdditionalCleanup = async (finalising, until) => {
       const allowed = () => !token || (finalising ? record?.finalising === true : active());
-      if (!allowed() || ambiguous) return false;
+      if (!allowed() || (ambiguous && !nothingOpened())) return false;
       if (additionalCleanupComplete() === true) return true;
       const deadline = until ?? performance.now() + 2000;
-      while (allowed() && !ambiguous && performance.now() < deadline) {
+      while (allowed() && (!ambiguous || nothingOpened()) && performance.now() < deadline) {
         await sleep(25, finalising);
-        if (!allowed() || ambiguous || performance.now() >= deadline) return false;
+        if (!allowed() || (ambiguous && !nothingOpened()) || performance.now() >= deadline) return false;
         if (additionalCleanupComplete() === true) return true;
       }
       return false;
@@ -1392,8 +1396,8 @@ return (async () => {
       let complete = true;
       const until = performance.now() + 2000;
       const allowed = () => (!token || (finalising ? record?.finalising === true : active())) && performance.now() < until;
-      const waitClosed = async test => {
-        while (allowed() && !ambiguous && !test()) await sleep(25, finalising); // NOSONAR: bounded; allowed() checks the deadline and each pass awaits sleep()
+      const waitClosed = async (test, limit = until) => {
+        while (allowed() && performance.now() < limit && !ambiguous && !test()) await sleep(25, finalising); // NOSONAR: bounded; allowed() checks the deadline and each pass awaits sleep()
         return allowed() && !ambiguous && test();
       };
       for (const entry of opened.slice().reverse()) {
@@ -1463,11 +1467,16 @@ return (async () => {
             rootClosing = true;
             cleanupClick(current);
           }
-          if (await waitClosed(rootGone)) rootClosed = true;
-          else complete = false;
+          if (await waitClosed(rootGone, Math.min(until, performance.now() + 750))) rootClosed = true;
+          else if (!rootEscaped && !ambiguous && allowed() && !rootGone() && root() === rootNode && !ambiguous) {
+            rootEscaped = true;
+            cleanupEscape(rootNode);
+            if (await waitClosed(rootGone)) rootClosed = true;
+            else complete = false;
+          } else complete = false;
         } else rootClosed = true;
       }
-      const structuralComplete = complete && !ambiguous;
+      const structuralComplete = complete && (!ambiguous || nothingOpened());
       cleaned = structuralComplete && (!rootClicked || rootClosed) && opened.every(entry => entry.closed);
       return structuralComplete && await observeAdditionalCleanup(finalising, until);
     };

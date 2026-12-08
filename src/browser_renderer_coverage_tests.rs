@@ -288,6 +288,39 @@ async fn unacknowledged_picker_cleanup_names_the_picker_and_refuses_reuse() {
 }
 
 #[tokio::test]
+async fn root_ambiguous_cleanup_failure_still_quarantines_and_marks_not_sent() {
+    let cancel = CancellationToken::new();
+    let mut owner = scripted(
+        RendererProvider::Chatgpt,
+        DispatchState::NotStarted,
+        |kind, cfg| match kind {
+            Kind::Model => Some(Reply::value(json!({"status": "selection-invalid"}))),
+            Kind::Finish => Some(Reply::value(json!({
+                "token": cfg["token"],
+                "parentReservationId": cfg["owner"]["reservationId"],
+                "rendererId": cfg["rendererId"],
+                "acknowledged": true,
+                "cleanupComplete": false,
+                "cleanupState": "root-ambiguous"
+            }))),
+            _ => None,
+        },
+    )
+    .await;
+    let error = owner
+        .inspect_current_model(SHORT, &cancel)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        format!("{error:#}"),
+        "Picker cleanup is unconfirmed (model picker, still open: root-ambiguous); refusing target reuse"
+    );
+    assert!(error.downcast_ref::<crate::cdp::NotSent>().is_some());
+    assert_eq!(owner.state(), DispatchState::Quarantined);
+    assert!(owner.unconfirmed_work);
+}
+
+#[tokio::test]
 async fn model_picker_outcomes_name_the_unverified_selection() {
     let cancel = CancellationToken::new();
     for (outcome, health_fails, reason) in [
