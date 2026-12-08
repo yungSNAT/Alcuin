@@ -43,111 +43,12 @@ fn capture(result: &mut Value, status: &str, reason: Option<&str>) {
         result.as_object_mut().unwrap().remove("reason");
     }
 }
-fn nonempty(value: &Value) -> Value {
-    value
-        .as_str()
-        .filter(|s| !s.is_empty())
-        .map_or(Value::Null, |s| json!(s))
-}
-fn model(value: &Value) -> Value {
-    let label = value["label"]
-        .as_str()
-        .map(policy::trim)
-        .filter(|s| !s.is_empty())
-        .map_or(Value::Null, |s| json!(s));
-    let owner = nonempty(&value["ownerKey"]);
-    let count = value["checkedCount"].as_f64().unwrap_or(0.0);
-    let status = if matches!(value["status"].as_str(), Some("pending" | "button-missing")) {
-        "pending"
-    } else if value["status"] == "already-selected"
-        && !label.is_null()
-        && !owner.is_null()
-        && count == 1.0
-    {
-        "observed"
-    } else {
-        "ambiguous"
-    };
-    json!({"status":status,"label":label,"ownerKey":owner,"checkedCount":count})
-}
-fn version(value: &Value) -> Value {
-    value
-        .as_str()
-        .filter(|s| {
-            s.split_once('.').is_some_and(|(left, right)| {
-                !left.is_empty()
-                    && !right.is_empty()
-                    && left.bytes().all(|b| b.is_ascii_digit())
-                    && right.bytes().all(|b| b.is_ascii_digit())
-            })
-        })
-        .map_or(Value::Null, |s| json!(s))
-}
-fn effort(value: &Value) -> Value {
-    let mut status = value["status"]
-        .as_str()
-        .filter(|status| {
-            matches!(
-                *status,
-                "ready"
-                    | "pending"
-                    | "capability_unavailable"
-                    | "selection_unknown"
-                    | "controls_broken"
-            )
-        })
-        .unwrap_or("selection_unknown");
-    let selected = value["selectedLevel"]
-        .as_str()
-        .filter(|s| {
-            matches!(
-                *s,
-                "light" | "standard" | "extended" | "extra-high" | "pro" | "heavy"
-            )
-        })
-        .map_or(Value::Null, |s| json!(s));
-    let owner = nonempty(&value["ownerKey"]);
-    let capability = nonempty(&value["capabilityKey"]);
-    let basis = value["basis"].as_str().map_or(Value::Null, |s| json!(s));
-    if status == "ready"
-        && (owner.is_null()
-            || selected.is_null()
-            || !match basis.as_str() {
-                Some("slider-label-and-index") => true,
-                // Only the direct Power slider proves Pro.
-                Some("checked-tier-row") => selected != "pro",
-                _ => false,
-            })
-        || status == "capability_unavailable"
-            && (owner.is_null()
-                || capability.is_null()
-                || !matches!(
-                    basis.as_str(),
-                    Some("slider-range" | "disabled-slider" | "disabled-tier-row")
-                ))
-    {
-        status = "selection_unknown";
-    }
-    let variant = version(&value["variantCanonicalVersion"]);
-    let kind = if !variant.is_null() {
-        value["observedModelKind"]
-            .as_str()
-            .filter(|s| matches!(*s, "thinking" | "instant"))
-            .map_or(Value::Null, |s| json!(s))
-    } else {
-        Value::Null
-    };
-    json!({"status":status,"selectedLevel":selected,"ownerKey":owner,"canonicalVersion":version(&value["canonicalVersion"]),"variantCanonicalVersion":variant,"observedModelKind":kind,"basis":basis,"capabilityKey":capability})
-}
-/// GPT-6's top Power step also checks the Pro model radio, so Pro counts only for level pro.
-fn latest(value: &Value, level: &str) -> bool {
-    value["status"] == "observed"
-        && match value["label"].as_str() {
-            Some("GPT-6" | "Latest" | "最新" | "최신") => true,
-            Some("Pro") => level == "pro",
-            _ => false,
-        }
-}
+#[path = "browser_health_remote.rs"]
+mod remote;
+pub use remote::format;
+#[cfg(test)]
+use remote::version;
+use remote::{RemoteChromeUnreachable, effort, latest, model};
 pub(crate) fn tab_limit(value: &Value) -> usize {
     let number = match value {
         Value::String(s) => {
@@ -379,15 +280,6 @@ pub async fn inspect(
             heartbeat = Some(acquired.heartbeat());
             lease = Some(acquired.clone());
             phase = "browser";
-            let Some(executable) = input["chromePath"]
-                .as_str()
-                .filter(|s| !policy::trim(s).is_empty())
-                .map(PathBuf::from)
-                .or_else(|| detect(environment))
-            else {
-                capture(&mut result, "browser_missing", None);
-                return Ok(());
-            };
             #[cfg(test)]
             let injected = TEST_CHROME
                 .try_with(|chrome| chrome.borrow_mut().take())
@@ -395,9 +287,28 @@ pub async fn inspect(
                 .flatten();
             #[cfg(not(test))]
             let injected: Option<ChromeConnection> = None;
+            let is_remote = input["remoteChrome"].is_object();
             let (chrome, verified) = match injected {
                 Some(chrome) => (chrome, true),
+                None if is_remote => {
+                    remote::connect_remote(
+                        input,
+                        input["remoteChrome"].as_object().unwrap(),
+                        timeout.saturating_sub(started.elapsed()),
+                        cancel,
+                    )
+                    .await?
+                }
                 None => {
+                    let Some(executable) = input["chromePath"]
+                        .as_str()
+                        .filter(|s| !policy::trim(s).is_empty())
+                        .map(PathBuf::from)
+                        .or_else(|| detect(environment))
+                    else {
+                        capture(&mut result, "browser_missing", None);
+                        return Ok(());
+                    };
                     let mut chrome = ChromeConnection::launch_health(
                         profile.clone(),
                         ChromeLaunch {
@@ -419,21 +330,20 @@ pub async fn inspect(
                     )
                     .await?;
                     chrome.detach_kept_process()?;
-                    (chrome, false)
+                    let verified = chrome
+                        .verify_health_identity(
+                            input["chromePath"]
+                                .as_str()
+                                .filter(|s| !policy::trim(s).is_empty())
+                                .map(|_| executable.as_path()),
+                            timeout.saturating_sub(started.elapsed()),
+                            cancel,
+                        )
+                        .await?;
+                    (chrome, verified)
                 }
             };
-            if !verified
-                && !chrome
-                    .verify_health_identity(
-                        input["chromePath"]
-                            .as_str()
-                            .filter(|s| !policy::trim(s).is_empty())
-                            .map(|_| executable.as_path()),
-                        timeout.saturating_sub(started.elapsed()),
-                        cancel,
-                    )
-                    .await?
-            {
+            if !verified {
                 connection = Some(chrome);
                 capture(
                     &mut result,
@@ -448,11 +358,13 @@ pub async fn inspect(
                 TargetAcquisition::for_browser(&oracle_home, &endpoint.host, endpoint.port);
             connection = Some(chrome);
             result["observations"]["browserConnected"] = json!(true);
-            let bringup_lock = profile.path().join("oracle-browser-bringup.lock");
-            bringup = Some(DirectoryLock::acquire_until(
-                &bringup_lock,
-                started + timeout,
-            )?);
+            if !is_remote {
+                let bringup_lock = profile.path().join("oracle-browser-bringup.lock");
+                bringup = Some(DirectoryLock::acquire_until(
+                    &bringup_lock,
+                    started + timeout,
+                )?);
+            }
             let owned = acquisition
                 .acquire(
                     browser,
@@ -495,6 +407,12 @@ pub async fn inspect(
                     })
                 {
                     Some("browser_identity_unverified")
+                } else if phase == "browser"
+                    && error
+                        .chain()
+                        .any(|cause| cause.downcast_ref::<RemoteChromeUnreachable>().is_some())
+                {
+                    Some("remote_chrome_unreachable")
                 } else {
                     None
                 },
@@ -544,52 +462,12 @@ pub async fn inspect(
     ensure!(!external_cancel.is_cancelled(), "Browser health cancelled");
     Ok(result)
 }
-pub fn format(result: &Value) -> String {
-    let status = result["status"].as_str().unwrap_or("controls_broken");
-    let reason = result["reason"].as_str();
-    let summary = format!(
-        "Browser health: {status}{}. Advisory snapshot; cleanup {}.",
-        reason.map_or(String::new(), |s| format!(" ({s})")),
-        if result["cleanupComplete"] == true {
-            "confirmed"
-        } else {
-            "unconfirmed"
-        }
-    );
-    let recovery = match (reason, status) {
-        (Some("challenge_detected"), _) => {
-            "A security challenge was detected while checking access. Inspect the dedicated browser profile, complete any visible verification manually, then rerun browser-health."
-        }
-        (Some("admission_deadline_exceeded"), _) => {
-            "Health did not obtain browser admission before its deadline. Allow active work or cleanup to finish and retry. If this persists, inspect profile admission; contention is unconfirmed."
-        }
-        (Some("browser_identity_unverified"), _) => {
-            "Browser identity or profile ownership could not be verified. Allow active work and cleanup to finish, then inspect the dedicated profile manually. Restart that profile only when safe, or use a new dedicated profile with manual sign-in. Rerun browser-health."
-        }
-        (_, "sign_in_required") => {
-            "Sign in manually in the dedicated browser profile, then rerun browser-health."
-        }
-        (_, "browser_missing") => {
-            "Set --browser-chrome-path to an installed supported Chromium browser, then rerun browser-health."
-        }
-        (_, "throttled") => {
-            "Allow the account limit to clear before retrying, and reduce concurrent consultations."
-        }
-        (_, "controls_broken") => {
-            "Health could not verify the browser state. Inspect the local browser setup before retrying."
-        }
-        _ => "",
-    };
-    if recovery.is_empty() {
-        summary
-    } else {
-        format!("{summary}\n{recovery}")
-    }
-}
-
 #[cfg(test)]
 #[path = "browser_health_coverage_tests.rs"]
 mod coverage_tests;
+#[cfg(test)]
+#[path = "browser_health_remote_tests.rs"]
+mod remote_tests;
 #[cfg(test)]
 #[path = "browser_health_tests.rs"]
 mod tests;
