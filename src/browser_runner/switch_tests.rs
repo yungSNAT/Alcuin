@@ -4,7 +4,10 @@ use crate::browser_attempt::TEST_FAIL_AFTER_PARENT_RESERVATION;
 
 /// What a ChatGPT attempt leaves once its dispatch is uncertain and its bounded read-only
 /// recovery of the original target has expired: the only failure that may switch.
-fn chatgpt_expired(store: &SessionStore, id: &str) -> Result<Value> {
+pub(super) fn chatgpt_expired(store: &SessionStore, id: &str) -> Result<Value> {
+    let reservation_id = request(store, id)
+        .map(|req| req.reservation_id)
+        .unwrap_or_else(|_| "PUBLIC".to_owned());
     store.update(id, |meta| {
         let runtime = merge_object(
             &meta["browser"]["runtime"],
@@ -12,7 +15,7 @@ fn chatgpt_expired(store: &SessionStore, id: &str) -> Result<Value> {
                 "state":"expired","readOnly":true,"targetId":"PUBLIC-chatgpt-target"}}),
         );
         Ok(Some(
-            json!({"dispatch":{"state":"uncertain","reservationId":"PUBLIC"},
+            json!({"dispatch":{"state":"uncertain","reservationId":reservation_id},
             "browser":merge_object(&meta["browser"],&json!({"runtime":runtime}))}),
         ))
     })?;
@@ -44,22 +47,16 @@ struct Run {
     /// Scripts left unrun: an extra attempt never started.
     left: usize,
 }
-async fn run_consultation(
+pub(super) async fn run_in_home(
+    home: &Path,
     input: Value,
     scripts: Vec<ScriptedAttempt>,
     capture: Option<CaptureHook>,
-) -> (
-    tempfile::TempDir,
-    SessionStore,
-    String,
-    Result<Value>,
-    usize,
-) {
-    let home = tempfile::tempdir().unwrap();
-    let store = SessionStore::new(home.path().join(".oracle"));
-    let environment = super::alternate_support_tests::fixture_env(home.path(), &store);
-    let mut request =
-        json!({"prompt":"PUBLIC provider choice","engine":"browser","model":"gpt-6-pro"});
+) -> (SessionStore, String, Result<Value>, usize) {
+    TEST_SCRIPTED_ATTEMPTS.with_borrow(|q| assert!(q.is_empty(), "stale scripted attempts"));
+    let store = SessionStore::new(home.join(".oracle"));
+    let environment = super::alternate_support_tests::fixture_env(home, &store);
+    let mut request = json!({"prompt":"PUBLIC provider choice","engine":"browser","model":"gpt-6-pro","notify":false});
     for (key, value) in input.as_object().unwrap() {
         request[key] = value.clone();
     }
@@ -67,10 +64,10 @@ async fn run_consultation(
         &request,
         &json!({"browser":{"cookieSync":false,"manualLogin":true}}),
         &environment,
-        home.path(),
+        home,
     )
     .unwrap();
-    let id = prepare(&store, &resolved, home.path()).unwrap()["id"]
+    let id = prepare(&store, &resolved, home).unwrap()["id"]
         .as_str()
         .unwrap()
         .to_owned();
@@ -88,6 +85,21 @@ async fn run_consultation(
     )
     .await;
     let left = TEST_SCRIPTED_ATTEMPTS.with_borrow_mut(|queue| queue.drain(..).count());
+    (store, id, outcome, left)
+}
+async fn run_consultation(
+    input: Value,
+    scripts: Vec<ScriptedAttempt>,
+    capture: Option<CaptureHook>,
+) -> (
+    tempfile::TempDir,
+    SessionStore,
+    String,
+    Result<Value>,
+    usize,
+) {
+    let home = tempfile::tempdir().unwrap();
+    let (store, id, outcome, left) = run_in_home(home.path(), input, scripts, capture).await;
     (home, store, id, outcome, left)
 }
 async fn consult(input: Value, scripts: Vec<ScriptedAttempt>, capture: Option<CaptureHook>) -> Run {
@@ -339,19 +351,28 @@ async fn a_fresh_tab_retry_that_returns_is_adopted_rather_than_reported_failed()
     assert_eq!(run.store.require(&run.id).unwrap()["status"], "error");
 }
 
-fn captured_alternate(provider: &'static str, answer: &'static str) -> ScriptedAttempt {
+pub(super) fn alloc_target(
+    store: &SessionStore,
+    id: &str,
+    target_id: &str,
+) -> Result<(BrowserRequest, ProcessIdentity, String, Value)> {
+    let req = request(store, id)?;
+    let identity = ProcessIdentity::current()?;
+    let journal = TargetJournal::open(store)?;
+    let claim_id = Uuid::new_v4().to_string();
+    let creator = journal.record_creation(
+        &crate::browser_disposition::TargetCreation::allocated(target_id),
+        &json!({"host":"127.0.0.1","port":9222,"targetId":target_id,"claimId":claim_id}),
+        &identity,
+        Some(id),
+        None,
+    )?;
+    Ok((req, identity, claim_id, creator))
+}
+
+pub(super) fn captured_alternate(provider: &'static str, answer: &'static str) -> ScriptedAttempt {
     Box::new(move |store: &SessionStore, id: &str| {
-        let req = request(store, id)?;
-        let identity = ProcessIdentity::current()?;
-        let journal = TargetJournal::open(store)?;
-        let claim_id = Uuid::new_v4().to_string();
-        let creator = journal.record_creation(
-            &crate::browser_disposition::TargetCreation::allocated("TARGET-SWITCH"),
-            &json!({"host":"127.0.0.1","port":9222,"targetId":"TARGET-SWITCH","claimId":claim_id}),
-            &identity,
-            Some(id),
-            None,
-        )?;
+        let (req, identity, claim_id, creator) = alloc_target(store, id, "TARGET-SWITCH")?;
         let capture = artifacts::capture(
             store,
             id,
