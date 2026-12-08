@@ -257,6 +257,39 @@ fn browser_health_forwards_configured_remote_chrome_from_config() {
     assert_eq!(parsed["reason"], "remote_chrome_unreachable");
     assert_eq!(parsed["observations"]["browserConnected"], false);
     assert_eq!(parsed["cleanupComplete"], true);
+
+    // String `remoteChrome` without `remoteChromeBrowserWSEndpoint`.
+    std::fs::write(
+        home.path().join("config.json"),
+        serde_json::to_vec(&json!({
+            "browser": {"remoteChrome": format!("127.0.0.1:{port}")}
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let string_output = cli(home.path(), &["browser-health", "--json"]);
+    assert_eq!(
+        string_output.status.code(),
+        Some(1),
+        "{}",
+        stderr(&string_output)
+    );
+    let string_parsed: serde_json::Value = serde_json::from_str(&stdout(&string_output)).unwrap();
+    assert_eq!(string_parsed["reason"], "remote_chrome_unreachable");
+
+    // Explicit `remoteChrome: null` takes the non-object branch cleanly.
+    std::fs::write(
+        home.path().join("config.json"),
+        serde_json::to_vec(&json!({
+            "browser": {"remoteChrome": null, "thinkingTime": "PUBLIC-unknown"}
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    refused(
+        &cli(home.path(), &["browser-health", "--json"]),
+        "Unknown browser thinking time",
+    );
 }
 
 #[cfg(not(windows))]

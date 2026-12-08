@@ -380,11 +380,8 @@ pub async fn inspect(
             connection = Some(chrome);
             result["observations"]["browserConnected"] = json!(true);
             if !is_remote {
-                let bringup_lock = profile.path().join("oracle-browser-bringup.lock");
-                bringup = Some(DirectoryLock::acquire_until(
-                    &bringup_lock,
-                    started + timeout,
-                )?);
+                let lock = profile.path().join("oracle-browser-bringup.lock");
+                bringup = Some(DirectoryLock::acquire_until(&lock, started + timeout)?);
             }
             let owned = acquisition
                 .acquire(
