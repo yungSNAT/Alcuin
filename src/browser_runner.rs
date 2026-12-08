@@ -36,6 +36,8 @@ mod gemini;
 pub(crate) mod gemini_recover_tests;
 mod grok;
 #[cfg(test)]
+mod spaced_home_dispatch_tests;
+#[cfg(test)]
 mod switch_tests;
 #[cfg(test)]
 pub(crate) use gemini::tests::native_cases as native_gemini_runner_cases;
