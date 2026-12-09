@@ -230,3 +230,7 @@ pub(super) async fn capture_recovered_answer(
         capture_image_summary(store, id, witness, outcome, &capture, cancel)
     }
 }
+
+#[cfg(test)]
+#[path = "recovery_capture_cov_tests.rs"]
+mod cov_tests;

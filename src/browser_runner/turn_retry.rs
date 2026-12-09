@@ -171,3 +171,7 @@ mod tests {
         ));
     }
 }
+
+#[cfg(test)]
+#[path = "turn_retry_cov_tests.rs"]
+mod cov_tests;

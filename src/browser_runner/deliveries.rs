@@ -610,3 +610,7 @@ fn download_click_expression() -> String {
 #[cfg(test)]
 #[path = "deliveries_coverage_tests.rs"]
 mod coverage_tests;
+
+#[cfg(test)]
+#[path = "deliveries_cov_tests.rs"]
+mod cov_tests;
