@@ -511,3 +511,10 @@ pub(super) async fn recover(
         .release_clean(left(deadline)?.min(limits.command))
         .await
 }
+
+#[cfg(test)]
+#[path = "grok_deliver_cov_tests.rs"]
+mod deliver_cov_tests;
+#[cfg(test)]
+#[path = "grok_recover_cov_tests.rs"]
+mod recover_cov_tests;

@@ -45,6 +45,8 @@ pub(crate) use gemini::tests::native_cases as native_gemini_runner_cases;
 pub(crate) use grok::tests::native_cases as native_grok_runner_cases;
 mod deliveries;
 use deliveries::{collect_deliveries, turn_image_deliveries};
+#[cfg(test)]
+mod cov_support_tests;
 mod read_recovery;
 mod recovery_capture;
 pub(crate) mod transcript;
@@ -6390,6 +6392,10 @@ mod coverage2_tests;
 #[cfg(test)]
 #[path = "browser_runner_coverage_tests.rs"]
 mod coverage_tests;
+
+#[cfg(test)]
+#[path = "browser_runner_cov3_tests.rs"]
+mod cov3_tests;
 #[cfg(test)]
 #[path = "browser_runner_tests.rs"]
 pub(crate) mod tests;
