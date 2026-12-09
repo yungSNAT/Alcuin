@@ -1,15 +1,13 @@
 //! Coverage tests for `grok`: witness cleanup warnings, deferred reconciliation and error paths.
 use super::*;
-use crate::browser_disposition::TargetCreation;
-use crate::browser_runner::alternate_support_tests::prepare_parent;
+use crate::browser_runner::cov_support_tests::{
+    GrokSetup, assert_err_contains, assert_io_err, block_store_writes, grok_receipt,
+    unblock_store_writes, write_locks_path,
+};
 use crate::cdp::fake::{Reply, peer};
-use std::os::unix::fs::PermissionsExt;
-use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use crate::browser_runner::cov_support_tests::grok_receipt;
-
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 enum FailAt {
     InitialRequire,
     FirstRuntimePatch,
@@ -24,98 +22,77 @@ enum FailAt {
     DeferredReconcile,
 }
 
+impl FailAt {
+    fn name(self) -> &'static str {
+        match self {
+            Self::InitialRequire => "InitialRequire",
+            Self::FirstRuntimePatch => "FirstRuntimePatch",
+            Self::ProviderPatch => "ProviderPatch",
+            Self::AfterModelPatch => "AfterModelPatch",
+            Self::AfterReconcile => "AfterReconcile",
+            Self::AfterWitnessInstall => "AfterWitnessInstall",
+            Self::BeforeCommitPoll => "BeforeCommitPoll",
+            Self::AfterAck => "AfterAck",
+            Self::DuringAnswerPoll => "DuringAnswerPoll",
+            Self::StopWitnessWarning => "StopWitnessWarning",
+            Self::DeferredReconcile => "DeferredReconcile",
+        }
+    }
+
+    fn uses_callback_fault(self) -> bool {
+        !matches!(
+            self,
+            Self::InitialRequire | Self::FirstRuntimePatch | Self::ProviderPatch
+        )
+    }
+}
+
 async fn run_deliver_case(case: FailAt) -> Result<Delivered> {
-    let temp = tempfile::tempdir().unwrap();
-    let cancel = CancellationToken::new();
-    let mut prepared = prepare_parent(
-        temp.path(),
-        "PUBLIC grok prompt",
-        json!({"browserProvider": "grok"}),
-        &cancel,
-    )
-    .unwrap();
-    let link = prepared
-        .coordinator
-        .reserve_first_alternate(
-            crate::browser_attempt::Provider::Grok,
-            &prepared.environment,
-            &cancel,
-        )
-        .unwrap();
-    let id = link.child_id.clone();
-    start_owner(&prepared.store, &id, &prepared.identity).unwrap();
-    let profile_dir = PathBuf::from(
-        prepared.store.require(&id).unwrap()["browser"]["config"]["manualLoginProfileDir"]
-            .as_str()
-            .unwrap(),
-    );
-    let profile = ProfileRegistry::open(&profile_dir).unwrap();
-    let limits = RunnerLimits {
-        command: Duration::from_secs(2),
-        poll: Duration::from_millis(20),
-        commit: Duration::from_secs(2),
-        answer: Duration::from_secs(2),
-        ..RunnerLimits::default()
-    };
-    let lease = Arc::new(
-        profile
-            .acquire_with_limit(&id, 1, limits.admission, &cancel)
-            .await
-            .unwrap(),
-    );
     let target_id = "PUBLIC-target-grok";
-    let claim_id = Uuid::new_v4().to_string();
-    let endpoint = AttachmentEndpoint {
-        host: "127.0.0.1".into(),
-        port: 9222,
-        browser_ws_endpoint: "ws://127.0.0.1:9222/devtools/browser/PUBLIC".into(),
-    };
-    let creation = TargetCreation::allocated(target_id);
-    let journal = TargetJournal::open(&prepared.store).unwrap();
-    let creator = journal
-        .record_creation(
-            &creation,
-            &json!({"targetId": target_id, "claimId": claim_id, "host": endpoint.host, "port": endpoint.port}),
-            &prepared.identity,
-            Some(&id),
-            None,
-        )
-        .unwrap();
-    prepared
+    let prompt_str = "PUBLIC grok prompt";
+    let setup = GrokSetup::new(prompt_str, target_id).await;
+    let id = setup.id.clone();
+    setup
+        .prepared
         .store
         .update(&id, |current| {
             let mut browser = current["browser"].clone();
             let runtime = browser["runtime"].as_object_mut().unwrap();
             runtime.insert("chromeTargetId".into(), json!(target_id));
-            runtime.insert("chromeHost".into(), json!(endpoint.host));
-            runtime.insert("chromePort".into(), json!(endpoint.port));
+            runtime.insert("chromeHost".into(), json!(setup.endpoint.host));
+            runtime.insert("chromePort".into(), json!(setup.endpoint.port));
             runtime.insert(
                 "browserWSEndpoint".into(),
-                json!(endpoint.browser_ws_endpoint),
+                json!(setup.endpoint.browser_ws_endpoint),
             );
             runtime.insert(
                 "chromeBrowserWSEndpoint".into(),
-                json!(endpoint.browser_ws_endpoint),
+                json!(setup.endpoint.browser_ws_endpoint),
             );
-            runtime.insert("profileDir".into(), json!(profile_dir));
-            runtime.insert("tabLeaseId".into(), json!(lease.id()));
+            runtime.insert("profileDir".into(), json!(setup.profile_dir));
+            runtime.insert("tabLeaseId".into(), json!(setup.lease.id()));
             runtime.insert(
                 "ownedRecoveryTarget".into(),
                 json!({
-                    "creator": creator,
+                    "creator": setup.creator,
                     "targetId": target_id,
-                    "host": endpoint.host,
-                    "port": endpoint.port,
-                    "browserWSEndpoint": endpoint.browser_ws_endpoint,
+                    "host": setup.endpoint.host,
+                    "port": setup.endpoint.port,
+                    "browserWSEndpoint": setup.endpoint.browser_ws_endpoint,
                 }),
             );
             Ok(Some(json!({"browser": browser})))
         })
         .unwrap();
 
-    let store_cb = prepared.store.clone();
+    let store_cb = setup.prepared.store.clone();
     let id_cb = id.clone();
+    let fault_injected = Arc::new(AtomicBool::new(false));
+    let fault_cb = fault_injected.clone();
+    let stop_attempted = Arc::new(AtomicBool::new(false));
+    let stop_cb = stop_attempted.clone();
     let corrupt = move || {
+        fault_cb.store(true, Ordering::SeqCst);
         store_cb
             .update(&id_cb, |current| {
                 let mut browser = current["browser"].clone();
@@ -124,18 +101,20 @@ async fn run_deliver_case(case: FailAt) -> Result<Delivered> {
             })
             .unwrap();
     };
+    let fault_cb2 = fault_injected.clone();
     let dispatch_seen = Arc::new(std::sync::Mutex::new(String::new()));
     let dispatch_cb = dispatch_seen.clone();
     let owner_seen = Arc::new(std::sync::Mutex::new(Value::Null));
     let owner_cb = owner_seen.clone();
-    let prompt_str = "PUBLIC grok prompt";
     let prompt_sha = sha256(prompt_str.as_bytes());
     let witness_reads = Arc::new(AtomicUsize::new(0));
     let witness_reads_cb = witness_reads.clone();
     let corrupted_once = Arc::new(AtomicBool::new(false));
     let corrupted_cb = corrupted_once.clone();
+    let ack_seen = Arc::new(AtomicBool::new(false));
+    let ack_cb = ack_seen.clone();
 
-    let (browser, _task) = peer(limits.command, move |req| match req.method.as_str() {
+    let (browser, _task) = peer(setup.limits.command, move |req| match req.method.as_str() {
         "Target.attachToTarget" => Reply::Result(json!({"sessionId": "PUBLIC-sess"})),
         "Target.getTargetInfo" => Reply::Result(json!({
             "targetInfo": {"targetId": target_id, "type": "page", "url": "https://grok.com/", "attached": true}
@@ -145,24 +124,39 @@ async fn run_deliver_case(case: FailAt) -> Result<Delivered> {
                 corrupt();
             }
             Reply::Result(json!({"targetInfos": []}))
-        },
+        }
         "Runtime.evaluate" => {
             let expr = req.params["expression"].as_str().unwrap_or("");
             let arg = req.arg();
             if expr.contains("witness.stop()") {
                 if matches!(case, FailAt::StopWitnessWarning) {
+                    stop_cb.store(true, Ordering::SeqCst);
                     Reply::Error("PUBLIC-stop-witness-failed".into())
                 } else {
                     Reply::value(json!(true))
                 }
-            } else if expr.contains("alcuin-dom:grok-private") || arg.is_null() || arg == json!({}) {
+            } else if ack_cb.load(Ordering::SeqCst)
+                && !expr.contains("alcuin-dom:submission")
+                && !expr.contains("witness.read()")
+            {
+                if matches!(case, FailAt::DuringAnswerPoll)
+                    && !corrupted_cb.swap(true, Ordering::SeqCst)
+                {
+                    corrupt();
+                }
+                Reply::value(json!({"state": "pending"}))
+            } else if expr.contains("alcuin-dom:grok-private") || arg.is_null() || arg == json!({})
+            {
                 Reply::value(json!(true))
             } else if expr.contains("alcuin-dom:submission") {
                 if let Some(o) = arg.get("owner") {
                     *owner_cb.lock().unwrap() = o.clone();
                 }
-                if arg["action"] == "acknowledge" && matches!(case, FailAt::AfterAck) {
-                    corrupt();
+                if arg["action"] == "acknowledge" {
+                    ack_cb.store(true, Ordering::SeqCst);
+                    if matches!(case, FailAt::AfterAck) {
+                        corrupt();
+                    }
                 }
                 Reply::value(json!(true))
             } else if arg["action"] == "open-mode" {
@@ -183,29 +177,38 @@ async fn run_deliver_case(case: FailAt) -> Result<Delivered> {
                 if matches!(case, FailAt::AfterWitnessInstall) {
                     corrupt();
                 }
-                if matches!(case, FailAt::StopWitnessWarning) {
-                    return Reply::value(json!(true));
-                }
                 Reply::value(json!(true))
-            } else if arg["action"] == "send" || (arg.get("promptSha256").is_some() && arg.get("lifetimeMs").is_none()) {
+            } else if !ack_cb.load(Ordering::SeqCst)
+                && (arg["action"] == "send"
+                    || (arg.get("promptSha256").is_some() && arg.get("lifetimeMs").is_none()))
+            {
                 if matches!(case, FailAt::StopWitnessWarning) {
+                    fault_cb2.store(true, Ordering::SeqCst);
                     return Reply::Error("PUBLIC-send-failed".into());
                 }
                 if matches!(case, FailAt::BeforeCommitPoll) {
                     corrupt();
                 }
                 Reply::value(json!(true))
-            } else if arg.get("dispatchId").is_some() && arg.get("owner").is_some() {
+            } else if expr.contains("witness.read()") {
+                if ack_cb.load(Ordering::SeqCst)
+                    && matches!(case, FailAt::DuringAnswerPoll)
+                    && !corrupted_cb.swap(true, Ordering::SeqCst)
+                {
+                    corrupt();
+                }
                 let n = witness_reads_cb.fetch_add(1, Ordering::SeqCst);
                 if matches!(case, FailAt::DeferredReconcile) && n == 0 {
-                    // Fail cleanly after deferred reconciliation ran.
+                    fault_cb2.store(true, Ordering::SeqCst);
                     return Reply::Error("PUBLIC-stop-after-reconcile".into());
                 }
                 let d = dispatch_cb.lock().unwrap().clone();
                 let o = owner_cb.lock().unwrap().clone();
                 Reply::value(grok_receipt(&o, &d, &prompt_sha, "committed"))
             } else {
-                if matches!(case, FailAt::DuringAnswerPoll) && !corrupted_cb.swap(true, Ordering::SeqCst) {
+                if matches!(case, FailAt::DuringAnswerPoll)
+                    && !corrupted_cb.swap(true, Ordering::SeqCst)
+                {
                     corrupt();
                 }
                 Reply::value(json!({"state": "pending"}))
@@ -217,30 +220,36 @@ async fn run_deliver_case(case: FailAt) -> Result<Delivered> {
 
     let target = OwnedTarget::recover(
         browser,
-        lease.clone(),
+        setup.lease.clone(),
         target_id.into(),
-        limits.command,
-        &cancel,
+        setup.limits.command,
+        &setup.cancel,
     )
     .await
     .unwrap();
-    let mut reservation =
-        RendererReservation::acquire_grok(target.page().clone(), claim_id, limits.command, &cancel)
-            .await
-            .unwrap();
+    let mut reservation = RendererReservation::acquire_grok(
+        target.page().clone(),
+        setup.claim_id.clone(),
+        setup.limits.command,
+        &setup.cancel,
+    )
+    .await
+    .unwrap();
     let bringup = DirectoryLock::acquire_async(
-        &profile.path().join("oracle-browser-bringup.lock"),
-        limits.command,
-        &cancel,
+        &setup.profile.path().join("oracle-browser-bringup.lock"),
+        setup.limits.command,
+        &setup.cancel,
     )
     .await
     .unwrap();
-    let witness = ExecutionWitness::capture(&prepared.store, &id, &prepared.identity).unwrap();
-    let committed = request(&prepared.store, &id).unwrap();
-    let session_dir = prepared.store.directory(&id).unwrap();
+    let witness =
+        ExecutionWitness::capture(&setup.prepared.store, &id, &setup.prepared.identity).unwrap();
+    let committed = request(&setup.prepared.store, &id).unwrap();
+    let session_dir = setup.prepared.store.directory(&id).unwrap();
     let models_dir = session_dir.join("models");
     if matches!(case, FailAt::InitialRequire) {
-        prepared
+        setup
+            .prepared
             .store
             .update(&id, |current| {
                 let mut browser = current["browser"].clone();
@@ -249,34 +258,62 @@ async fn run_deliver_case(case: FailAt) -> Result<Delivered> {
             })
             .unwrap();
     } else if matches!(case, FailAt::FirstRuntimePatch) {
-        fs::set_permissions(&session_dir, fs::Permissions::from_mode(0o500)).unwrap();
+        block_store_writes(&setup.prepared.store);
     } else if matches!(case, FailAt::ProviderPatch) {
-        fs::set_permissions(&models_dir, fs::Permissions::from_mode(0o500)).unwrap();
+        let _ = fs::remove_dir_all(&models_dir);
+        fs::write(&models_dir, b"block-models-dir").unwrap();
     }
     let deferred = matches!(case, FailAt::DeferredReconcile | FailAt::AfterReconcile);
     let res = deliver(
-        &prepared.store,
+        &setup.prepared.store,
         &id,
         &witness,
         &committed,
         &target,
-        &endpoint,
-        &creator,
+        &setup.endpoint,
+        &setup.creator,
         &mut reservation,
         bringup,
         deferred,
-        &limits,
-        &cancel,
+        &setup.limits,
+        &setup.cancel,
     )
     .await;
     if matches!(case, FailAt::FirstRuntimePatch) {
-        fs::set_permissions(&session_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        unblock_store_writes(&write_locks_path(&setup.prepared.store));
+        let saved = setup.prepared.store.require(&id).unwrap();
+        assert!(
+            saved["browser"]["runtime"]["provider"].is_null(),
+            "FirstRuntimePatch should fail before setting runtime.provider"
+        );
     } else if matches!(case, FailAt::ProviderPatch) {
-        fs::set_permissions(&models_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        let _ = fs::remove_file(&models_dir);
+        let saved = setup.prepared.store.require(&id).unwrap();
+        assert_eq!(
+            saved["browser"]["runtime"]["provider"], "grok",
+            "ProviderPatch should fail after FirstRuntimePatch succeeded"
+        );
+    }
+    if case.uses_callback_fault() {
+        assert!(
+            fault_injected.load(Ordering::SeqCst),
+            "scenario '{}': fault-injection callback did not fire",
+            case.name()
+        );
     }
     if matches!(case, FailAt::StopWitnessWarning) {
-        let saved = prepared.store.require(&id).unwrap();
-        assert!(saved["browser"]["runtime"]["grokWitnessCleanupWarning"].is_string());
+        assert!(
+            stop_attempted.load(Ordering::SeqCst),
+            "StopWitnessWarning did not attempt witness.stop()"
+        );
+        let saved = setup.prepared.store.require(&id).unwrap();
+        let warning = saved["browser"]["runtime"]["grokWitnessCleanupWarning"]
+            .as_str()
+            .unwrap_or("");
+        assert!(
+            warning.contains("CDP command Runtime.evaluate was refused by the endpoint."),
+            "unexpected grokWitnessCleanupWarning: {warning}"
+        );
     }
     res
 }
@@ -296,6 +333,20 @@ async fn grok_deliver_covers_error_cleanup_and_deferred_reconciliation() {
         FailAt::StopWitnessWarning,
         FailAt::DeferredReconcile,
     ] {
-        assert!(run_deliver_case(case).await.is_err());
+        let res = run_deliver_case(case).await;
+        match case {
+            FailAt::FirstRuntimePatch | FailAt::ProviderPatch => assert_io_err(res, case.name()),
+            FailAt::StopWitnessWarning => assert_err_contains(
+                res,
+                case.name(),
+                "CDP command Runtime.evaluate was refused by the endpoint.",
+            ),
+            FailAt::DeferredReconcile => assert_err_contains(
+                res,
+                case.name(),
+                "CDP command Runtime.evaluate was refused by the endpoint.",
+            ),
+            _ => assert_err_contains(res, case.name(), "Session controller incarnation changed"),
+        }
     }
 }

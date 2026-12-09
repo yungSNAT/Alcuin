@@ -69,7 +69,13 @@ fn stream_end_line_and_captured_cover_all_variants() {
         )
         .unwrap();
     let id = created["id"].as_str().unwrap().to_owned();
-    assert!(captured(&store, &id).is_err());
+    let err = captured(&store, &id).expect_err("missing-captured-answer should fail");
+    assert!(
+        format!("{err:#}").contains("captured")
+            || format!("{err:#}").contains("missing")
+            || format!("{err:#}").contains("invalid"),
+        "missing-captured-answer unexpected error: {err:#}"
+    );
 
     let cancel = CancellationToken::new();
     let receipt =

@@ -1,8 +1,10 @@
 //! Coverage tests for `turn_retry`: menu timeout and log/patch error paths.
 use super::*;
-use crate::browser_runner::cov_support_tests::{CONV_ID, ChatgptSetup};
+use crate::browser_runner::cov_support_tests::{
+    CONV_ID, ChatgptSetup, assert_err_contains, assert_io_err, block_store_writes,
+    unblock_store_writes, write_locks_path,
+};
 use crate::cdp::fake::{Reply, peer};
-use std::os::unix::fs::PermissionsExt;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 #[derive(Clone, Copy)]
@@ -18,10 +20,10 @@ async fn run_case(mode: Mode) -> Result<bool> {
     let url = format!("https://chatgpt.com/c/{CONV_ID}?temporary-chat=true");
     let menu_reads = Arc::new(AtomicUsize::new(0));
     let menu_reads_cb = menu_reads.clone();
-    let dir_slot = Arc::new(std::sync::Mutex::new(None::<std::path::PathBuf>));
-    let dir_cb = dir_slot.clone();
-    let locked = Arc::new(AtomicBool::new(false));
-    let locked_cb = locked.clone();
+    let store_slot = Arc::new(std::sync::Mutex::new(None::<SessionStore>));
+    let store_cb = store_slot.clone();
+    let blocked = Arc::new(AtomicBool::new(false));
+    let blocked_cb = blocked.clone();
     let (browser, _task) = peer(Duration::from_secs(2), move |req| {
         match req.method.as_str() {
             "Target.attachToTarget" => Reply::Result(json!({"sessionId": "PUBLIC-sess"})),
@@ -59,10 +61,10 @@ async fn run_case(mode: Mode) -> Result<bool> {
                     Reply::value(json!({}))
                 } else {
                     if matches!(mode, Mode::RuntimePatchError)
-                        && !locked_cb.swap(true, Ordering::SeqCst)
+                        && !blocked_cb.swap(true, Ordering::SeqCst)
                     {
-                        let dir = dir_cb.lock().unwrap().clone().unwrap();
-                        fs::set_permissions(&dir, fs::Permissions::from_mode(0o500)).unwrap();
+                        let store = store_cb.lock().unwrap().clone().unwrap();
+                        block_store_writes(&store);
                     }
                     Reply::value(json!(true))
                 }
@@ -78,7 +80,7 @@ async fn run_case(mode: Mode) -> Result<bool> {
     })
     .await;
     let session_dir = setup.store.directory(&setup.id).unwrap();
-    *dir_slot.lock().unwrap() = Some(session_dir.clone());
+    *store_slot.lock().unwrap() = Some(setup.store.clone());
     let context = read_recovery::Context::capture(
         &setup.store,
         &setup.id,
@@ -90,13 +92,13 @@ async fn run_case(mode: Mode) -> Result<bool> {
         &setup.reservation,
     )
     .unwrap();
+    let log_path = session_dir.join("models").join(format!(
+        "{}.log",
+        crate::sessions::safe_model_slug("gpt-6-pro")
+    ));
     if matches!(mode, Mode::StandsLogError | Mode::RetryLogError) {
-        let log = session_dir.join("models").join(format!(
-            "{}.log",
-            crate::sessions::safe_model_slug("gpt-6-pro")
-        ));
-        let _ = fs::remove_file(&log);
-        fs::create_dir_all(&log).unwrap();
+        let _ = fs::remove_file(&log_path);
+        fs::create_dir_all(&log_path).unwrap();
     }
     let outcome = attempt(
         &setup.store,
@@ -110,10 +112,22 @@ async fn run_case(mode: Mode) -> Result<bool> {
     )
     .await;
     if matches!(mode, Mode::RuntimePatchError) {
-        fs::set_permissions(&session_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        unblock_store_writes(&write_locks_path(&setup.store));
+        assert!(
+            blocked.load(Ordering::SeqCst),
+            "RuntimePatchError fault-injection callback did not fire"
+        );
     }
     if matches!(mode, Mode::MenuTimeout) {
-        assert!(menu_reads.load(Ordering::SeqCst) >= 2);
+        assert!(
+            menu_reads.load(Ordering::SeqCst) >= 1,
+            "MenuTimeout never polled menu item"
+        );
+        let log_text = fs::read_to_string(&log_path).unwrap();
+        assert!(
+            log_text.contains("its menu offered no Try again"),
+            "MenuTimeout log missing timeout reason: {log_text}"
+        );
     }
     outcome
 }
@@ -121,7 +135,15 @@ async fn run_case(mode: Mode) -> Result<bool> {
 #[tokio::test]
 async fn turn_retry_covers_menu_timeout_and_log_or_patch_errors() {
     assert!(!run_case(Mode::MenuTimeout).await.unwrap());
-    assert!(run_case(Mode::StandsLogError).await.is_err());
-    assert!(run_case(Mode::RuntimePatchError).await.is_err());
-    assert!(run_case(Mode::RetryLogError).await.is_err());
+    assert_err_contains(
+        run_case(Mode::StandsLogError).await,
+        "StandsLogError",
+        "Session write requires a native regular file",
+    );
+    assert_io_err(run_case(Mode::RuntimePatchError).await, "RuntimePatchError");
+    assert_err_contains(
+        run_case(Mode::RetryLogError).await,
+        "RetryLogError",
+        "Session write requires a native regular file",
+    );
 }

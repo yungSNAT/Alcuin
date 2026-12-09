@@ -1,7 +1,30 @@
 //! Coverage tests for `recovery_capture`: saved-turn verification and remember_turn errors.
 use super::*;
-use crate::browser_runner::cov_support_tests::{CONV_ID, ChatgptSetup};
+use crate::browser_runner::cov_support_tests::{CONV_ID, ChatgptSetup, assert_err_contains};
 use crate::cdp::fake::{Reply, peer};
+
+async fn run_capture(
+    setup: &ChatgptSetup,
+    outcome: &mut OutcomeWitness,
+    saved: &Value,
+    selection: &Value,
+) -> Result<(CaptureReceipt, String)> {
+    capture_recovered_answer(
+        &setup.store,
+        &setup.id,
+        &setup.witness,
+        outcome,
+        saved,
+        &setup.target,
+        &setup.endpoint,
+        &setup.reservation,
+        &setup.receipt,
+        selection,
+        &setup.limits,
+        &setup.cancel,
+    )
+    .await
+}
 
 #[tokio::test]
 async fn capture_recovered_answer_verifies_saved_turn_and_propagates_errors() {
@@ -120,7 +143,7 @@ async fn capture_recovered_answer_verifies_saved_turn_and_propagates_errors() {
     )
     .unwrap();
 
-    // Extra trailing turn lets `verify_turn` succeed and fails `remember_turn` (line 207).
+    // Extra trailing turn lets `verify_turn` succeed and fails `remember_turn`.
     setup
         .store
         .update(&setup.id, |current| {
@@ -132,23 +155,10 @@ async fn capture_recovered_answer_verifies_saved_turn_and_propagates_errors() {
             Ok(Some(json!({"browser": browser})))
         })
         .unwrap();
-    assert!(
-        capture_recovered_answer(
-            &setup.store,
-            &setup.id,
-            &setup.witness,
-            &mut outcome,
-            &saved,
-            &setup.target,
-            &setup.endpoint,
-            &setup.reservation,
-            &setup.receipt,
-            &selection,
-            &setup.limits,
-            &setup.cancel,
-        )
-        .await
-        .is_err()
+    assert_err_contains(
+        run_capture(&setup, &mut outcome, &saved, &selection).await,
+        "remember-turn-extra-trailing-turn",
+        "Saved sequential answer changed before recovery",
     );
     setup
         .store
@@ -162,21 +172,8 @@ async fn capture_recovered_answer_verifies_saved_turn_and_propagates_errors() {
         })
         .unwrap();
 
-    let (_cap, text) = capture_recovered_answer(
-        &setup.store,
-        &setup.id,
-        &setup.witness,
-        &mut outcome,
-        &saved,
-        &setup.target,
-        &setup.endpoint,
-        &setup.reservation,
-        &setup.receipt,
-        &selection,
-        &setup.limits,
-        &setup.cancel,
-    )
-    .await
-    .unwrap();
+    let (_cap, text) = run_capture(&setup, &mut outcome, &saved, &selection)
+        .await
+        .unwrap();
     assert!(text.contains(answer_text));
 }

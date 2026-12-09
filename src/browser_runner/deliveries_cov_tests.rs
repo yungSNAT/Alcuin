@@ -1,10 +1,34 @@
 //! Coverage tests for `deliveries`: remote warnings, invalid inventories and download setup errors.
 use super::*;
 use crate::browser_commit::SubmissionOwner;
-use crate::browser_runner::cov_support_tests::{CONV_ID, ChatgptSetup, sample_receipt};
+use crate::browser_runner::cov_support_tests::{
+    CONV_ID, ChatgptSetup, assert_err_contains, assert_io_err, block_store_writes, sample_receipt,
+    unblock_store_writes, write_locks_path,
+};
 use crate::cdp::fake::{Reply, peer};
-use std::os::unix::fs::PermissionsExt;
 use std::sync::atomic::{AtomicBool, Ordering};
+
+async fn run_inventory(
+    setup: &ChatgptSetup,
+    outcome: &OutcomeWitness,
+    observed: &Value,
+) -> Result<Vec<Value>> {
+    collect_delivery_inventory(
+        &setup.store,
+        &setup.id,
+        &setup.witness,
+        outcome,
+        &setup.target,
+        &setup.endpoint,
+        &setup.reservation,
+        observed,
+        &setup.limits,
+        false,
+        false,
+        &setup.cancel,
+    )
+    .await
+}
 
 #[test]
 fn turn_image_deliveries_rejects_invalid_turn_image_inventory() {
@@ -44,7 +68,11 @@ fn turn_image_deliveries_rejects_invalid_turn_image_inventory() {
             }
         }
     });
-    assert!(turn_image_deliveries(&store, &metadata, 1).is_err());
+    assert_err_contains(
+        turn_image_deliveries(&store, &metadata, 1),
+        "invalid-turn-image-inventory",
+        "image",
+    );
 }
 
 #[tokio::test]
@@ -89,23 +117,10 @@ async fn collect_delivery_inventory_covers_remote_warning_and_validation_errors(
     .unwrap();
 
     let bad_obs = json!({"images": [123], "files": [], "lastAssistantMessageId": "m1", "lastAssistantTurnId": "t1"});
-    assert!(
-        collect_delivery_inventory(
-            &setup.store,
-            &setup.id,
-            &setup.witness,
-            &outcome,
-            &setup.target,
-            &setup.endpoint,
-            &setup.reservation,
-            &bad_obs,
-            &setup.limits,
-            false,
-            false,
-            &setup.cancel
-        )
-        .await
-        .is_err()
+    assert_err_contains(
+        run_inventory(&setup, &outcome, &bad_obs).await,
+        "invalid-observed-image-inventory",
+        "image",
     );
 
     let remote_file_obs = json!({
@@ -114,23 +129,10 @@ async fn collect_delivery_inventory_covers_remote_warning_and_validation_errors(
         "lastAssistantMessageId": "m1", "lastAssistantTurnId": "t1",
     });
     assert!(
-        collect_delivery_inventory(
-            &setup.store,
-            &setup.id,
-            &setup.witness,
-            &outcome,
-            &setup.target,
-            &setup.endpoint,
-            &setup.reservation,
-            &remote_file_obs,
-            &setup.limits,
-            false,
-            false,
-            &setup.cancel
-        )
-        .await
-        .unwrap()
-        .is_empty()
+        run_inventory(&setup, &outcome, &remote_file_obs)
+            .await
+            .unwrap()
+            .is_empty()
     );
 
     let log = setup
@@ -144,23 +146,10 @@ async fn collect_delivery_inventory_covers_remote_warning_and_validation_errors(
         ));
     let _ = fs::remove_file(&log);
     fs::create_dir_all(&log).unwrap();
-    assert!(
-        collect_delivery_inventory(
-            &setup.store,
-            &setup.id,
-            &setup.witness,
-            &outcome,
-            &setup.target,
-            &setup.endpoint,
-            &setup.reservation,
-            &remote_file_obs,
-            &setup.limits,
-            false,
-            false,
-            &setup.cancel
-        )
-        .await
-        .is_err()
+    assert_err_contains(
+        run_inventory(&setup, &outcome, &remote_file_obs).await,
+        "remote-file-warning-log-error",
+        "Session write requires a native regular file",
     );
 
     let remote_img_obs = json!({
@@ -168,23 +157,10 @@ async fn collect_delivery_inventory_covers_remote_warning_and_validation_errors(
         "files": [], "lastAssistantMessageId": "m1", "lastAssistantTurnId": "t1",
     });
     assert!(
-        collect_delivery_inventory(
-            &setup.store,
-            &setup.id,
-            &setup.witness,
-            &outcome,
-            &setup.target,
-            &setup.endpoint,
-            &setup.reservation,
-            &remote_img_obs,
-            &setup.limits,
-            false,
-            false,
-            &setup.cancel
-        )
-        .await
-        .unwrap()
-        .is_empty()
+        run_inventory(&setup, &outcome, &remote_img_obs)
+            .await
+            .unwrap()
+            .is_empty()
     );
 }
 
@@ -192,13 +168,15 @@ async fn collect_delivery_inventory_covers_remote_warning_and_validation_errors(
 async fn collect_deliveries_covers_missing_button_file_and_download_setup_errors() {
     let target_id = "PUBLIC-target-local-del";
     let url = format!("https://chatgpt.com/c/{CONV_ID}?temporary-chat=true");
-    let lock_on_dl = Arc::new(AtomicBool::new(false));
-    let lock_on_dl_cb = lock_on_dl.clone();
+    let block_on_dl = Arc::new(AtomicBool::new(false));
+    let block_on_dl_cb = block_on_dl.clone();
+    let block_fired = Arc::new(AtomicBool::new(false));
+    let block_fired_cb = block_fired.clone();
     let bad_receipt_on_dl = Arc::new(AtomicBool::new(false));
     let bad_receipt_cb = bad_receipt_on_dl.clone();
-    let hook_state = Arc::new(std::sync::Mutex::new(
-        None::<(SessionStore, String, std::path::PathBuf)>,
-    ));
+    let bad_receipt_fired = Arc::new(AtomicBool::new(false));
+    let bad_receipt_fired_cb = bad_receipt_fired.clone();
+    let hook_state = Arc::new(std::sync::Mutex::new(None::<(SessionStore, String)>));
     let hook_cb = hook_state.clone();
     let (browser, _task) = peer(Duration::from_secs(2), move |req| {
         match req.method.as_str() {
@@ -210,12 +188,13 @@ async fn collect_deliveries_covers_missing_button_file_and_download_setup_errors
                 Reply::Result(json!({"frameTree": {"frame": {"id": "PUBLIC-frame-1"}}}))
             }
             "Browser.setDownloadBehavior" => {
-                if lock_on_dl_cb.swap(false, Ordering::SeqCst) {
-                    let (_, _, dir) = hook_cb.lock().unwrap().clone().unwrap();
-                    fs::set_permissions(&dir, fs::Permissions::from_mode(0o500)).unwrap();
+                if block_on_dl_cb.swap(false, Ordering::SeqCst) {
+                    let (store, _) = hook_cb.lock().unwrap().clone().unwrap();
+                    block_store_writes(&store);
+                    block_fired_cb.store(true, Ordering::SeqCst);
                 }
                 if bad_receipt_cb.swap(false, Ordering::SeqCst) {
-                    let (store, id, _) = hook_cb.lock().unwrap().clone().unwrap();
+                    let (store, id) = hook_cb.lock().unwrap().clone().unwrap();
                     store
                         .update(&id, |current| {
                             let mut browser = current["browser"].clone();
@@ -223,6 +202,7 @@ async fn collect_deliveries_covers_missing_button_file_and_download_setup_errors
                             Ok(Some(json!({"browser": browser})))
                         })
                         .unwrap();
+                    bad_receipt_fired_cb.store(true, Ordering::SeqCst);
                 }
                 Reply::Result(json!({}))
             }
@@ -261,9 +241,7 @@ async fn collect_deliveries_covers_missing_button_file_and_download_setup_errors
         })
     })
     .await;
-    let session_dir = setup.store.directory(&setup.id).unwrap();
-    *hook_state.lock().unwrap() =
-        Some((setup.store.clone(), setup.id.clone(), session_dir.clone()));
+    *hook_state.lock().unwrap() = Some((setup.store.clone(), setup.id.clone()));
     let saved = setup.store.require(&setup.id).unwrap();
     let outcome = OutcomeWitness::capture(
         &saved,
@@ -276,7 +254,7 @@ async fn collect_deliveries_covers_missing_button_file_and_download_setup_errors
     .unwrap();
 
     let empty_obs = json!({"images": [], "files": [], "lastAssistantMessageId": "m1", "lastAssistantTurnId": "t1"});
-    assert!(
+    assert_io_err(
         collect_deliveries(
             &setup.store,
             &setup.id,
@@ -288,10 +266,10 @@ async fn collect_deliveries_covers_missing_button_file_and_download_setup_errors
             &empty_obs,
             &setup.limits,
             false,
-            &setup.cancel
+            &setup.cancel,
         )
-        .await
-        .is_err()
+        .await,
+        "missing-button-artifact-file",
     );
 
     let file_obs = json!({
@@ -299,43 +277,20 @@ async fn collect_deliveries_covers_missing_button_file_and_download_setup_errors
         "files": [{"url": "https://chatgpt.com/backend-api/estuary/content?id=file_local", "candidateId": "f1", "filename": "a.csv"}],
         "lastAssistantMessageId": "m1", "lastAssistantTurnId": "t1",
     });
-    fs::set_permissions(&session_dir, fs::Permissions::from_mode(0o500)).unwrap();
-    let e506 = collect_delivery_inventory(
-        &setup.store,
-        &setup.id,
-        &setup.witness,
-        &outcome,
-        &setup.target,
-        &setup.endpoint,
-        &setup.reservation,
-        &file_obs,
-        &setup.limits,
-        false,
-        false,
-        &setup.cancel,
-    )
-    .await;
-    fs::set_permissions(&session_dir, fs::Permissions::from_mode(0o700)).unwrap();
-    assert!(e506.is_err());
+    let locks = block_store_writes(&setup.store);
+    let e506 = run_inventory(&setup, &outcome, &file_obs).await;
+    unblock_store_writes(&locks);
+    assert_io_err(e506, "download-context-settled-write-failure");
 
     bad_receipt_on_dl.store(true, Ordering::SeqCst);
+    assert_err_contains(
+        run_inventory(&setup, &outcome, &file_obs).await,
+        "invalid-user-commit-receipt",
+        "invalid type",
+    );
     assert!(
-        collect_delivery_inventory(
-            &setup.store,
-            &setup.id,
-            &setup.witness,
-            &outcome,
-            &setup.target,
-            &setup.endpoint,
-            &setup.reservation,
-            &file_obs,
-            &setup.limits,
-            false,
-            false,
-            &setup.cancel
-        )
-        .await
-        .is_err()
+        bad_receipt_fired.load(Ordering::SeqCst),
+        "bad-receipt callback did not fire"
     );
 
     let _ = fs::remove_dir_all(setup.temp_path.join(".alcuin"));
@@ -347,22 +302,12 @@ async fn collect_deliveries_covers_missing_button_file_and_download_setup_errors
             Ok(Some(json!({"browser": browser})))
         })
         .unwrap();
-    lock_on_dl.store(true, Ordering::SeqCst);
-    let e515 = collect_delivery_inventory(
-        &setup.store,
-        &setup.id,
-        &setup.witness,
-        &outcome,
-        &setup.target,
-        &setup.endpoint,
-        &setup.reservation,
-        &file_obs,
-        &setup.limits,
-        false,
-        false,
-        &setup.cancel,
-    )
-    .await;
-    fs::set_permissions(&session_dir, fs::Permissions::from_mode(0o700)).unwrap();
-    assert!(e515.is_err());
+    block_on_dl.store(true, Ordering::SeqCst);
+    let e515 = run_inventory(&setup, &outcome, &file_obs).await;
+    unblock_store_writes(&write_locks_path(&setup.store));
+    assert!(
+        block_fired.load(Ordering::SeqCst),
+        "download-stage write-block callback did not fire"
+    );
+    assert_io_err(e515, "download-stage-write-failure");
 }

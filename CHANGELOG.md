@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Added unit tests covering missed error, retry, recovery-capture, delivery-inventory and Grok branches in `browser_runner`.
 - Updated lockfile dependencies (`json5`, `regex`, `ryu-js`, `sha2`, `zeroize`, plus `fuzz/Cargo.lock` `serde` 1.0.230 and `serde_json` >= 1.0.157) and bumped the attribution-policy workflow to v0.7.0.
 
 - Locked source builds now use `serde` 1.0.230, replacing the yanked 1.0.229 release.

@@ -2,9 +2,58 @@
 use super::*;
 use crate::browser_commit::{CommitReceipt, Conversation, SubmissionOwner};
 use crate::browser_disposition::TargetCreation;
+use crate::browser_runner::alternate_support_tests::{PreparedParent, prepare_parent};
 use std::path::PathBuf;
 
 pub(super) const CONV_ID: &str = "00000000-0000-4000-8000-000000000001";
+
+pub(super) fn write_locks_path(store: &SessionStore) -> PathBuf {
+    let root = store.root();
+    root.parent().unwrap().join(format!(
+        "{}-write-locks",
+        root.file_name().unwrap().to_string_lossy()
+    ))
+}
+
+pub(super) fn block_store_writes(store: &SessionStore) -> PathBuf {
+    let locks = write_locks_path(store);
+    let _ = fs::remove_dir_all(&locks);
+    let _ = fs::remove_file(&locks);
+    fs::write(&locks, b"block-write-locks").unwrap();
+    locks
+}
+
+pub(super) fn unblock_store_writes(locks: &Path) {
+    let _ = fs::remove_file(locks);
+}
+
+pub(super) fn assert_err_contains<T>(result: Result<T>, scenario: &str, expected: &str) {
+    match result {
+        Err(err) => {
+            let msg = format!("{err:#}");
+            assert!(
+                msg.contains(expected),
+                "scenario '{scenario}': expected error containing '{expected}', got: {msg}"
+            );
+        }
+        Ok(_) => panic!("scenario '{scenario}': expected Err containing '{expected}', got Ok"),
+    }
+}
+
+pub(super) fn assert_io_err<T>(result: Result<T>, scenario: &str) {
+    match result {
+        Err(err) => {
+            let has_io = err
+                .chain()
+                .any(|cause| cause.downcast_ref::<std::io::Error>().is_some());
+            assert!(
+                has_io,
+                "scenario '{scenario}': expected std::io::Error in chain, got: {err:#}"
+            );
+        }
+        Ok(_) => panic!("scenario '{scenario}': expected io Err, got Ok"),
+    }
+}
 
 pub(super) fn sample_receipt(owner: &SubmissionOwner) -> CommitReceipt {
     CommitReceipt {
@@ -47,6 +96,93 @@ pub(super) fn grok_receipt(
         "assistantMessageId": "response-00000000-0000-4000-8000-000000000003",
         "promptSha256": prompt_sha,
     })
+}
+
+pub(super) struct GrokSetup {
+    pub(super) _temp: tempfile::TempDir,
+    pub(super) cancel: CancellationToken,
+    pub(super) prepared: PreparedParent,
+    pub(super) id: String,
+    pub(super) profile_dir: PathBuf,
+    pub(super) profile: Arc<ProfileRegistry>,
+    pub(super) limits: RunnerLimits,
+    pub(super) lease: Arc<crate::browser_profile::TabLease>,
+    pub(super) claim_id: String,
+    pub(super) endpoint: AttachmentEndpoint,
+    pub(super) creator: Value,
+}
+
+impl GrokSetup {
+    pub(super) async fn new(prompt: &str, target_id: &str) -> Self {
+        let temp = tempfile::tempdir().unwrap();
+        let cancel = CancellationToken::new();
+        let mut prepared = prepare_parent(
+            temp.path(),
+            prompt,
+            json!({"browserProvider": "grok"}),
+            &cancel,
+        )
+        .unwrap();
+        let link = prepared
+            .coordinator
+            .reserve_first_alternate(
+                crate::browser_attempt::Provider::Grok,
+                &prepared.environment,
+                &cancel,
+            )
+            .unwrap();
+        let id = link.child_id.clone();
+        start_owner(&prepared.store, &id, &prepared.identity).unwrap();
+        let profile_dir = PathBuf::from(
+            prepared.store.require(&id).unwrap()["browser"]["config"]["manualLoginProfileDir"]
+                .as_str()
+                .unwrap(),
+        );
+        let profile = ProfileRegistry::open(&profile_dir).unwrap();
+        let limits = RunnerLimits {
+            command: Duration::from_secs(2),
+            poll: Duration::from_millis(20),
+            commit: Duration::from_secs(2),
+            answer: Duration::from_secs(2),
+            ..RunnerLimits::default()
+        };
+        let lease = Arc::new(
+            profile
+                .acquire_with_limit(&id, 1, limits.admission, &cancel)
+                .await
+                .unwrap(),
+        );
+        let claim_id = Uuid::new_v4().to_string();
+        let endpoint = AttachmentEndpoint {
+            host: "127.0.0.1".into(),
+            port: 9222,
+            browser_ws_endpoint: "ws://127.0.0.1:9222/devtools/browser/PUBLIC".into(),
+        };
+        let creation = TargetCreation::allocated(target_id);
+        let journal = TargetJournal::open(&prepared.store).unwrap();
+        let creator = journal
+            .record_creation(
+                &creation,
+                &json!({"targetId": target_id, "claimId": claim_id, "host": endpoint.host, "port": endpoint.port}),
+                &prepared.identity,
+                Some(&id),
+                None,
+            )
+            .unwrap();
+        Self {
+            _temp: temp,
+            cancel,
+            prepared,
+            id,
+            profile_dir,
+            profile,
+            limits,
+            lease,
+            claim_id,
+            endpoint,
+            creator,
+        }
+    }
 }
 
 pub(super) struct ChatgptSetup {
