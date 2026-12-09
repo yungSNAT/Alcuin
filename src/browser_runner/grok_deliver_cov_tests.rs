@@ -113,6 +113,8 @@ async fn run_deliver_case(case: FailAt) -> Result<Delivered> {
     let corrupted_cb = corrupted_once.clone();
     let ack_seen = Arc::new(AtomicBool::new(false));
     let ack_cb = ack_seen.clone();
+    let poll_corrupted = Arc::new(AtomicBool::new(false));
+    let poll_corrupted_cb = poll_corrupted.clone();
 
     let (browser, _task) = peer(setup.limits.command, move |req| match req.method.as_str() {
         "Target.attachToTarget" => Reply::Result(json!({"sessionId": "PUBLIC-sess"})),
@@ -142,6 +144,7 @@ async fn run_deliver_case(case: FailAt) -> Result<Delivered> {
                 if matches!(case, FailAt::DuringAnswerPoll)
                     && !corrupted_cb.swap(true, Ordering::SeqCst)
                 {
+                    poll_corrupted_cb.store(true, Ordering::SeqCst);
                     corrupt();
                 }
                 Reply::value(json!({"state": "pending"}))
@@ -195,6 +198,7 @@ async fn run_deliver_case(case: FailAt) -> Result<Delivered> {
                     && matches!(case, FailAt::DuringAnswerPoll)
                     && !corrupted_cb.swap(true, Ordering::SeqCst)
                 {
+                    poll_corrupted_cb.store(true, Ordering::SeqCst);
                     corrupt();
                 }
                 let n = witness_reads_cb.fetch_add(1, Ordering::SeqCst);
@@ -206,11 +210,6 @@ async fn run_deliver_case(case: FailAt) -> Result<Delivered> {
                 let o = owner_cb.lock().unwrap().clone();
                 Reply::value(grok_receipt(&o, &d, &prompt_sha, "committed"))
             } else {
-                if matches!(case, FailAt::DuringAnswerPoll)
-                    && !corrupted_cb.swap(true, Ordering::SeqCst)
-                {
-                    corrupt();
-                }
                 Reply::value(json!({"state": "pending"}))
             }
         }
@@ -299,6 +298,12 @@ async fn run_deliver_case(case: FailAt) -> Result<Delivered> {
             fault_injected.load(Ordering::SeqCst),
             "scenario '{}': fault-injection callback did not fire",
             case.name()
+        );
+    }
+    if matches!(case, FailAt::DuringAnswerPoll) {
+        assert!(
+            ack_seen.load(Ordering::SeqCst) && poll_corrupted.load(Ordering::SeqCst),
+            "DuringAnswerPoll did not corrupt during post-acknowledgement answer poll"
         );
     }
     if matches!(case, FailAt::StopWitnessWarning) {
