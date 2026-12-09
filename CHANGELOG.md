@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Updated lockfile dependencies (`json5`, `regex`, `ryu-js`, `sha2`, `zeroize`, plus `fuzz/Cargo.lock` `serde` 1.0.230 and `serde_json` >= 1.0.157) and bumped the attribution-policy workflow to v0.7.0.
+
 - Locked source builds now use `serde` 1.0.230, replacing the yanked 1.0.229 release.
 
 - `alcuin browser-health` now attaches non-destructively to a configured `browser.remoteChrome` endpoint instead of launching a second local Chrome against the locked profile. It inspects a temporary tab after verifying live Chromium CDP identity (cross-checking `/json/version` `Browser` and `Protocol-Version` against `Browser.getVersion`, plus `SystemInfo.getProcessInfo`, rather than profile authentication), fails closed with `remote_chrome_unreachable` or `browser_identity_unverified` without falling back to a local launch or `remoteChromeLauncher`, and leaves the remote browser running on exit.
