@@ -246,6 +246,11 @@ async fn run_deliver_case(case: FailAt) -> Result<Delivered> {
     let committed = request(&setup.prepared.store, &id).unwrap();
     let session_dir = setup.prepared.store.directory(&id).unwrap();
     let models_dir = session_dir.join("models");
+    let model_name = setup.prepared.store.require(&id).unwrap()["model"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let model_file = models_dir.join(format!("{model_name}.json"));
     if matches!(case, FailAt::InitialRequire) {
         setup
             .prepared
@@ -259,8 +264,8 @@ async fn run_deliver_case(case: FailAt) -> Result<Delivered> {
     } else if matches!(case, FailAt::FirstRuntimePatch) {
         block_store_writes(&setup.prepared.store);
     } else if matches!(case, FailAt::ProviderPatch) {
-        let _ = fs::remove_dir_all(&models_dir);
-        fs::write(&models_dir, b"block-models-dir").unwrap();
+        fs::create_dir_all(&models_dir).unwrap();
+        fs::write(&model_file, b"{}").unwrap();
     }
     let deferred = matches!(case, FailAt::DeferredReconcile | FailAt::AfterReconcile);
     let res = deliver(
@@ -286,7 +291,7 @@ async fn run_deliver_case(case: FailAt) -> Result<Delivered> {
             "FirstRuntimePatch should fail before setting runtime.provider"
         );
     } else if matches!(case, FailAt::ProviderPatch) {
-        let _ = fs::remove_file(&models_dir);
+        let _ = fs::remove_file(&model_file);
         let saved = setup.prepared.store.require(&id).unwrap();
         assert_eq!(
             saved["browser"]["runtime"]["provider"], "grok",
@@ -340,7 +345,10 @@ async fn grok_deliver_covers_error_cleanup_and_deferred_reconciliation() {
     ] {
         let res = run_deliver_case(case).await;
         match case {
-            FailAt::FirstRuntimePatch | FailAt::ProviderPatch => assert_io_err(res, case.name()),
+            FailAt::FirstRuntimePatch => assert_io_err(res, case.name()),
+            FailAt::ProviderPatch => {
+                assert_err_contains(res, case.name(), "Invalid stored model metadata")
+            }
             FailAt::StopWitnessWarning => assert_err_contains(
                 res,
                 case.name(),
