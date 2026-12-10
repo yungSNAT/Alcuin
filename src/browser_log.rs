@@ -17,7 +17,7 @@ pub(crate) fn field(value: &Value) -> String {
     }
 }
 pub(crate) fn model_selection_evidence(meta: &Value, model: &Value) -> String {
-    format!(
+    let mut line = format!(
         "requestedKey={}; target={}; resolvedLabel={}; status={}; strategy={}; verified={}; source={}; capturedAt={}",
         crate::policy::nonempty(meta["model"].as_str()).unwrap_or("(none)"),
         crate::policy::nonempty(model["requestedModel"].as_str()).unwrap_or("(none)"),
@@ -27,10 +27,14 @@ pub(crate) fn model_selection_evidence(meta: &Value, model: &Value) -> String {
         crate::browser_sessions::yes_no(&model["verified"]),
         field(&model["source"]),
         field(&model["capturedAt"]),
-    )
+    );
+    if let Some(observed) = crate::policy::nonempty(model["observedLabel"].as_str()) {
+        line.push_str(&format!("; observedLabel={observed}"));
+    }
+    line
 }
 pub(crate) fn thinking_effort_evidence(thinking: &Value) -> String {
-    format!(
+    let mut line = format!(
         "requestedLevel={}; status={}; resolvedLabel={}; verified={}; failClosed={}; targetModelKind={}; observedModelKind={}; source={}; capturedAt={}",
         field(&thinking["requestedLevel"]),
         field(&thinking["status"]),
@@ -41,7 +45,13 @@ pub(crate) fn thinking_effort_evidence(thinking: &Value) -> String {
         thinking["observedModelKind"].as_str().unwrap_or("(none)"),
         field(&thinking["source"]),
         field(&thinking["capturedAt"]),
-    )
+    );
+    if let Some(observed) =
+        crate::policy::nonempty(thinking["observation"]["selectedLevel"].as_str())
+    {
+        line.push_str(&format!("; observedLevel={observed}"));
+    }
+    line
 }
 fn grouped(value: u64) -> String {
     crate::cli::grouped(usize::try_from(value).unwrap_or(usize::MAX))
@@ -985,6 +995,42 @@ mod tests {
         // A disabled heartbeat logs nothing.
         let mut off = ThinkingMonitor::new(&json!({}));
         assert_eq!(off.line(3_600_000, &thinking), None);
+    }
+
+    #[test]
+    fn evidence_lines_include_observed_label_and_level_when_present() {
+        let meta = json!({"model": "gpt-6-pro"});
+        let model = json!({
+            "requestedModel": "GPT-6",
+            "resolvedLabel": "GPT-6",
+            "observedLabel": "GPT-6 Pro",
+            "status": "selected",
+            "strategy": "select",
+            "verified": true,
+            "source": "chatgpt-model-picker",
+            "capturedAt": "T1"
+        });
+        let model_line = model_selection_evidence(&meta, &model);
+        assert!(
+            model_line.ends_with("; observedLabel=GPT-6 Pro"),
+            "{model_line}"
+        );
+
+        let thinking = json!({
+            "requestedLevel": "extra-high",
+            "status": "selected",
+            "resolvedLabel": "Extra High",
+            "verified": true,
+            "strictFailClosed": true,
+            "source": "chatgpt-thinking-picker",
+            "capturedAt": "T2",
+            "observation": {"selectedLevel": "extra-high"}
+        });
+        let thinking_line = thinking_effort_evidence(&thinking);
+        assert!(
+            thinking_line.ends_with("; observedLevel=extra-high"),
+            "{thinking_line}"
+        );
     }
 }
 #[cfg(test)]
