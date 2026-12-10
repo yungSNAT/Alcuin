@@ -449,7 +449,7 @@ static LIMIT: LazyLock<regex::Regex> =
     LazyLock::new(|| regex::Regex::new(r"(?-u:\b)limits?(?-u:\b)").expect("limit pattern"));
 static TOO_LONG: LazyLock<regex::Regex> = LazyLock::new(|| {
     regex::Regex::new(
-        r"(?-u:\b)(message (you submitted |is )?(was )?too long|too long please|exceeds? (the )?maximum (message )?length|prompt is too long|reduce (the )?length of (your )?message)(?-u:\b)",
+        r"(?-u:\b)(message (you submitted )?(is |was )?too long|too long please|exceeds? (the )?maximum (message )?length|prompt is too long|reduce (the )?length of (your )?message)(?-u:\b)",
     )
     .expect("too long pattern")
 });
@@ -676,6 +676,7 @@ mod too_long_tests {
     fn message_too_long_warnings_classify_and_hold_retry_back() {
         let samples = [
             "The message you submitted was too long, please reload the conversation and submit something shorter.",
+            "The message you submitted is too long for this model.",
             "Your prompt is too long for this model.",
             "Input exceeds the maximum length.",
         ];
