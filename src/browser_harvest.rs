@@ -210,9 +210,7 @@ fn inspect(
                 }
                 add(&mut captured, &source, id);
             }
-            if directory.require_matches(artifact_dir).is_err() {
-                unverified.push("artifact-directory".into());
-            }
+            record_directory_mismatch(&directory, artifact_dir, &mut unverified);
         }
         Err(_)
             if !matches!(fs::symlink_metadata(artifact_dir), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
@@ -382,6 +380,36 @@ fn persist_with(
         Ok(Some(patch))
     })?;
     Ok(result.expect("committed harvest integrity"))
+}
+
+fn record_directory_mismatch(
+    directory: &NativeEntry,
+    artifact_dir: &Path,
+    unverified: &mut Vec<String>,
+) {
+    if directory.require_matches(artifact_dir).is_err() {
+        unverified.push("artifact-directory".into());
+    }
+}
+
+#[cfg(test)]
+mod directory_mismatch_tests {
+    use super::*;
+
+    #[test]
+    fn record_directory_mismatch_flags_replaced_directory() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("artifacts");
+        fs::create_dir(&dir).unwrap();
+        let entry = NativeEntry::open(&dir, true).unwrap();
+        let mut unverified = Vec::new();
+        record_directory_mismatch(&entry, &dir, &mut unverified);
+        assert!(unverified.is_empty());
+        let other = root.path().join("other");
+        fs::create_dir(&other).unwrap();
+        record_directory_mismatch(&entry, &other, &mut unverified);
+        assert_eq!(unverified, vec!["artifact-directory".to_string()]);
+    }
 }
 
 #[cfg(test)]

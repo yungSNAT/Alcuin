@@ -1383,9 +1383,8 @@ impl RendererReservation {
                 && model.extra.get("ownerKey") == Some(owner),
             "Model changed while selecting effort"
         );
-        let mut thinking: ThinkingEvidence = serde_json::from_value(
-            json!({"verified":true,"strictFailClosed":true,"source":"chatgpt-thinking-picker","requestedLevel":level,"resolvedLabel":if level == "pro" {"Pro"} else {"Extra High"},"observation":effort,"observedModelLabel":observed["label"],"capturedAt":timestamp()}),
-        )?;
+        let payload = json!({"verified":true,"strictFailClosed":true,"source":"chatgpt-thinking-picker","requestedLevel":level,"resolvedLabel":if level == "pro" {"Pro"} else {"Extra High"},"observation":effort,"observedModelLabel":observed["label"],"capturedAt":timestamp()});
+        let mut thinking: ThinkingEvidence = serde_json::from_value(payload)?;
         if let Value::Object(selection) = selection {
             thinking.extra.extend(selection);
         }

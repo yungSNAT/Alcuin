@@ -372,18 +372,7 @@ impl CopyBudget<'_> {
     }
 }
 
-pub(crate) fn copy_profile(
-    source: &Path,
-    dest: &TemporaryProfile,
-    requested: Option<&str>,
-    deadline: Instant,
-    cancel: &CancellationToken,
-) -> Result<String> {
-    check(deadline, cancel)?;
-    ensure!(
-        source.is_absolute(),
-        "Chrome profile source must resolve to an absolute path"
-    );
+fn normalize_source_path(source: &Path) -> PathBuf {
     let mut resolved = PathBuf::new();
     for component in source.components() {
         match component {
@@ -396,6 +385,22 @@ pub(crate) fn copy_profile(
             _ => resolved.push(component),
         }
     }
+    resolved
+}
+
+pub(crate) fn copy_profile(
+    source: &Path,
+    dest: &TemporaryProfile,
+    requested: Option<&str>,
+    deadline: Instant,
+    cancel: &CancellationToken,
+) -> Result<String> {
+    check(deadline, cancel)?;
+    ensure!(
+        source.is_absolute(),
+        "Chrome profile source must resolve to an absolute path"
+    );
+    let resolved = normalize_source_path(source);
     let source = resolved.as_path();
     // Capture every source ancestor before reading any session-bearing file.
     // Every ancestor of an absolute path is rooted; a bare drive prefix is not one.
@@ -723,6 +728,13 @@ mod tests {
             .is_err()
         );
         assert_eq!(fs::read(&foreign).unwrap(), b"PUBLIC preserve");
+    }
+    #[test]
+    fn normalize_source_path_drops_curdir_and_resolves_parentdir() {
+        assert_eq!(
+            normalize_source_path(Path::new("./alpha/beta/../gamma")),
+            PathBuf::from("alpha/gamma")
+        );
     }
 }
 #[cfg(test)]

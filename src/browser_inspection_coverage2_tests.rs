@@ -5,10 +5,11 @@ const TARGET_ID: &str = "PUBLIC-inspection-target";
 const SETUP_TIMEOUT: Duration = Duration::from_secs(1);
 
 async fn scripted_target(
-    evaluate: impl Fn() -> Reply + Copy + Send + 'static,
+    evaluate: impl Fn() -> Reply + Clone + Send + 'static,
 ) -> (InspectionTarget, [Browser; 2]) {
+    let eval_page = evaluate.clone();
     let page = browser(json!([]), move |request| match request.method.as_str() {
-        "Runtime.evaluate" => evaluate(),
+        "Runtime.evaluate" => eval_page(),
         _ => Reply::ok(),
     })
     .await;
@@ -98,14 +99,15 @@ async fn live_records_a_detached_tab_without_retiring_it() {
         reference: Some(TARGET_ID.into()),
         ..Default::default()
     };
-    let mut status = Vec::new();
+    let status = std::cell::RefCell::new(Vec::new());
+    let mut log = |line: &str| status.borrow_mut().push(line.to_owned());
     let snapshot = live(
         &store,
         id,
         &options,
         &Environment::new(),
         &CancellationToken::new(),
-        |line| status.push(line.to_owned()),
+        &mut log,
     )
     .await
     .unwrap();
@@ -113,8 +115,8 @@ async fn live_records_a_detached_tab_without_retiring_it() {
     assert_renderer_was_queried(&peers);
     assert_eq!(snapshot.tab["state"], "detached");
     assert_eq!(snapshot.integrity.status, "unverified");
-    assert_eq!(status.len(), 1);
-    assert!(status[0].contains("state=detached"));
+    assert_eq!(status.borrow().len(), 1);
+    assert!(status.borrow()[0].contains("state=detached"));
     let saved = store.require(id).unwrap();
     assert_eq!(saved["browser"]["harvest"]["targetId"], TARGET_ID);
     assert_eq!(saved["browser"]["harvest"]["state"], "detached");
@@ -126,6 +128,34 @@ async fn live_records_a_detached_tab_without_retiring_it() {
             .iter()
             .all(|command| command["method"] != "Target.closeTarget")
     }));
+
+    let meta_path = store.directory(id).unwrap().join("meta.json");
+    let (failing_target, _failing_peers) = scripted_target(move || {
+        let _ = std::fs::remove_file(&meta_path);
+        Reply::value(json!({"loginButtonExists": true}))
+    })
+    .await;
+    store
+        .update(id, |_| {
+            Ok(Some(json!({"browser":{"runtime":{
+                "chromeHost":failing_target.endpoint.host,
+                "chromePort":failing_target.endpoint.port
+            }}})))
+        })
+        .unwrap();
+    assert!(
+        live(
+            &store,
+            id,
+            &options,
+            &Environment::new(),
+            &CancellationToken::new(),
+            &mut log,
+        )
+        .await
+        .is_err()
+    );
+    assert_eq!(status.borrow().len(), 1);
 }
 
 #[tokio::test]

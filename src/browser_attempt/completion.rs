@@ -10,12 +10,8 @@ impl Parent {
     pub(crate) fn complete(&self, cancel: &CancellationToken) -> Result<Value> {
         let snapshot = self.store.require(&self.id)?;
         self.require(&snapshot, cancel)?;
-        adoption::require_selected_until(
-            &self.store,
-            &self.id,
-            cancel,
-            self.witness.recovery_deadline(),
-        )?;
+        let deadline = self.witness.recovery_deadline();
+        adoption::require_selected_until(&self.store, &self.id, cancel, deadline)?;
         ensure!(
             snapshot["browser"]["remoteDelivery"].is_null(),
             "Remote consultation requires delivery acknowledgement"
@@ -25,20 +21,12 @@ impl Parent {
             .context("Consultation model missing")?;
         let receipt: crate::artifacts::CaptureReceipt =
             serde_json::from_value(snapshot["browser"]["capturedAnswer"].clone())?;
-        let text = String::from_utf8(crate::artifacts::verify_capture_until(
-            &self.store,
-            &receipt,
-            Some(cancel),
-            self.witness.recovery_deadline(),
-        )?)?;
+        let cap_res =
+            crate::artifacts::verify_capture_until(&self.store, &receipt, Some(cancel), deadline);
+        let text = String::from_utf8(cap_res?)?;
         let require = |current: &Value, run: Option<&Value>| -> Result<()> {
             self.require(current, cancel)?;
-            adoption::require_selected_until(
-                &self.store,
-                &self.id,
-                cancel,
-                self.witness.recovery_deadline(),
-            )?;
+            adoption::require_selected_until(&self.store, &self.id, cancel, deadline)?;
             ensure!(
                 run.is_none_or(|run| !crate::sessions::terminal(
                     run["status"].as_str().unwrap_or("")
@@ -56,9 +44,8 @@ impl Parent {
             .cloned()
             .unwrap_or_default();
         warnings.extend(added.iter().cloned());
-        let link: Link = serde_json::from_value(
-            snapshot["browser"]["consultation"]["adoption"]["link"].clone(),
-        )?;
+        let raw_link = snapshot["browser"]["consultation"]["adoption"]["link"].clone();
+        let link: Link = serde_json::from_value(raw_link)?;
         let view = adoption::with_conversation(&snapshot, &self.store.require(&link.child_id)?);
         let (archive, line) = crate::browser_log::archive(&view);
         let block = line + &crate::browser_log::completion(&snapshot, &committed, &warnings, &text);
@@ -67,10 +54,8 @@ impl Parent {
         self.store
             .update_session_and_model(&self.id, model, |current, run| {
                 require(current, run)?;
-                let (status, response) = crate::browser_log::answer_outcome(
-                    &run.map_or(Value::Null, |run| run["response"].clone()),
-                    incomplete,
-                )?;
+                let prev = run.map_or(Value::Null, |run| run["response"].clone());
+                let (status, response) = crate::browser_log::answer_outcome(&prev, incomplete)?;
                 let completed = timestamp();
                 // Recovery reopens a completed session only; a partial one stays as saved.
                 let mut changes = json!({"status":status,"completedAt":completed,"recoveryRequired":incomplete.is_none()});
@@ -189,10 +174,8 @@ pub(crate) fn complete_selected(
         Ok(Some((changes,Some(json!({"status":"completed","completedAt":completed,"response":merge_object(&run.map_or(Value::Null,|run|run["response"].clone()),&json!({"status":"completed"}))})))))
     })?;
     acknowledged_parent(store, id, cancel)?;
-    let committed = journal.commit(
-        &creator,
-        &commitment(store, &journal, &creator, &completed, &parent)?,
-    )?;
+    let next_commit = commitment(store, &journal, &creator, &completed, &parent)?;
+    let committed = journal.commit(&creator, &next_commit)?;
     journal.finalise(&committed)?;
     Ok(completed)
 }
@@ -375,9 +358,7 @@ pub(crate) async fn settle_selected_saved(
         let browser = endpoint.connect(Duration::from_secs(1), cancel).await?;
         let retired =
             settle_selected_once(store, id, &browser, &endpoint, cancel, Some(&check)).await;
-        if let Err(error) = browser.disconnect_and_wait(Duration::from_secs(1)).await {
-            eprintln!("Selected child connection cleanup remains pending: {error:#}");
-        }
+        log_disconnect_pending(browser.disconnect_and_wait(Duration::from_secs(1)).await);
         retired
     })
     .await;
@@ -387,6 +368,21 @@ pub(crate) async fn settle_selected_saved(
     ))
     .await;
     result
+}
+fn log_disconnect_pending(result: Result<()>) {
+    if let Err(error) = result {
+        eprintln!("Selected child connection cleanup remains pending: {error:#}");
+    }
+}
+#[cfg(test)]
+mod disconnect_log_tests {
+    use super::*;
+
+    #[test]
+    fn log_disconnect_pending_handles_ok_and_err() {
+        log_disconnect_pending(Ok(()));
+        log_disconnect_pending(Err(anyhow::anyhow!("timeout")));
+    }
 }
 #[cfg(test)]
 #[path = "completion_coverage_tests.rs"]

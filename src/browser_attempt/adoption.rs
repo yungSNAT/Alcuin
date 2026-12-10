@@ -169,11 +169,15 @@ fn capture(
             child,
             &runtime["acceptedObservation"],
         )?,
-        Provider::Grok => crate::browser_grok::accept_saved_answer(
-            &browser_runner::request(store, &link.child_id)?,
-            child,
-            &runtime["acceptedObservation"],
-        )?,
+        Provider::Grok => {
+            let req = browser_runner::request(store, &link.child_id)?;
+            let accepted = crate::browser_grok::accept_saved_answer(
+                &req,
+                child,
+                &runtime["acceptedObservation"],
+            );
+            accepted?
+        }
     }
     let creator = &runtime["ownedRecoveryTarget"]["creator"];
     let journal = TargetJournal::open(store)?;
@@ -269,9 +273,7 @@ fn copy_artifact(
         .as_object_mut()
         .context("Artifact metadata is not an object")?
         .remove("cleanupWarning");
-    if let Some(warning) = &publication.cleanup_error {
-        result["cleanupWarning"] = json!(warning);
-    }
+    attach_cleanup_warning(&mut result, publication.cleanup_error.as_deref());
     Ok(result)
 }
 
@@ -384,14 +386,10 @@ pub(super) fn require_captured(
                 .extension()
                 .and_then(|value| value.to_str())
                 .context("Captured image extension missing")?;
-            ensure!(
-                path == crate::browser_images::sibling_path(
-                    &cwd.join(requested),
-                    image_index,
-                    extension
-                )?,
-                "Captured image destination changed"
-            );
+            let expected_res =
+                crate::browser_images::sibling_path(&cwd.join(requested), image_index, extension);
+            let expected_path = expected_res?;
+            ensure!(path == expected_path, "Captured image destination changed");
         } else {
             ensure!(
                 path.parent() == Some(destination_root.as_path()),
@@ -621,14 +619,9 @@ impl Parent {
         );
         let child = self.store.stored_for_update(child_id)?;
         witness.require(&child)?;
+        let deadline = witness.recovery_deadline();
         let original = if resume {
-            require_reserved(
-                &self.store,
-                &parent,
-                &child,
-                cancel,
-                witness.recovery_deadline(),
-            )?
+            require_reserved(&self.store, &parent, &child, cancel, deadline)?
         } else {
             capture(
                 &self.store,
@@ -700,15 +693,18 @@ impl Parent {
             } else {
                 destination_root.join(crate::browser_output::filename(&filename))
             };
-            let copy = copy_artifact(
+            let unique = artifact["kind"] != "image" || image_destination.is_none();
+            let resumed = resume.then_some(adopted.as_slice());
+            let copy_res = copy_artifact(
                 &source_root,
                 artifact,
                 &destination,
-                artifact["kind"] != "image" || image_destination.is_none(),
-                resume.then_some(adopted.as_slice()),
+                unique,
+                resumed,
                 cancel,
-                witness.recovery_deadline(),
-            )?;
+                deadline,
+            );
+            let copy = copy_res?;
             mappings.push((
                 artifact["path"]
                     .as_str()
@@ -730,14 +726,15 @@ impl Parent {
             image_destination.is_none() || image_index > 0,
             "Required consultation images are missing"
         );
-        let receipt = parent_capture(
+        let receipt_res = parent_capture(
             &self.store,
             &self.id,
             markdown.as_bytes(),
             resume,
             cancel,
-            witness.recovery_deadline(),
-        )?;
+            deadline,
+        );
+        let receipt = receipt_res?;
         phase("parent-file")?;
         let mut captured_state = self.state.clone();
         captured_state["adoption"]["phase"] = json!("captured");
@@ -764,13 +761,8 @@ impl Parent {
         self.require(&parent, cancel)?;
         let child = self.store.require(child_id)?;
         witness.require(&child)?;
-        let markdown = require_captured(
-            &self.store,
-            &parent,
-            &child,
-            cancel,
-            witness.recovery_deadline(),
-        )?;
+        let deadline = witness.recovery_deadline();
+        let markdown = require_captured(&self.store, &parent, &child, cancel, deadline)?;
         let receipt: CaptureReceipt =
             serde_json::from_value(parent["browser"]["capturedAnswer"].clone())?;
         let link: Link =
@@ -813,11 +805,15 @@ impl Parent {
             // Reference saveOptionalArtifact: the transcript is sealed with the parent outputs.
             let view=with_conversation(&merge_object(current,&json!({"artifacts":rows})),&child);
             if browser_runner::transcript::wanted(&view) {
-                match browser_runner::transcript::save(&self.store,&self.id,&view,&prompt,&String::from_utf8_lossy(&markdown),cancel) {
-                    Ok(saved) => rows.extend(saved),
-                    Err(error) if !cancel.is_cancelled() => failure=Some(error),
-                    Err(error) => return Err(error),
-                }
+                let saved = browser_runner::transcript::save(
+                    &self.store,
+                    &self.id,
+                    &view,
+                    &prompt,
+                    &String::from_utf8_lossy(&markdown),
+                    cancel,
+                );
+                record_transcript_save(saved, cancel, &mut rows, &mut failure)?;
             }
             let proposed=merge_object(current,&json!({"artifacts":rows,"browser":merge_object(&current["browser"],&changes)}));
             verify_outputs(&self.store,&proposed,cancel,witness.recovery_deadline())?;
@@ -829,11 +825,9 @@ impl Parent {
         })?;
         self.state = selected_state;
         if let Some(error) = failure {
-            self.store.append_log(
-                &self.id,
-                selected["model"].as_str(),
-                &format!("[browser] Failed to save session artifact: {error:#}\n"),
-            )?;
+            let line = format!("[browser] Failed to save session artifact: {error:#}\n");
+            self.store
+                .append_log(&self.id, selected["model"].as_str(), &line)?;
         }
         require_selected_until(&self.store, &self.id, cancel, witness.recovery_deadline())?;
         Ok(selected)
@@ -916,12 +910,8 @@ pub(crate) fn captured_selected_until(
         crate::remote_protocol::captured_until(store, &link.child_id, cancel, deadline)?;
     let receipt: CaptureReceipt =
         serde_json::from_value(parent["browser"]["capturedAnswer"].clone())?;
-    result["answerMarkdown"] = json!(String::from_utf8(artifacts::verify_capture_until(
-        store,
-        &receipt,
-        Some(cancel),
-        deadline
-    )?)?);
+    let bytes = artifacts::verify_capture_until(store, &receipt, Some(cancel), deadline)?;
+    result["answerMarkdown"] = json!(String::from_utf8(bytes)?);
     result["artifacts"] = parent["artifacts"].clone();
     result["selectedAttempt"] = parent["browser"]["consultation"]["selected"].clone();
     result["provider"] = json!(link.provider);
@@ -967,12 +957,8 @@ impl Parent {
                 && self.state["callbackIssued"] == false,
             "Consultation delivery was already attempted or changed"
         );
-        let captured = captured_selected_until(
-            &self.store,
-            &self.id,
-            cancel,
-            self.witness.recovery_deadline(),
-        )?;
+        let deadline = self.witness.recovery_deadline();
+        let captured = captured_selected_until(&self.store, &self.id, cancel, deadline)?;
         let mut state = self.state.clone();
         state["callbackIssued"] = json!(true);
         self.store.update(&self.id,|current| {
@@ -1020,6 +1006,63 @@ mod tests {
             );
         }
     }
+    #[test]
+    fn cleanup_warning_and_transcript_save_helpers_handle_all_branches() {
+        let mut value = json!({});
+        attach_cleanup_warning(&mut value, None);
+        assert!(value.get("cleanupWarning").is_none());
+        attach_cleanup_warning(&mut value, Some("staging left"));
+        assert_eq!(value["cleanupWarning"], "staging left");
+
+        let cancel = CancellationToken::new();
+        let mut rows = Vec::new();
+        let mut failure = None;
+        record_transcript_save(
+            Ok(vec![json!({"kind":"transcript"})]),
+            &cancel,
+            &mut rows,
+            &mut failure,
+        )
+        .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert!(failure.is_none());
+        record_transcript_save(
+            Err(anyhow::anyhow!("disk full")),
+            &cancel,
+            &mut rows,
+            &mut failure,
+        )
+        .unwrap();
+        assert!(failure.is_some());
+        cancel.cancel();
+        assert!(
+            record_transcript_save(
+                Err(anyhow::anyhow!("cancelled")),
+                &cancel,
+                &mut rows,
+                &mut failure
+            )
+            .is_err()
+        );
+    }
+}
+fn attach_cleanup_warning(result: &mut Value, warning: Option<&str>) {
+    if let Some(warning) = warning {
+        result["cleanupWarning"] = json!(warning);
+    }
+}
+fn record_transcript_save(
+    saved: Result<Vec<Value>>,
+    cancel: &CancellationToken,
+    rows: &mut Vec<Value>,
+    failure: &mut Option<anyhow::Error>,
+) -> Result<()> {
+    match saved {
+        Ok(saved) => rows.extend(saved),
+        Err(error) if !cancel.is_cancelled() => *failure = Some(error),
+        Err(error) => return Err(error),
+    }
+    Ok(())
 }
 #[cfg(test)]
 #[path = "adoption_coverage2_tests.rs"]

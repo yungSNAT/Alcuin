@@ -77,13 +77,11 @@ impl CookieBootstrap {
         if raw.is_empty() || raw.len() > MAX_COOKIE_INPUT {
             return Ok(None);
         }
-        if allow_file {
-            let path = cwd.join(raw);
-            if let Ok(file) = File::open(path)
-                && let Some(batch) = Self::from_file(file, source)?
-            {
-                return Ok(Some(batch));
-            }
+        if allow_file
+            && let Ok(file) = File::open(cwd.join(raw))
+            && let Some(batch) = Self::from_file(file, source)?
+        {
+            return Ok(Some(batch));
         }
         Self::parse(raw, source)
     }
@@ -397,16 +395,19 @@ async fn read_chrome(
     let deadline = std::time::Instant::now() + attempt;
     let rows =
         crate::browser_cookie_loader::read_native(config, env, cwd, deadline, cancel).await?;
+    let destination = config["chatgptUrl"]
+        .as_str()
+        .or(config["url"].as_str())
+        .unwrap_or("https://chatgpt.com/");
+    profile_cookies_from_rows(rows, destination)
+}
+fn profile_cookies_from_rows(rows: Vec<Value>, destination: &str) -> Result<CookieBootstrap> {
     let cookies = serde_json::from_value(Value::Array(rows))
         .map_err(|_| anyhow::anyhow!("Chrome cookie extraction produced unsupported fields"))?;
     let batch = CookieBootstrap {
         source: "chrome-profile".into(),
         cookies,
     };
-    let destination = config["chatgptUrl"]
-        .as_str()
-        .or(config["url"].as_str())
-        .unwrap_or("https://chatgpt.com/");
     ensure!(
         !batch.parameters(destination)?.is_empty(),
         NO_PROFILE_COOKIES
@@ -616,16 +617,14 @@ pub(crate) fn encode_start_gate(
         return Ok(b"ready\n".to_vec());
     };
     let mut bytes = b"cookies-v1\n".to_vec();
-    serde_json::to_writer(
-        &mut bytes,
-        &CookieGate {
-            version: 1,
-            session_id: session.into(),
-            process_identity: identity.clone(),
-            source: batch.source.clone(),
-            cookies: batch.cookies.clone(),
-        },
-    )?;
+    let gate = CookieGate {
+        version: 1,
+        session_id: session.into(),
+        process_identity: identity.clone(),
+        source: batch.source.clone(),
+        cookies: batch.cookies.clone(),
+    };
+    serde_json::to_writer(&mut bytes, &gate)?;
     ensure!(
         bytes.len() <= MAX_START_GATE,
         "Cookie bootstrap start payload exceeds its limit"
@@ -1639,6 +1638,21 @@ mod tests {
                 ]
             );
         }
+    }
+    #[test]
+    fn candidate_falls_back_to_inline_parsing_when_file_absent_and_empty_profile_cookies_refuse() {
+        let dir = tempfile::tempdir().unwrap();
+        let parsed = CookieBootstrap::candidate(
+            r#"[{"name":"__Secure-next-auth.session-token","value":"PUBLIC","domain":".chatgpt.com","path":"/"}]"#,
+            "inline",
+            true,
+            dir.path(),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(parsed.source, "inline");
+        let err = profile_cookies_from_rows(Vec::new(), "https://chatgpt.com/").unwrap_err();
+        assert!(err.to_string().contains(NO_PROFILE_COOKIES), "{err:#}");
     }
 }
 #[cfg(test)]

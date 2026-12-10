@@ -176,14 +176,6 @@ impl Directory {
                     unix::ffi::{OsStrExt, OsStringExt},
                 },
             };
-            struct Listing(*mut libc::DIR);
-            impl Drop for Listing {
-                fn drop(&mut self) {
-                    unsafe {
-                        libc::closedir(self.0);
-                    }
-                }
-            }
             // Open a fresh description so repeated enumeration does not share the retained fd's offset.
             let dot = c".";
             let fd = unsafe {
@@ -198,14 +190,7 @@ impl Directory {
                 "Cannot enumerate private profile: {}",
                 std::io::Error::last_os_error()
             );
-            let listing = unsafe { libc::fdopendir(fd) };
-            if listing.is_null() {
-                unsafe {
-                    libc::close(fd);
-                }
-                return Err(std::io::Error::last_os_error().into());
-            }
-            let listing = Listing(listing);
+            let listing = open_dir_listing(fd)?;
             loop {
                 budget(deadline)?;
                 let row = unsafe { libc::readdir(listing.0) };
@@ -343,6 +328,38 @@ fn delete_handle(file: &File) -> Result<()> {
     );
     Ok(())
 }
+#[cfg(unix)]
+struct Listing(*mut libc::DIR);
+#[cfg(unix)]
+impl Drop for Listing {
+    fn drop(&mut self) {
+        unsafe {
+            libc::closedir(self.0);
+        }
+    }
+}
+#[cfg(unix)]
+fn open_dir_listing(fd: libc::c_int) -> Result<Listing> {
+    let listing = unsafe { libc::fdopendir(fd) };
+    if listing.is_null() {
+        unsafe {
+            libc::close(fd);
+        }
+        return Err(std::io::Error::last_os_error().into());
+    }
+    Ok(Listing(listing))
+}
+
+#[cfg(all(test, unix))]
+mod listing_tests {
+    use super::*;
+
+    #[test]
+    fn open_dir_listing_rejects_invalid_fd() {
+        assert!(open_dir_listing(-1).is_err());
+    }
+}
+
 #[cfg(test)]
 #[path = "browser_profile_tree_coverage_tests.rs"]
 mod coverage_tests;

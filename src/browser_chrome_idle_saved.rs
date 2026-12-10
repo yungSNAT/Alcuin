@@ -115,14 +115,11 @@ impl ChromeConnection {
             .as_ref()
             .context("Persistent native identity is missing")?;
         let profile_identity = NativeEntry::open(profile.path(), true)?.identity;
-        let parent_identity = NativeEntry::open(
-            profile
-                .path()
-                .parent()
-                .context("Persistent profile parent is missing")?,
-            true,
-        )?
-        .identity;
+        let parent_dir = profile
+            .path()
+            .parent()
+            .context("Persistent profile parent is missing")?;
+        let parent_identity = NativeEntry::open(parent_dir, true)?.identity;
         let (launch, digest) = launch(profile.path())?;
         ensure!(
             launch.version == 1
@@ -208,11 +205,12 @@ fn require_session(
             "Persistent disposal requires completed, confirmed target retirement"
         );
     }
-    fresh_retirement::require_profile_binding(
+    let binding = fresh_retirement::require_profile_binding(
         &owner.profile,
         &owner.profile_identity,
         &creator["lease"]["profileDir"],
-    )?;
+    );
+    binding?;
     journal.verify(&record)?;
     Ok((meta, record))
 }
@@ -292,13 +290,11 @@ pub(crate) async fn retire_saved_idle(
     require_session(store, session, &owner, receipt, true)?;
     owner.endpoint.validate()?;
     let exclusion = startup_admission(remaining(deadline)?, &CancellationToken::new()).await?;
-    let parent = NativeEntry::open(
-        owner
-            .profile
-            .parent()
-            .context("Persistent profile parent is missing")?,
-        true,
-    )?;
+    let owner_parent = owner
+        .profile
+        .parent()
+        .context("Persistent profile parent is missing")?;
+    let parent = NativeEntry::open(owner_parent, true)?;
     ensure!(
         parent.identity == owner.parent_identity,
         "Persistent profile parent changed"
@@ -361,74 +357,70 @@ pub(crate) async fn retire_saved_idle(
             })
             .transpose()?
             .unwrap_or_default();
-    match owner.process_identity.liveness() {
-        Liveness::Alive => {
-            ensure!(
-                read_devtools_endpoint(&owner.profile)?.as_ref() == Some(&owner.endpoint),
-                "Persistent Chrome endpoint changed"
-            );
-            let browser = owner
-                .endpoint
-                .connect_admitted(remaining(deadline)?, &CancellationToken::new())
-                .await?;
-            let result = async {
-                observed = fresh_retirement::qualify_processes(&browser,&owner.profile,&owner.process_identity,deadline).await?;
-                // Pending startup discovery accepts only the exact nonce recorded
-                // at process launch. A separately proven last-page survivor is
-                // checked below, rather than becoming a general blank allowance.
-                if owner.startup.target.is_none() {
-                    let rows = browser.call("Target.getTargets",json!({}),remaining(deadline)?,&CancellationToken::new()).await?;
-                    let found=rows["targetInfos"].as_array().context("Persistent startup inventory is missing")?.iter()
-                        .filter(|row|row["type"]=="page" && row["url"]==owner.startup.url).collect::<Vec<_>>();
-                    ensure!(found.len()<=1,"Persistent startup nonce is ambiguous");
-                    if let Some(row)=found.first() {owner.startup.target=Some(row["targetId"].as_str().filter(|id|crate::browser_target::valid_id(id)).context("Persistent startup ID is invalid")?.into());}
-                }
-                let survivor_receipt = &meta["browser"]["runtime"]["persistentDisposalSurvivor"];
-                let survivor_id = if survivor_receipt.is_null() {None} else {
-                    let id=survivor_receipt["targetId"].as_str().context("Persistent survivor target is missing")?;
-                    ensure!(*survivor_receipt==survivor(receipt,&record,id)?,"Persistent survivor provenance changed");Some(id)
-                };
-                let completed = require_session(store,session,&owner,receipt,true)?.0;
-                store.update_until(session,deadline,|current|{
-                    ensure!(current==&completed,"Persistent disposal outcome changed before close");
-                    let mut disposal=json!({"version":1,"disposition":"closing","profileRetained":true,"observedProcesses":observed});
-                    if let Some(target)=&owner.startup.target {disposal["startupTarget"]=json!(target);}
-                    Ok(Some(json!({"browser":merge_object(&current["browser"],&json!({"runtime":merge_object(&current["browser"]["runtime"],&json!({"persistentBrowserDisposal":disposal}))}))})))
-                })?;
-                require_session(store,session,&owner,receipt,true)?;
-                profile.check()?;parent.require_matches(owner.profile.parent().context("Persistent profile parent is missing")?)?;
-                ensure!(launch(&owner.profile)?.1==owner.launch_sha256,"Persistent launch changed before close");
-                // close_proven_targets accepts the inventory once before any close and again
-                // just before each close. Failures before a second acceptance are refusals,
-                // not a pending exit, and earn no retry.
-                let accepted = std::sync::atomic::AtomicU32::new(0);
-                let closed = fresh_retirement::close_proven_targets(&browser,&owner.process_identity,deadline,&|rows| {
-                    require_inventory(&owner.startup,survivor_id,rows)?;
-                    accepted.fetch_add(1,std::sync::atomic::Ordering::Relaxed);
-                    Ok(())
-                }).await;
-                let pending = || ExitPending::new(&owner.process_identity,&observed);
-                if let Err(error) = closed {
-                    return Err(if accepted.into_inner()>=2 {error.context(pending())} else {error});
-                }
-                #[cfg(test)]
-                if TEST_SLOW_EXIT.replace(false) {
-                    return Err(anyhow::anyhow!("PUBLIC injected slow natural exit").context(pending()));
-                }
-                fresh_retirement::wait_native_exit(&owner.process_identity,deadline).await.context(pending())?;
-                Ok::<_,anyhow::Error>(())
-            }.await;
-            let _ = browser
-                .disconnect_and_wait(
-                    deadline
-                        .saturating_duration_since(Instant::now())
-                        .min(Duration::from_millis(250)),
-                )
-                .await;
-            result?;
-        }
-        Liveness::Dead => {}
-        Liveness::Unknown => bail!("Persistent Chrome native identity is unknown; retaining it"),
+    if require_known_persistent_liveness(owner.process_identity.liveness())? {
+        ensure!(
+            read_devtools_endpoint(&owner.profile)?.as_ref() == Some(&owner.endpoint),
+            "Persistent Chrome endpoint changed"
+        );
+        let browser = owner
+            .endpoint
+            .connect_admitted(remaining(deadline)?, &CancellationToken::new())
+            .await?;
+        let result = async {
+            observed = fresh_retirement::qualify_processes(&browser,&owner.profile,&owner.process_identity,deadline).await?;
+            // Pending startup discovery accepts only the exact nonce recorded
+            // at process launch. A separately proven last-page survivor is
+            // checked below, rather than becoming a general blank allowance.
+            if owner.startup.target.is_none() {
+                let rows = browser.call("Target.getTargets",json!({}),remaining(deadline)?,&CancellationToken::new()).await?;
+                let found=rows["targetInfos"].as_array().context("Persistent startup inventory is missing")?.iter()
+                    .filter(|row|row["type"]=="page" && row["url"]==owner.startup.url).collect::<Vec<_>>();
+                ensure!(found.len()<=1,"Persistent startup nonce is ambiguous");
+                if let Some(row)=found.first() {owner.startup.target=Some(row["targetId"].as_str().filter(|id|crate::browser_target::valid_id(id)).context("Persistent startup ID is invalid")?.into());}
+            }
+            let survivor_receipt = &meta["browser"]["runtime"]["persistentDisposalSurvivor"];
+            let survivor_id = if survivor_receipt.is_null() {None} else {
+                let id=survivor_receipt["targetId"].as_str().context("Persistent survivor target is missing")?;
+                ensure!(*survivor_receipt==survivor(receipt,&record,id)?,"Persistent survivor provenance changed");Some(id)
+            };
+            let completed = require_session(store,session,&owner,receipt,true)?.0;
+            store.update_until(session,deadline,|current|{
+                ensure!(current==&completed,"Persistent disposal outcome changed before close");
+                let mut disposal=json!({"version":1,"disposition":"closing","profileRetained":true,"observedProcesses":observed});
+                if let Some(target)=&owner.startup.target {disposal["startupTarget"]=json!(target);}
+                Ok(Some(json!({"browser":merge_object(&current["browser"],&json!({"runtime":merge_object(&current["browser"]["runtime"],&json!({"persistentBrowserDisposal":disposal}))}))})))
+            })?;
+            require_session(store,session,&owner,receipt,true)?;
+            profile.check()?;parent.require_matches(owner.profile.parent().context("Persistent profile parent is missing")?)?;
+            ensure!(launch(&owner.profile)?.1==owner.launch_sha256,"Persistent launch changed before close");
+            // close_proven_targets accepts the inventory once before any close and again
+            // just before each close. Failures before a second acceptance are refusals,
+            // not a pending exit, and earn no retry.
+            let accepted = std::sync::atomic::AtomicU32::new(0);
+            let closed = fresh_retirement::close_proven_targets(&browser,&owner.process_identity,deadline,&|rows| {
+                require_inventory(&owner.startup,survivor_id,rows)?;
+                accepted.fetch_add(1,std::sync::atomic::Ordering::Relaxed);
+                Ok(())
+            }).await;
+            let pending = || ExitPending::new(&owner.process_identity,&observed);
+            if let Err(error) = closed {
+                return Err(if accepted.into_inner()>=2 {error.context(pending())} else {error});
+            }
+            #[cfg(test)]
+            if TEST_SLOW_EXIT.replace(false) {
+                return Err(anyhow::anyhow!("PUBLIC injected slow natural exit").context(pending()));
+            }
+            fresh_retirement::wait_native_exit(&owner.process_identity,deadline).await.context(pending())?;
+            Ok::<_,anyhow::Error>(())
+        }.await;
+        let _ = browser
+            .disconnect_and_wait(
+                deadline
+                    .saturating_duration_since(Instant::now())
+                    .min(Duration::from_millis(250)),
+            )
+            .await;
+        result?;
     }
     let release = |admission: DirectoryLock, bringup: DirectoryLock, exclusion: DirectoryLock| {
         // The exit waits may have used the whole budget; releasing needs its own.
@@ -438,31 +430,23 @@ pub(crate) async fn retire_saved_idle(
         exclusion.release_until(deadline)
     };
     if observed.is_empty() {
-        // Chrome exited before any attempt saved its helpers (closed by the user or crashed).
-        // Nothing remains to close; record that without claiming a natural exit.
-        ensure!(
+        return finalize_exited_unverified(
+            &profile,
             profile_processes(&owner.profile).is_ok_and(|owners| owners.is_empty()),
-            "Persistent native descendant exit evidence is unavailable"
+            || {
+                require_session(store, session, &owner, receipt, true)?;
+                Ok(())
+            },
+            || release(admission, bringup, exclusion),
         );
-        profile.check()?;
-        require_session(store, session, &owner, receipt, true)?;
-        release(admission, bringup, exclusion)?;
-        return Ok(Some(
-            json!({"version":1,"disposition":"exited-unverified","profileRetained":true,"naturalExit":false}),
-        ));
     }
-    loop {
-        if observed
+    wait_for_descendants(deadline, &owner.process_identity, &observed, || {
+        observed
             .iter()
             .all(|process| process.liveness() == Liveness::Dead)
             && profile_processes(&owner.profile).is_ok_and(|owners| owners.is_empty())
-        {
-            break;
-        }
-        let left =
-            remaining(deadline).context(ExitPending::new(&owner.process_identity, &observed))?;
-        tokio::time::sleep(left.min(Duration::from_millis(25))).await;
-    }
+    })
+    .await?;
     profile.check()?;
     require_session(store, session, &owner, receipt, true)?;
     release(admission, bringup, exclusion)?;
@@ -960,6 +944,77 @@ mod tests {
         assert!(!retirable_kind(Some("native")));
         assert!(!retirable_kind(None));
     }
+    #[tokio::test]
+    async fn idle_saved_helpers_cover_liveness_unverified_exit_and_descendant_wait() {
+        assert!(require_known_persistent_liveness(Liveness::Alive).unwrap());
+        assert!(!require_known_persistent_liveness(Liveness::Dead).unwrap());
+        assert!(require_known_persistent_liveness(Liveness::Unknown).is_err());
+
+        let dir = tempfile::tempdir().unwrap();
+        let profile = ProfileRegistry::open(dir.path()).unwrap();
+        assert!(finalize_exited_unverified(&profile, false, || Ok(()), || Ok(())).is_err());
+        let settled = finalize_exited_unverified(&profile, true, || Ok(()), || Ok(()))
+            .unwrap()
+            .unwrap();
+        assert_eq!(settled["disposition"], "exited-unverified");
+
+        let id = ProcessIdentity::current().unwrap();
+        let mut polls = 0usize;
+        wait_for_descendants(
+            Instant::now() + Duration::from_secs(2),
+            &id,
+            std::slice::from_ref(&id),
+            || {
+                polls += 1;
+                polls >= 2
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(polls, 2);
+        let err = wait_for_descendants(Instant::now(), &id, std::slice::from_ref(&id), || false)
+            .await
+            .unwrap_err();
+        assert!(ExitPending::of(&err).is_some());
+    }
+}
+fn require_known_persistent_liveness(liveness: Liveness) -> Result<bool> {
+    match liveness {
+        Liveness::Alive => Ok(true),
+        Liveness::Dead => Ok(false),
+        Liveness::Unknown => bail!("Persistent Chrome native identity is unknown; retaining it"),
+    }
+}
+fn finalize_exited_unverified(
+    profile: &ProfileRegistry,
+    empty_owners: bool,
+    check_session: impl FnOnce() -> Result<()>,
+    release_locks: impl FnOnce() -> Result<()>,
+) -> Result<Option<Value>> {
+    // Chrome exited before any attempt saved its helpers (closed by the user or crashed).
+    // Nothing remains to close; record that without claiming a natural exit.
+    ensure!(
+        empty_owners,
+        "Persistent native descendant exit evidence is unavailable"
+    );
+    profile.check()?;
+    check_session()?;
+    release_locks()?;
+    Ok(Some(
+        json!({"version":1,"disposition":"exited-unverified","profileRetained":true,"naturalExit":false}),
+    ))
+}
+async fn wait_for_descendants(
+    deadline: Instant,
+    identity: &ProcessIdentity,
+    observed: &[ProcessIdentity],
+    mut ready: impl FnMut() -> bool,
+) -> Result<()> {
+    while !ready() {
+        let left = remaining(deadline).context(ExitPending::new(identity, observed))?;
+        tokio::time::sleep(left.min(Duration::from_millis(25))).await;
+    }
+    Ok(())
 }
 #[cfg(test)]
 #[path = "browser_chrome_idle_saved_coverage2_tests.rs"]

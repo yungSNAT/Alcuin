@@ -62,10 +62,8 @@ impl DownloadOwner {
             .filter(|s| !s.is_empty() && s.len() <= 256)
             .context("Download ownership has no exact page frame")?
             .to_owned();
-        let lock = DirectoryLock::acquire(
-            &home.join(".alcuin-browser-download-mutex"),
-            Duration::from_secs(10),
-        )?;
+        let lock_path = home.join(".alcuin-browser-download-mutex");
+        let lock = DirectoryLock::acquire(&lock_path, Duration::from_secs(10))?;
         let parent = home.join(".alcuin");
         let owners = parent.join("download-owners");
         let mut parents = vec![];
@@ -307,11 +305,7 @@ impl DownloadOwner {
             }
         }
         let params = self.params(json!({"behavior":"default","eventsEnabled":false}));
-        if self.configured {
-            self.browser
-                .call("Browser.setDownloadBehavior", params, timeout, &cancel)
-                .await?;
-        }
+        reset_download_behavior(self.configured, &self.browser, params, timeout, &cancel).await?;
         anyhow::ensure!(
             !self.pending
                 && !self.invalid
@@ -579,6 +573,34 @@ mod validation_tests {
             publish_download(b"PUBLIC notes", home.path(), "notes.txt", false, &cancel).unwrap();
         assert_eq!(text["validation"], json!({"type":"generic","ok":true}));
     }
+    #[tokio::test]
+    async fn reset_download_behavior_skips_when_unconfigured() {
+        use crate::cdp::fake::{Reply, peer};
+        let (cdp, _peer) = peer(Duration::from_secs(2), |_| Reply::ok()).await;
+        reset_download_behavior(
+            false,
+            &cdp,
+            json!({"behavior":"default","eventsEnabled":false}),
+            Duration::from_secs(2),
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    }
+}
+async fn reset_download_behavior(
+    configured: bool,
+    browser: &Cdp,
+    params: Value,
+    timeout: Duration,
+    cancel: &CancellationToken,
+) -> Result<()> {
+    if configured {
+        browser
+            .call("Browser.setDownloadBehavior", params, timeout, cancel)
+            .await?;
+    }
+    Ok(())
 }
 #[cfg(test)]
 #[path = "browser_download_coverage_tests.rs"]

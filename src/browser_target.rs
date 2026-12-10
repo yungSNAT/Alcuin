@@ -656,6 +656,62 @@ impl OwnedTarget {
     }
 }
 #[cfg(test)]
+mod close_observation_tests {
+    use super::*;
+    use crate::cdp::fake::{Reply, peer};
+
+    #[tokio::test]
+    async fn close_until_checks_observation_when_target_creation_has_url() {
+        let home = tempfile::tempdir().unwrap();
+        let profile = crate::browser_profile::ProfileRegistry::open(home.path()).unwrap();
+        let cancel = CancellationToken::new();
+        let lease = Arc::new(
+            profile
+                .acquire_admission("obs-close", 2, Duration::from_secs(2), &cancel, true)
+                .await
+                .unwrap(),
+        );
+        let (cdp, _peer) = peer(Duration::from_secs(2), |_| {
+            Reply::Error("target-info-refused".into())
+        })
+        .await;
+        let url = "https://chatgpt.com/c/11111111-1111-1111-1111-111111111111";
+        let mut target = OwnedTarget {
+            browser: cdp.clone(),
+            page: cdp,
+            id: "PUBLIC-T1".into(),
+            lease: lease.clone(),
+            retired: false,
+            creation: Some(TargetCreation::observation(
+                "PUBLIC-T1",
+                "00000000-0000-0000-0000-000000000001",
+                url,
+            )),
+            last_page: None,
+        };
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        assert!(target.close_until(deadline).await.is_err());
+        lease
+            .begin_allocation(
+                Some(&json!({"version":1,"id":"00000000-0000-0000-0000-000000000001","url":url})),
+                deadline,
+            )
+            .unwrap();
+        lease
+            .update_until(
+                &json!({
+                    "chromeHost": "127.0.0.1",
+                    "chromePort": 9222,
+                    "chromeTargetId": "PUBLIC-T1"
+                }),
+                deadline,
+            )
+            .unwrap();
+        let error = target.close_until(deadline).await.unwrap_err();
+        assert!(format!("{error:#}").contains("Target.getTargetInfo was refused"));
+    }
+}
+#[cfg(test)]
 #[path = "browser_target_coverage_tests.rs"]
 mod coverage_tests;
 #[cfg(test)]

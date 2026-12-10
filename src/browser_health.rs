@@ -444,10 +444,7 @@ pub async fn inspect(
             .await
             .is_ok()
     } else {
-        matches!(
-            acquisition.state().await,
-            AllocationState::Idle | AllocationState::Absent
-        )
+        is_clean_without_target(&acquisition.state().await)
     };
     if clean
         && target.is_none()
@@ -460,10 +457,7 @@ pub async fn inspect(
         clean &= lock.release_until(cleanup_deadline).is_ok();
     }
     if let Some(chrome) = connection
-        && matches!(
-            acquisition.state().await,
-            AllocationState::Idle | AllocationState::Absent | AllocationState::Transferred(_)
-        )
+        && can_disconnect_connection(&acquisition.state().await)
     {
         clean &= chrome
             .browser
@@ -479,6 +473,41 @@ pub async fn inspect(
     result["elapsedMs"] = json!(started.elapsed().as_millis() as u64);
     ensure!(!external_cancel.is_cancelled(), "Browser health cancelled");
     Ok(result)
+}
+fn is_clean_without_target(state: &AllocationState) -> bool {
+    matches!(state, AllocationState::Idle | AllocationState::Absent)
+}
+fn can_disconnect_connection(state: &AllocationState) -> bool {
+    matches!(
+        state,
+        AllocationState::Idle | AllocationState::Absent | AllocationState::Transferred(_)
+    )
+}
+#[cfg(test)]
+mod cleanup_state_tests {
+    use super::*;
+
+    #[test]
+    fn cleanup_state_predicates_classify_all_allocation_states() {
+        assert!(is_clean_without_target(&AllocationState::Idle));
+        assert!(is_clean_without_target(&AllocationState::Absent));
+        assert!(!is_clean_without_target(&AllocationState::Pending));
+        assert!(!is_clean_without_target(&AllocationState::Transferred(
+            "t1".into()
+        )));
+        assert!(!is_clean_without_target(&AllocationState::Unconfirmed(
+            None
+        )));
+        assert!(can_disconnect_connection(&AllocationState::Idle));
+        assert!(can_disconnect_connection(&AllocationState::Absent));
+        assert!(can_disconnect_connection(&AllocationState::Transferred(
+            "t1".into()
+        )));
+        assert!(!can_disconnect_connection(&AllocationState::Pending));
+        assert!(!can_disconnect_connection(&AllocationState::Unconfirmed(
+            None
+        )));
+    }
 }
 #[cfg(test)]
 #[path = "browser_health_coverage_tests.rs"]

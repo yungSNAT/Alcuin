@@ -175,9 +175,7 @@ pub(super) async fn read_native(
             None | Some("gnome") => {
                 let password = crate::browser_cookie_keys::linux_password(deadline, cancel).await;
                 check(deadline, cancel)?;
-                if let Ok(password) = password {
-                    keys.current = Some(CookieKey::linux(&password));
-                }
+                apply_linux_password(&mut keys, password);
             }
             Some(_) => anyhow::bail!("Unknown Chrome cookie keyring backend"),
         }
@@ -377,6 +375,25 @@ mod tests {
             .to_string()
             .contains("deadline")
         );
+    }
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn apply_linux_password_sets_current_key_only_on_ok() {
+        let mut keys = Keys {
+            primary: CookieKey::linux(b"peanuts"),
+            current: None,
+            empty: None,
+        };
+        apply_linux_password(&mut keys, Err(anyhow::anyhow!("unavailable")));
+        assert!(keys.current.is_none());
+        apply_linux_password(&mut keys, Ok(Zeroizing::new(b"secret".to_vec())));
+        assert!(keys.current.is_some());
+    }
+}
+#[cfg(target_os = "linux")]
+fn apply_linux_password(keys: &mut Keys, password: Result<Zeroizing<Vec<u8>>>) {
+    if let Ok(password) = password {
+        keys.current = Some(CookieKey::linux(&password));
     }
 }
 #[cfg(test)]

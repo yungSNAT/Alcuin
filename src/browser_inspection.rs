@@ -122,13 +122,7 @@ impl InspectionTarget {
             result=&mut operation=>result,
             _=tokio::time::sleep_until(deadline)=>{
                 operation_cancel.cancel();
-                match operation.await {
-                    Ok(target)=>{
-                        if let Some(resource)=target.recovered {resource.finish(true).await.context("Late observation cleanup is unconfirmed")?;}
-                        bail!("Browser attachment deadline reached")
-                    },
-                    Err(error)=>Err(error.context("Browser attachment timed out after observation cleanup")),
-                }
+                settle_timed_out_open(operation.await).await
             }
         }
     }
@@ -234,22 +228,40 @@ impl InspectionTarget {
             Some(resource) => resource.finish(close).await,
             None => Ok(()),
         };
-        match (result, cleanup) {
-            (Ok(snapshot), Ok(())) => Ok(snapshot),
-            (Err(error), Ok(())) => Err(error),
-            (Ok(mut snapshot), Err(cleanup)) if snapshot.tab["state"] == "completed" => {
-                snapshot.cleanup_error = Some(crate::browser_retirement::cleanup_error(&format!(
-                    "Recovered observation disposition is unconfirmed: {cleanup:#}"
-                )));
-                Ok(snapshot)
+        merge_finish_result(result, cleanup)
+    }
+}
+async fn settle_timed_out_open(result: Result<InspectionTarget>) -> Result<InspectionTarget> {
+    match result {
+        Ok(target) => {
+            if let Some(resource) = target.recovered {
+                let res = resource.finish(true).await;
+                res.context("Late observation cleanup is unconfirmed")?;
             }
-            (Ok(_), Err(cleanup)) => {
-                Err(cleanup.context("Recovered observation disposition is unconfirmed"))
-            }
-            (Err(error), Err(cleanup)) => Err(error.context(format!(
-                "Recovered observation disposition is unconfirmed: {cleanup:#}"
-            ))),
+            bail!("Browser attachment deadline reached")
         }
+        Err(error) => Err(error.context("Browser attachment timed out after observation cleanup")),
+    }
+}
+fn merge_finish_result(
+    result: Result<HarvestSnapshot>,
+    cleanup: Result<()>,
+) -> Result<HarvestSnapshot> {
+    match (result, cleanup) {
+        (Ok(snapshot), Ok(())) => Ok(snapshot),
+        (Err(error), Ok(())) => Err(error),
+        (Ok(mut snapshot), Err(cleanup)) if snapshot.tab["state"] == "completed" => {
+            snapshot.cleanup_error = Some(crate::browser_retirement::cleanup_error(&format!(
+                "Recovered observation disposition is unconfirmed: {cleanup:#}"
+            )));
+            Ok(snapshot)
+        }
+        (Ok(_), Err(cleanup)) => {
+            Err(cleanup.context("Recovered observation disposition is unconfirmed"))
+        }
+        (Err(error), Err(cleanup)) => Err(error.context(format!(
+            "Recovered observation disposition is unconfirmed: {cleanup:#}"
+        ))),
     }
 }
 
@@ -579,22 +591,201 @@ async fn live_with_timeout(
             );
             let sample_timeout = match response_deadline {Some(deadline) => timeout.min(remaining(deadline)?), None => timeout};
             let mut tab = inspect(&target, explicit, sample_timeout, cancel).await?;
-            if let Some(sample) = progress.observe(&meta, &mut tab, explicit, Instant::now(), stall)? {
-                let integrity = if sample.changed || sample.terminal {
-                    ensure!(!cancel.is_cancelled(), "Live browser inspection cancelled");
-                    Some(browser_harvest::persist(store, source_id, &tab, explicit)?)
-                } else { None };
-                if sample.changed {
-                    let snippet: String = tab["lastAssistantSnippet"].as_str().unwrap_or_else(|| answer(&tab)).chars().take(160).collect();
-                    status(&format!("[{}] state={} stop={} send={} model={} snippet={snippet}",crate::sessions::timestamp(),tab["state"].as_str().unwrap_or("unknown"),if tab["stopExists"]==true{"yes"}else{"no"},if tab["sendExists"]==true{"yes"}else{"no"},tab["currentModelLabel"].as_str().filter(|s|!s.is_empty()).unwrap_or("(unknown)")));
-                }
-                if sample.terminal { return Ok(HarvestSnapshot { endpoint:target.endpoint.clone(), tab, integrity: integrity.context("Final live observation was not persisted")?, cleanup_error: None }); }
+            if let Some(sample) = progress.observe(&meta, &mut tab, explicit, Instant::now(), stall)?
+                && let Some(snapshot) = finish_live_sample(
+                    store,
+                    source_id,
+                    &target.endpoint,
+                    tab,
+                    sample,
+                    explicit,
+                    cancel,
+                    &mut status,
+                )?
+            {
+                return Ok(snapshot);
             }
             let delay = match response_deadline {Some(deadline) => Duration::from_secs(2).min(remaining(deadline)?), None => Duration::from_secs(2)};
             tokio::select! {biased;_=cancel.cancelled()=>bail!("Live browser inspection cancelled"),_=tokio::time::sleep(delay)=>{}}
         }
     }.await;
     target.finish(options.close_recovered, result).await
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finish_live_sample(
+    store: &SessionStore,
+    source_id: &str,
+    endpoint: &AttachmentEndpoint,
+    tab: Value,
+    sample: LiveSample,
+    explicit: bool,
+    cancel: &CancellationToken,
+    status: &mut impl FnMut(&str),
+) -> Result<Option<HarvestSnapshot>> {
+    let integrity = if sample.changed || sample.terminal {
+        ensure!(!cancel.is_cancelled(), "Live browser inspection cancelled");
+        Some(browser_harvest::persist(store, source_id, &tab, explicit)?)
+    } else {
+        None
+    };
+    if sample.changed {
+        let snippet: String = tab["lastAssistantSnippet"]
+            .as_str()
+            .unwrap_or_else(|| answer(&tab))
+            .chars()
+            .take(160)
+            .collect();
+        status(&format!(
+            "[{}] state={} stop={} send={} model={} snippet={snippet}",
+            crate::sessions::timestamp(),
+            tab["state"].as_str().unwrap_or("unknown"),
+            if tab["stopExists"] == true {
+                "yes"
+            } else {
+                "no"
+            },
+            if tab["sendExists"] == true {
+                "yes"
+            } else {
+                "no"
+            },
+            tab["currentModelLabel"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .unwrap_or("(unknown)")
+        ));
+    }
+    if sample.terminal {
+        return Ok(Some(HarvestSnapshot {
+            endpoint: endpoint.clone(),
+            tab,
+            integrity: integrity.context("Final live observation was not persisted")?,
+            cleanup_error: None,
+        }));
+    }
+    Ok(None)
+}
+
+#[cfg(test)]
+mod inspection_helper_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn settle_timed_out_open_and_merge_finish_result_cover_all_branches() {
+        let target = InspectionTarget {
+            endpoint: AttachmentEndpoint {
+                host: "127.0.0.1".into(),
+                port: 9222,
+                browser_ws_endpoint: "ws://127.0.0.1:9222/devtools/browser/1".into(),
+            },
+            reference: "PUBLIC-T1".into(),
+            pinned: false,
+            recovered: None,
+        };
+        assert!(
+            settle_timed_out_open(Ok(target))
+                .await
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("deadline reached")
+        );
+        assert!(
+            settle_timed_out_open(Err(anyhow::anyhow!("boom")))
+                .await
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("timed out")
+        );
+        let (_startup, _profiles, _fake, recovered) =
+            crate::browser_recovery::recovery_helper_tests::test_recovered_conversation().await;
+        let recovered_target = InspectionTarget {
+            endpoint: recovered.endpoint.clone(),
+            reference: recovered.reference.clone(),
+            pinned: false,
+            recovered: Some(recovered),
+        };
+        assert!(
+            settle_timed_out_open(Ok(recovered_target))
+                .await
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("Late observation cleanup is unconfirmed")
+        );
+        let snap = |state: &str| HarvestSnapshot {
+            endpoint: AttachmentEndpoint {
+                host: "127.0.0.1".into(),
+                port: 9222,
+                browser_ws_endpoint: "ws://127.0.0.1:9222/devtools/browser/1".into(),
+            },
+            tab: json!({"state": state}),
+            integrity: browser_harvest::HarvestIntegrity {
+                status: "verified".into(),
+                observed_conversation_id: None,
+                captured: vec![],
+                unverified_sources: vec![],
+                explicit_target: false,
+                previous_harvest_conversation_id: None,
+            },
+            cleanup_error: None,
+        };
+        assert!(merge_finish_result(Ok(snap("running")), Err(anyhow::anyhow!("lock"))).is_err());
+        assert!(
+            merge_finish_result(Ok(snap("completed")), Err(anyhow::anyhow!("lock")))
+                .unwrap()
+                .cleanup_error
+                .is_some()
+        );
+        assert!(merge_finish_result(Err(anyhow::anyhow!("e")), Err(anyhow::anyhow!("c"))).is_err());
+
+        let home = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(home.path());
+        let session = store
+            .create(
+                json!({"prompt": "PUBLIC"}),
+                home.path(),
+                Some("live-sample"),
+            )
+            .unwrap();
+        let sid = session["id"].as_str().unwrap();
+        let ep = AttachmentEndpoint {
+            host: "127.0.0.1".into(),
+            port: 9222,
+            browser_ws_endpoint: "ws://127.0.0.1:9222/devtools/browser/1".into(),
+        };
+        let logged = std::cell::RefCell::new(Vec::new());
+        let mut log = |line: &str| logged.borrow_mut().push(line.to_owned());
+        let none = finish_live_sample(
+            &store,
+            sid,
+            &ep,
+            json!({"state": "running", "stopExists": true, "sendExists": false, "lastAssistantSnippet": "working"}),
+            LiveSample { changed: false, terminal: false },
+            true,
+            &CancellationToken::new(),
+            &mut log,
+        )
+        .unwrap();
+        assert!(none.is_none());
+        assert!(logged.borrow().is_empty());
+        let updated = finish_live_sample(
+            &store,
+            sid,
+            &ep,
+            json!({"state": "running", "stopExists": false, "sendExists": true, "lastAssistantSnippet": "ready"}),
+            LiveSample { changed: true, terminal: false },
+            true,
+            &CancellationToken::new(),
+            &mut log,
+        )
+        .unwrap();
+        assert!(updated.is_none());
+        assert_eq!(logged.borrow().len(), 1);
+        assert!(logged.borrow()[0].contains("send=yes"));
+    }
 }
 
 #[cfg(test)]

@@ -155,7 +155,7 @@ async fn reconcile_with_disposal(
     .await;
     // Backstop for failed workers that exited before closing their own tabs.
     let mut errors = vec![];
-    if let Err(error) = close_failed_targets(
+    let failed_sweep = close_failed_targets(
         store,
         browser,
         endpoint,
@@ -163,10 +163,8 @@ async fn reconcile_with_disposal(
         Instant::now() + FAILED_SWEEP_BUDGET,
         &mut errors,
     )
-    .await
-    {
-        errors.push(format!("Failed runs' tabs remain open: {error:#}"));
-    }
+    .await;
+    record_failed_sweep_error(&mut errors, failed_sweep);
     for error in errors {
         eprintln!("{error}");
     }
@@ -705,17 +703,7 @@ async fn close_failed_consultation_tabs(store: &SessionStore, id: &str, errors: 
                 close_failed_targets(store, &browser, &endpoint, Some(id), slice, &mut failures)
                     .await;
             // The close wait stays inside this browser's slice; a spent slice only disconnects.
-            match remaining(slice) {
-                Ok(wait) => {
-                    if let Err(error) = browser
-                        .disconnect_and_wait(wait.min(Duration::from_secs(1)))
-                        .await
-                    {
-                        eprintln!("Failed-run tab cleanup connection remains open: {error:#}");
-                    }
-                }
-                Err(_) => browser.disconnect(),
-            }
+            finish_failed_sweep_connection(&browser, remaining(slice)).await;
             closed.map(|_| failures)
         }
         .await;
@@ -799,30 +787,28 @@ async fn close_failed(
         };
         // The tab is gone; these receipts only record that. Their failures are logged.
         let receipts = Instant::now() + Duration::from_secs(1);
-        if let Err(error) = store.update_until(id, receipts, |session| {
+        let receipt_update = store.update_until(id, receipts, |session| {
             ensure!(
                 matches!(session["status"].as_str(), Some("error" | "cancelled")),
                 "Failed run's session changed before its closed-tab receipt"
             );
             Ok(Some(json!({"browser":crate::sessions::merge_object(&session["browser"],&json!({"runtime":crate::sessions::merge_object(&session["browser"]["runtime"],&json!({
                 "recoveryUnavailable":FAILED_RUN_TARGET_CLOSED,"targetDispositionPending":false,"targetRetiredAt":crate::sessions::timestamp()}))}))})))
-        }) {
-            eprintln!("Failed run's tab is closed but its session receipt was not recorded: {error:#}");
-        }
-        if let Some(path) = creator["lease"]["profileDir"].as_str()
-            && let Err(error) = ProfileRegistry::open_existing(Path::new(path)).and_then(|profile| {
-                profile.release_disposed(journal, creator, &disposed, receipts, current)
-            })
-        {
-            eprintln!("Failed run's tab is closed but its browser slot remains held: {error:#}");
-        }
+        });
+        log_failed_run_receipt_error(receipt_update);
+        release_failed_run_slot(
+            creator["lease"]["profileDir"].as_str(),
+            journal,
+            creator,
+            &disposed,
+            receipts,
+            current,
+        );
         Ok(Some(disposed))
     }
     .await;
     for lock in [Some(lock), parent_lock].into_iter().flatten() {
-        if let Err(error) = lock.release_until(Instant::now() + Duration::from_secs(5)) {
-            eprintln!("Failed-run recovery lock release remains pending: {error:#}");
-        }
+        log_failed_run_lock_release(lock.release_until(Instant::now() + Duration::from_secs(5)));
     }
     closed
 }
@@ -1455,16 +1441,13 @@ pub(crate) async fn retire_claimed_completed(
     let close_timeout = match checked {
         Ok(timeout) => timeout,
         Err(error) => {
-            if let Ok(timeout) = remaining(deadline) {
-                let _ = page
-                    .evaluate_with_arguments(
-                        &claimed_expression("rollback"),
-                        &arguments("rollback"),
-                        timeout,
-                        &CancellationToken::new(),
-                    )
-                    .await;
-            }
+            run_rollback_if_time(
+                &page,
+                &claimed_expression("rollback"),
+                &arguments("rollback"),
+                deadline,
+            )
+            .await;
             return Err(error);
         }
     };
@@ -1719,33 +1702,7 @@ async fn observe(
                 .as_str()
                 .context("Committed research session is missing")?,
         )?;
-        let cfg = research_retirement_config(record, &session, marker);
-        let observed = crate::browser_research::observe_report(
-            page,
-            &session,
-            &cfg,
-            remaining(deadline)?,
-            &CancellationToken::new(),
-        )
-        .await?
-        .report
-        .context("Committed research report is unavailable")?;
-        // Report identity must match; drifted report text only warns in authorise().
-        let identity = |report: &Value| {
-            let mut report = report.clone();
-            if let Some(fields) = report.as_object_mut() {
-                fields.remove("textSha256");
-            }
-            report
-        };
-        ensure!(
-            identity(&observed["report"]) == identity(&commit["report"])
-                && observed["stopExists"] == false
-                && observed["strongThinkingActive"] == false
-                && observed["completionVisible"] == true,
-            "Committed research report changed"
-        );
-        return Ok(observed);
+        return observe_research_retirement(page, record, &session, commit, marker, deadline).await;
     }
     let native = commit["kind"] == "native";
     let legacy = commit["kind"] == "session" && record.get("nativeOwnerIdentity").is_none();
@@ -1900,13 +1857,7 @@ async fn authorise(
             crate::policy::trim(text).to_owned()
         }
     };
-    let expected = if commit["kind"] == "native" {
-        &commit["output"]["sha256"]
-    } else if commit["kind"] == "research-report" {
-        &commit["reportContent"]["sha256"]
-    } else {
-        &commit["assistantContent"]["sha256"]
-    };
+    let expected = expected_commit_sha256(commit);
     // The saved answer is already verified on disk and the tab's identity matched above.
     // ChatGPT can re-render a finished turn, so drifted live text no longer keeps the tab.
     let live = sha256(content.as_bytes());
@@ -2177,20 +2128,12 @@ async fn retire(
     }
     .await;
     if let Err(error) = checked {
-        if let Ok(timeout) = remaining(operation_deadline) {
-            let rollback = format!(
-                "(cfg)=>{{ /* alcuin-dom:retirement-rollback */ {} const claim=readOracleTargetClaim();if(claim?.id===cfg.claimId && claim.retirementId===cfg.retirementId){{claim.retiring=false;delete claim.retirementId;writeOracleTargetClaim(claim);}}}}",
-                include_str!("../browser-scripts/ownership-prelude.js")
-            );
-            let _ = page
-                .evaluate_with_arguments(
-                    &rollback,
-                    &json!([{"claimId":target["claimId"],"retirementId":marker}]),
-                    timeout,
-                    &CancellationToken::new(),
-                )
-                .await;
-        }
+        let rollback = format!(
+            "(cfg)=>{{ /* alcuin-dom:retirement-rollback */ {} const claim=readOracleTargetClaim();if(claim?.id===cfg.claimId && claim.retirementId===cfg.retirementId){{claim.retiring=false;delete claim.retirementId;writeOracleTargetClaim(claim);}}}}",
+            include_str!("../browser-scripts/ownership-prelude.js")
+        );
+        let args = json!([{"claimId":target["claimId"],"retirementId":marker}]);
+        run_rollback_if_time(&page, &rollback, &args, operation_deadline).await;
         return Err(error);
     }
     if let Some(check) = check {
@@ -2249,6 +2192,105 @@ fn retirement_marker(
         },
         json!({"claimId":record["creator"]["target"]["claimId"],"owner":owner,"conversationId":record["commit"]["conversationId"],"retirementId":marker}),
     ))
+}
+
+fn record_failed_sweep_error<T>(errors: &mut Vec<String>, result: Result<T>) {
+    if let Err(error) = result {
+        errors.push(format!("Failed runs' tabs remain open: {error:#}"));
+    }
+}
+fn log_sweep_disconnect_error(result: Result<()>) {
+    if let Err(error) = result {
+        eprintln!("Failed-run tab cleanup connection remains open: {error:#}");
+    }
+}
+async fn finish_failed_sweep_connection(browser: &Cdp, left: Result<Duration>) {
+    match left {
+        Ok(wait) => {
+            log_sweep_disconnect_error(
+                browser
+                    .disconnect_and_wait(wait.min(Duration::from_secs(1)))
+                    .await,
+            );
+        }
+        Err(_) => browser.disconnect(),
+    }
+}
+fn log_failed_run_receipt_error(result: Result<Value>) {
+    if let Err(error) = result {
+        eprintln!("Failed run's tab is closed but its session receipt was not recorded: {error:#}");
+    }
+}
+fn release_failed_run_slot(
+    profile_dir: Option<&str>,
+    journal: &TargetJournal,
+    creator: &Value,
+    disposed: &Value,
+    receipts: Instant,
+    current: bool,
+) {
+    if let Some(path) = profile_dir
+        && let Err(error) = ProfileRegistry::open_existing(Path::new(path)).and_then(|profile| {
+            profile.release_disposed(journal, creator, disposed, receipts, current)
+        })
+    {
+        eprintln!("Failed run's tab is closed but its browser slot remains held: {error:#}");
+    }
+}
+fn log_failed_run_lock_release(result: Result<()>) {
+    if let Err(error) = result {
+        eprintln!("Failed-run recovery lock release remains pending: {error:#}");
+    }
+}
+async fn run_rollback_if_time(page: &Cdp, expression: &str, args: &Value, deadline: Instant) {
+    if let Ok(timeout) = remaining(deadline) {
+        let _ = page
+            .evaluate_with_arguments(expression, args, timeout, &CancellationToken::new())
+            .await;
+    }
+}
+fn expected_commit_sha256(commit: &Value) -> &Value {
+    if commit["kind"] == "native" {
+        &commit["output"]["sha256"]
+    } else if commit["kind"] == "research-report" {
+        &commit["reportContent"]["sha256"]
+    } else {
+        &commit["assistantContent"]["sha256"]
+    }
+}
+async fn observe_research_retirement(
+    page: &Cdp,
+    record: &Value,
+    session: &Value,
+    commit: &Value,
+    marker: Option<&str>,
+    deadline: Instant,
+) -> Result<Value> {
+    let cfg = research_retirement_config(record, session, marker);
+    let timeout = remaining(deadline)?;
+    let cancel = CancellationToken::new();
+    let observed =
+        crate::browser_research::observe_report(page, session, &cfg, timeout, &cancel).await?;
+    verify_research_retirement_report(observed.report, commit)
+}
+fn verify_research_retirement_report(report: Option<Value>, commit: &Value) -> Result<Value> {
+    let observed = report.context("Committed research report is unavailable")?;
+    // Report identity must match; drifted report text only warns in authorise().
+    let identity = |report: &Value| {
+        let mut report = report.clone();
+        if let Some(fields) = report.as_object_mut() {
+            fields.remove("textSha256");
+        }
+        report
+    };
+    ensure!(
+        identity(&observed["report"]) == identity(&commit["report"])
+            && observed["stopExists"] == false
+            && observed["strongThinkingActive"] == false
+            && observed["completionVisible"] == true,
+        "Committed research report changed"
+    );
+    Ok(observed)
 }
 
 #[cfg(test)]
@@ -6012,5 +6054,201 @@ pub(crate) mod tests {
             .await
             .unwrap();
         assert!(worker.await.unwrap().is_empty());
+    }
+    #[tokio::test]
+    async fn retirement_helpers_cover_sweep_logs_rollbacks_and_research_report_checks() {
+        use crate::cdp::fake::{Reply, peer};
+
+        let mut errors = Vec::new();
+        record_failed_sweep_error(&mut errors, Ok(()));
+        assert!(errors.is_empty());
+        record_failed_sweep_error::<()>(&mut errors, Err(anyhow::anyhow!("tab stuck")));
+        assert_eq!(errors.len(), 1);
+
+        log_sweep_disconnect_error(Ok(()));
+        log_sweep_disconnect_error(Err(anyhow::anyhow!("still open")));
+        log_failed_run_receipt_error(Ok(json!({})));
+        log_failed_run_receipt_error(Err(anyhow::anyhow!("store busy")));
+        log_failed_run_lock_release(Ok(()));
+        log_failed_run_lock_release(Err(anyhow::anyhow!("lock busy")));
+
+        let home = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(home.path());
+        let journal = TargetJournal::open(&store).unwrap();
+        let missing = home.path().join("no-such-profile");
+        let existing = home.path().join("existing-profile");
+        ProfileRegistry::open(&existing).unwrap();
+        release_failed_run_slot(
+            None,
+            &journal,
+            &json!({}),
+            &json!({}),
+            Instant::now() + Duration::from_secs(1),
+            false,
+        );
+        release_failed_run_slot(
+            missing.to_str(),
+            &journal,
+            &json!({}),
+            &json!({}),
+            Instant::now() + Duration::from_secs(1),
+            false,
+        );
+        release_failed_run_slot(
+            existing.to_str(),
+            &journal,
+            &json!({}),
+            &json!({}),
+            Instant::now() + Duration::from_secs(1),
+            false,
+        );
+
+        let (cdp, _peer) = peer(Duration::from_secs(2), |_| Reply::ok()).await;
+        run_rollback_if_time(&cdp, "() => true", &json!([]), Instant::now()).await;
+        run_rollback_if_time(
+            &cdp,
+            "() => true",
+            &json!([]),
+            Instant::now() + Duration::from_secs(2),
+        )
+        .await;
+        finish_failed_sweep_connection(&cdp, Ok(Duration::from_secs(1))).await;
+        let (cdp2, _peer2) = peer(Duration::from_secs(2), |_| Reply::ok()).await;
+        finish_failed_sweep_connection(&cdp2, Err(anyhow::anyhow!("expired"))).await;
+
+        assert_eq!(
+            expected_commit_sha256(&json!({"kind":"native","output":{"sha256":"a"}})),
+            &json!("a")
+        );
+        assert_eq!(
+            expected_commit_sha256(
+                &json!({"kind":"research-report","reportContent":{"sha256":"b"}})
+            ),
+            &json!("b")
+        );
+        assert_eq!(
+            expected_commit_sha256(&json!({"kind":"session","assistantContent":{"sha256":"c"}})),
+            &json!("c")
+        );
+
+        let commit = json!({"report": {"id": "r1", "textSha256": "old"}});
+        let observed = json!({
+            "report": {"id": "r1", "textSha256": "new"},
+            "stopExists": false,
+            "strongThinkingActive": false,
+            "completionVisible": true
+        });
+        assert_eq!(
+            verify_research_retirement_report(Some(observed.clone()), &commit).unwrap(),
+            observed
+        );
+        assert!(verify_research_retirement_report(None, &commit).is_err());
+        assert!(
+            verify_research_retirement_report(
+                Some(json!({"report":{"id":"r2"},"stopExists":false,"strongThinkingActive":false,"completionVisible":true})),
+                &commit
+            )
+            .is_err()
+        );
+        let (cdp3, _peer3) = peer(Duration::from_secs(2), |_| Reply::ok()).await;
+        assert!(
+            observe_research_retirement(
+                &cdp3,
+                &json!({}),
+                &json!({}),
+                &commit,
+                Some("m1"),
+                Instant::now() + Duration::from_secs(2),
+            )
+            .await
+            .is_err()
+        );
+
+        let prompt = "PUBLIC research retirement";
+        let user = "PUBLIC-user";
+        let page_url = "https://chatgpt.com/c/public-research-retirement";
+        let hash = browser::prompt_fingerprint(prompt, user);
+        let owner = json!({"reservationId": "PUBLIC-reservation"});
+        let research = store
+            .create(json!({"prompt": prompt}), home.path(), Some("research-ret"))
+            .unwrap();
+        let research_id = research["id"].as_str().unwrap().to_owned();
+        store
+            .update(&research_id, |_| {
+                Ok(Some(json!({
+                    "dispatch": {"submissionOwner": owner},
+                    "browser": {
+                        "config": {"researchMode": "deep"},
+                        "runtime": {
+                            "chromeTargetId": "PUBLIC-page",
+                            "conversationId": "public-research-retirement",
+                            "tabUrl": page_url,
+                            "submittedPromptHash": hash,
+                            "submittedPromptHashFormat": "original-source-v1",
+                            "ownedRecoveryTarget": {"targetId": "PUBLIC-page", "conversationId": "public-research-retirement"},
+                            "userCommitReceipt": {"messageId": user, "messageFingerprint": hash},
+                            "researchTargetBaseline": {
+                                "version": 1,
+                                "pageTargetId": "PUBLIC-page",
+                                "submissionOwner": owner,
+                                "targetIds": []
+                            }
+                        }
+                    }
+                })))
+            })
+            .unwrap();
+        let snapshot = json!({
+            "currentUrl": page_url,
+            "conversationId": "public-research-retirement",
+            "lastUserMessageId": user,
+            "lastUserOriginalSourceMessageId": user,
+            "lastUserOriginalSourceText": prompt,
+            "lastUserTurnIndex": 2,
+            "scopedResearchIframeCount": 0,
+            "researchStatus": {
+                "accountBlocked": false,
+                "researchActivity": false,
+                "hasActiveScopedResearch": false,
+                "incompleteResult": false
+            }
+        });
+        let (cdp4, _peer4) = peer(Duration::from_secs(2), move |request| {
+            match request.method.as_str() {
+                "Runtime.evaluate" => Reply::value(snapshot.clone()),
+                "Target.getTargetInfo" => Reply::Result(json!({
+                    "targetInfo": {"type": "page", "targetId": "PUBLIC-page", "url": page_url}
+                })),
+                "Page.getFrameTree" => Reply::Result(json!({
+                    "frameTree": {
+                        "frame": {"id": "PUBLIC-page-frame", "url": page_url},
+                        "childFrames": []
+                    }
+                })),
+                _ => Reply::ok(),
+            }
+        })
+        .await;
+        let record = json!({
+            "commit": {
+                "kind": "research-report",
+                "sessionId": research_id,
+                "report": {"id": "r1"}
+            }
+        });
+        let page4 = cdp4.with_session("PUBLIC-session".into());
+        let err = observe(
+            &store,
+            &record,
+            &page4,
+            Some("m1"),
+            Instant::now() + Duration::from_secs(2),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("Committed research report is unavailable"),
+            "{err:#}"
+        );
     }
 }

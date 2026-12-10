@@ -181,11 +181,7 @@ async fn discover(
         };
         #[cfg(not(target_os = "linux"))]
         let listing = path.clone();
-        let entries = fs::read_dir(listing); // NOSONAR: brief local file access
-        let Ok(entries) = entries else {
-            continue;
-        };
-        for entry in entries.flatten() {
+        for entry in fs::read_dir(listing).into_iter().flatten().flatten() {
             visited += 1;
             ensure!(
                 visited <= 100_000,
@@ -195,26 +191,24 @@ async fn discover(
                 tokio::task::yield_now().await;
             }
             check(deadline, cancel)?;
-            let kind = entry.file_type(); // NOSONAR: brief local file access
-            let Ok(kind) = kind else {
-                continue;
-            };
-            let name = entry.file_name();
-            if kind.is_dir() && depth < 6 {
-                stack.push((path.join(&name), ancestry.clone(), depth + 1));
-            }
-            if kind.is_file() && name == "DevToolsActivePort" {
-                let Ok(candidate) = read_candidate(path.join(name), &ancestry, host) else {
-                    continue;
-                };
-                if candidate.endpoint.port == port
-                    && best.as_ref().is_none_or(|previous| {
-                        candidate.modified > previous.modified
-                            || (candidate.modified == previous.modified
-                                && candidate.path < previous.path)
-                    })
-                {
-                    best = Some(candidate);
+            if let Ok(kind) = entry.file_type() {
+                let name = entry.file_name();
+                if kind.is_dir() && depth < 6 {
+                    stack.push((path.join(&name), ancestry.clone(), depth + 1));
+                }
+                if kind.is_file() && name == "DevToolsActivePort" {
+                    let Ok(candidate) = read_candidate(path.join(name), &ancestry, host) else {
+                        continue;
+                    };
+                    if candidate.endpoint.port == port
+                        && best.as_ref().is_none_or(|previous| {
+                            candidate.modified > previous.modified
+                                || (candidate.modified == previous.modified
+                                    && candidate.path < previous.path)
+                        })
+                    {
+                        best = Some(candidate);
+                    }
                 }
             }
         }

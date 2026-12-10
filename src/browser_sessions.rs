@@ -196,10 +196,19 @@ pub struct HarvestSnapshot {
     pub cleanup_error: Option<String>,
 }
 pub async fn tabs_status(store: &SessionStore, cancel: &CancellationToken) -> Result<String> {
+    tabs_status_with_default_port(store, 9222, cancel).await
+}
+async fn tabs_status_with_default_port(
+    store: &SessionStore,
+    default_port: u16,
+    cancel: &CancellationToken,
+) -> Result<String> {
     let metas = store.list(true).unwrap_or_default();
     let timeout = Duration::from_secs(2);
     let mut endpoints = vec![];
-    if let Ok(endpoint) = AttachmentEndpoint::inspect("127.0.0.1", 9222, timeout, cancel).await {
+    if let Ok(endpoint) =
+        AttachmentEndpoint::inspect("127.0.0.1", default_port, timeout, cancel).await
+    {
         endpoints.push(endpoint);
     }
     for endpoint in saved_endpoints(&metas, timeout, cancel).await? {
@@ -767,6 +776,10 @@ mod tests {
         let header = format!("Browser Tabs 127.0.0.1:{port}\n");
         assert!(output.contains(&header), "{output}");
         assert!(!output.contains("No live ChatGPT tabs"), "{output}");
+        let direct = tabs_status_with_default_port(&store, port, &CancellationToken::new())
+            .await
+            .unwrap();
+        assert!(direct.contains(&header), "{direct}");
     }
 }
 #[cfg(test)]
