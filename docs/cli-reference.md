@@ -96,7 +96,7 @@ A bare argument is the prompt, as `-p` gives it.
 
 | Option | What it does |
 | --- | --- |
-| `--browser-model-strategy <mode>` | `select` (the default) picks the requested model, `current` keeps the selected one, `ignore` leaves the picker alone |
+| `--browser-model-strategy <mode>` | `select` (the default) picks the requested model; new dispatches refuse `current` and `ignore` before any picker change (only follow-ups verify the current pair) |
 | `--browser-research <mode>` | `off`, or `search` for web search; `deep` is refused ([Known limitations](../README.md#known-limitations)) |
 | `--browser-attachments <mode>` | `auto` (the default) and `always` upload files; `never` refuses a run with files |
 | `--browser-inline-files` | The same as `--browser-attachments never` |

@@ -60,7 +60,7 @@ alcuin --dry-run json -p "Review main.rs please" --file src/main.rs
 | `azure` | `endpoint`, `deployment` and `apiVersion` for Azure OpenAI | `--azure-endpoint`, `--azure-deployment`, `--azure-api-version` |
 | `notify` | `enabled` and `sound`, both `true` or `false` | `--notify`, `--notify-sound` |
 | `browser.thinkingTime` | `pro` (default) or `extra-high` | `--browser-thinking-time` |
-| `browser.modelStrategy` | `select` (default), `current` or `ignore` | `--browser-model-strategy` |
+| `browser.modelStrategy` | `select` (default); new dispatches refuse `current` and `ignore` (only follow-ups verify the current pair) | `--browser-model-strategy` |
 | `browser.keepBrowser` | Leave Chrome open after the run | `--browser-keep-browser` |
 | `browser.manualLogin` | Use the persistent profile you sign in to | `--browser-manual-login` |
 | `browser.manualLoginProfileDir` | Where that profile lives | `--browser-manual-login-profile-dir` |

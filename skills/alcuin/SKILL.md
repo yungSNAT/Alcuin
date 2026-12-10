@@ -15,7 +15,7 @@ Everything you attach goes to the provider. Show the user the provider and the f
 alcuin --dry-run summary --files-report -p "Review this module" --file src/lib.rs
 ```
 
-The model sees only the prompt and the attachments. Give it the goal, what you have ruled out and the one decision you need, and ask for evidence for each claim.
+The model sees only the prompt and the attachments. Give it the goal, what you have ruled out and the one decision you need, and ask for evidence for each claim. For reviews or close calls, ask for a blind first verdict without nudging toward a preferred answer: state the facts and constraints neutrally and let the model call any defects independently.
 
 ## Run it
 
