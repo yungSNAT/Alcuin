@@ -254,8 +254,16 @@ impl ChatgptSetup {
                 &json!({"targetId": target_id, "claimId": claim_id, "host": endpoint.host, "port": endpoint.port}),
                 &identity,
                 Some(&id),
-                None,
+                Some(json!({"id": lease.id(), "profileDir": profile_dir})),
             )
+            .unwrap();
+        lease
+            .update(&json!({
+                "chromeTargetId": target_id,
+                "chromeHost": endpoint.host,
+                "chromePort": endpoint.port,
+                "targetDispositionAllocationId": creator["allocationId"],
+            }))
             .unwrap();
         let limits = RunnerLimits {
             command: Duration::from_secs(2),
@@ -276,7 +284,8 @@ impl ChatgptSetup {
             RendererReservation::acquire(target.page().clone(), claim_id, limits.command, &cancel)
                 .await
                 .unwrap();
-        let receipt = sample_receipt(reservation.owner());
+        let mut receipt = sample_receipt(reservation.owner());
+        receipt.message_fingerprint = browser::prompt_fingerprint(&prompt, "PUBLIC-msg-1");
         atomic_json(
             &store.directory(&id).unwrap().join("browser-request.json"),
             &committed,
@@ -298,6 +307,7 @@ impl ChatgptSetup {
                 "runtime": {
                     "controllerPid": identity.pid,
                     "controllerStartedAtMs": identity.started_at_ms,
+                    "controllerProcessStartedAtMs": identity.started_at_ms,
                     "controllerNativeStart": identity.native_start,
                     "chromeTargetId": target_id,
                     "chromeHost": endpoint.host,
@@ -328,9 +338,14 @@ impl ChatgptSetup {
         if let Some(d) = patch_val.get("dispatch") {
             merged["dispatch"] = merge_object(&base["dispatch"], d);
         }
-        if let Some(r) = patch_val.get("browser").and_then(|b| b.get("runtime")) {
-            let mut b = base["browser"].clone();
-            b["runtime"] = merge_object(&base["browser"]["runtime"], r);
+        if let Some(b_patch) = patch_val.get("browser") {
+            let mut b = merge_object(&base["browser"], b_patch);
+            if let Some(c) = b_patch.get("config") {
+                b["config"] = merge_object(&base["browser"]["config"], c);
+            }
+            if let Some(r) = b_patch.get("runtime") {
+                b["runtime"] = merge_object(&base["browser"]["runtime"], r);
+            }
             merged["browser"] = b;
         }
         store.update(&id, |_| Ok(Some(merged))).unwrap();
