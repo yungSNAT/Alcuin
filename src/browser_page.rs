@@ -691,6 +691,35 @@ mod too_long_tests {
         }
         assert_eq!(classify_ui_warning("Everything is ready"), None);
     }
+
+    #[tokio::test]
+    async fn message_too_long_notice_stops_answer_wait_immediately() {
+        let notices = json!([{
+            "text": "The message you submitted was too long, please reload the conversation and submit something shorter.",
+            "source": "selector",
+            "role": "alert"
+        }]);
+        let (cdp, _peer) = crate::cdp::fake::peer(Duration::from_secs(1), move |_| {
+            crate::cdp::fake::Reply::value(notices.clone())
+        })
+        .await;
+        let observed = json!({"pending": true, "stopExists": true, "strongThinkingActive": true});
+        let err = answer_stop(
+            &cdp,
+            &observed,
+            None,
+            Duration::from_secs(1),
+            &CancellationToken::new(),
+            &|_| {},
+        )
+        .await
+        .expect("message_too_long notice must stop the answer wait");
+        assert!(
+            err.to_string()
+                .contains("ChatGPT rejected the prompt as too long"),
+            "{err}"
+        );
+    }
 }
 
 #[cfg(test)]
