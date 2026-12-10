@@ -206,7 +206,13 @@ fn owner_liveness(owner: &Owner) -> Liveness {
     if let Some(identity) = &owner.process_identity {
         return identity.liveness();
     }
-    match ProcessIdentity::read(owner.pid) {
+    owner_liveness_with(owner, ProcessIdentity::read)
+}
+fn owner_liveness_with(
+    owner: &Owner,
+    read_identity: impl FnOnce(u32) -> Result<Option<ProcessIdentity>>,
+) -> Liveness {
+    match read_identity(owner.pid) {
         Ok(None) => Liveness::Dead,
         Ok(Some(actual)) => {
             // Preserve the maintained tolerance only for historical owners lacking native starts.
@@ -967,6 +973,50 @@ mod lock_race_tests {
         lock.release().unwrap();
         closer.join().unwrap();
         assert!(!path.exists());
+    }
+    #[test]
+    fn owner_liveness_returns_unknown_when_process_probe_fails() {
+        let owner = Owner {
+            id: "legacy".into(),
+            pid: 42,
+            created_at: None,
+            process_started_at_ms: None,
+            process_identity: None,
+        };
+        assert_eq!(
+            owner_liveness_with(&owner, |_| Err(anyhow::anyhow!("probe failed"))),
+            Liveness::Unknown
+        );
+    }
+    #[test]
+    fn acquire_preserves_dead_lock_with_extra_contents_and_non_directory_lock_path() {
+        let home = tempfile::tempdir().unwrap();
+        let dead_lock = home.path().join("dead-nonempty.lock");
+        fs::create_dir(&dead_lock).unwrap();
+        let dead_owner = Owner {
+            id: "dead-owner".into(),
+            pid: u32::MAX,
+            created_at: None,
+            process_started_at_ms: None,
+            process_identity: Some(ProcessIdentity {
+                pid: u32::MAX,
+                native_start: 1,
+                started_at_ms: 1.0,
+            }),
+        };
+        fs::write(
+            dead_lock.join("owner.json"),
+            serde_json::to_vec(&dead_owner).unwrap(),
+        )
+        .unwrap();
+        fs::write(dead_lock.join("keep.txt"), b"preserve").unwrap();
+        assert!(DirectoryLock::acquire(&dead_lock, Duration::from_millis(20)).is_err());
+        assert_eq!(fs::read(dead_lock.join("keep.txt")).unwrap(), b"preserve");
+
+        let file_lock = home.path().join("file.lock");
+        fs::write(&file_lock, b"not-a-dir").unwrap();
+        assert!(DirectoryLock::acquire(&file_lock, Duration::from_millis(20)).is_err());
+        assert_eq!(fs::read(&file_lock).unwrap(), b"not-a-dir");
     }
 }
 #[cfg(test)]

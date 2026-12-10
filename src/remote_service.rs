@@ -574,6 +574,45 @@ mod tests {
         assert!(output.status.success(), "{}\n{stdout}", output.status);
         assert!(stdout.contains("1 passed"), "{stdout}");
     }
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn manual_login_bootstrap_launches_and_leaves_chrome_open() {
+        use std::os::unix::fs::PermissionsExt;
+        struct KillPidFile(PathBuf);
+        impl Drop for KillPidFile {
+            fn drop(&mut self) {
+                let pid = std::fs::read_to_string(&self.0).unwrap_or_default();
+                let _ = std::process::Command::new("kill")
+                    .args(["-9", pid.trim()])
+                    .status();
+            }
+        }
+        let home = tempfile::tempdir().unwrap();
+        let pid_file = home.path().join("chrome.pid");
+        let _guard = KillPidFile(pid_file.clone());
+        let wrapper = home.path().join("chromium");
+        let script = format!(
+            "#!/bin/sh\necho $$ > '{}'\nCHROME=/usr/lib/chromium/chromium\n[ -x \"$CHROME\" ] || CHROME=$(command -v chromium chromium-browser google-chrome | head -n 1)\nexec \"$CHROME\" --headless=new '--host-resolver-rules=MAP * ~NOTFOUND' --password-store=basic --disable-component-update --renderer-process-limit=2 \"$@\"\n",
+            pid_file.display()
+        );
+        std::fs::write(&wrapper, script).unwrap();
+        std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let profile_dir = home.path().join("manual-profile");
+        let env = Environment::from([
+            ("CHROME_PATH".into(), wrapper.display().to_string()),
+            ("ORACLE_HOME_DIR".into(), home.path().display().to_string()),
+        ]);
+        let browser = json!({
+            "manualLogin": true,
+            "cookieSync": false,
+            "manualLoginProfileDir": profile_dir.display().to_string(),
+            "approvalWaitMs": 10_000,
+        });
+        let started = bootstrap(&browser, &env, home.path(), &CancellationToken::new())
+            .await
+            .unwrap();
+        assert!(started);
+    }
 }
 #[cfg(test)]
 #[path = "remote_service_coverage2_tests.rs"]

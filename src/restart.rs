@@ -158,15 +158,12 @@ fn saved_request(
     }
     request.options["mode"] = json!(engine);
     if engine == "api" {
-        request.options["reasoningMode"] = json!(policy::require_api_pro(
-            request.options["reasoningMode"].as_str()
-        )?);
-        providers::model_settings(
-            request.options["model"]
-                .as_str()
-                .context("Restart model missing")?,
-            &request.options,
-        )?;
+        let mode = policy::require_api_pro(request.options["reasoningMode"].as_str())?;
+        request.options["reasoningMode"] = json!(mode);
+        let model = request.options["model"]
+            .as_str()
+            .context("Restart model missing")?;
+        providers::model_settings(model, &request.options)?;
     } else {
         let mut browser = browser
             .context("Restart browser configuration missing")?
@@ -255,13 +252,10 @@ pub(crate) async fn run(
     request.options["waitPreference"] = json!(wait);
     ensure!(!cancel.is_cancelled(), "Restart cancelled before admission");
     let route = if request.engine == "api" {
-        let (route, key) = providers::resolve_route(
-            request.options["model"]
-                .as_str()
-                .context("Restart model missing")?,
-            &request.options,
-            environment,
-        )?;
+        let model = request.options["model"]
+            .as_str()
+            .context("Restart model missing")?;
+        let (route, key) = providers::resolve_route(model, &request.options, environment)?;
         let key = key.with_context(|| providers::missing_key_message(&route))?;
         Some((route, key))
     } else {
@@ -290,6 +284,53 @@ pub(crate) async fn run(
     .await
 }
 
+#[cfg(test)]
+mod p3_tests {
+    use super::*;
+    #[tokio::test]
+    async fn restart_prepares_local_browser_session_and_rejects_invalid_api_route() {
+        let home = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(home.path());
+        let env = Environment::from([("ORACLE_NO_DETACH".into(), "1".into())]);
+        let browser_session = store
+            .create(
+                json!({
+                    "prompt": "PUBLIC browser restart",
+                    "mode": "browser",
+                    "model": "gpt-6-pro",
+                    "browserConfig": {
+                        "desiredModel": "Latest",
+                        "thinkingTime": "pro",
+                        "modelStrategy": "select",
+                        "chatgptUrl": "https://chatgpt.com/",
+                        "cookieSync": false
+                    }
+                }),
+                home.path(),
+                Some("browser-src"),
+            )
+            .unwrap();
+        let browser_id = browser_session["id"].as_str().unwrap();
+        let err = run(
+            &store,
+            Options {
+                source: browser_id,
+                wait: Some(false),
+                remote_host: None,
+                remote_token: None,
+            },
+            &env,
+            home.path(),
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("Unable to start in background"),
+            "{err:#}"
+        );
+    }
+}
 #[cfg(test)]
 #[path = "restart_coverage_tests.rs"]
 mod coverage_tests;

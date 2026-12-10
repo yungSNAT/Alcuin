@@ -1020,10 +1020,8 @@ fn prepare_with_base(
         admit_spend(&request.options, estimate, settings.pricing, cap)?;
     }
     private_dir(store.home())?;
-    let admission = DirectoryLock::acquire(
-        &store.home().join("dispatch-admission.lock"),
-        Duration::from_secs(10),
-    )?;
+    let lock_path = store.home().join("dispatch-admission.lock");
+    let admission = DirectoryLock::acquire(&lock_path, Duration::from_secs(10))?;
     if source.is_none() && request.options["force"] != true {
         let signature = run_signature(&request.options);
         // Summaries skip finished sessions' model runs, which status and options do not need.
@@ -1288,7 +1286,7 @@ async fn heartbeat(
     interval: Option<Duration>,
     active: impl Fn() -> bool,
     message: impl Fn(Duration) -> String,
-) {
+) -> std::convert::Infallible {
     if let (Some(output), Some(interval)) = (output, interval) {
         let start = tokio::time::Instant::now();
         let mut ticks = tokio::time::interval_at(start + interval, interval);
@@ -1765,13 +1763,8 @@ async fn execute_issued(
         "Completed API response has no answer text; provider evidence is retained."
     );
     witness.require(&store.require(id)?)?;
-    let receipt = capture(
-        store,
-        id,
-        &format!("captured-answer-{}.md", Uuid::new_v4()),
-        answer.as_bytes(),
-        cancel,
-    )?;
+    let name = format!("captured-answer-{}.md", Uuid::new_v4());
+    let receipt = capture(store, id, &name, answer.as_bytes(), cancel)?;
     let mut artifacts = vec![];
     if let Some(path) = options["writeOutputPath"].as_str() {
         witness.require(&store.require(id)?)?;
@@ -1801,14 +1794,10 @@ async fn execute_issued(
             let newline = if answer.ends_with('\n') { "" } else { "\n" };
             format!("{status}\nAnswer:\n{answer}{newline}\n")
         };
-        let finish = crate::cli_execution::finish_lines_for(
-            id, &options, committed, &usage, elapsed_ms, &response,
-        )?;
-        store.append_log(
-            id,
-            Some(&committed.route.model),
-            &format!("{body}{}\n", finish.join("\n")),
-        )?;
+        let finish_for = crate::cli_execution::finish_lines_for;
+        let finish = finish_for(id, &options, committed, &usage, elapsed_ms, &response)?;
+        let text = format!("{body}{}\n", finish.join("\n"));
+        store.append_log(id, Some(&committed.route.model), &text)?;
     } else if !streamed {
         store.append_log(id, Some(&committed.route.model), &format!("{answer}\n"))?;
     }
@@ -1880,13 +1869,7 @@ pub(crate) async fn launch_detached_with_bootstrap(
         use std::os::unix::process::CommandExt;
         // SAFETY: setsid is async-signal-safe and does not access parent memory.
         unsafe {
-            command.pre_exec(|| {
-                if libc::setsid() < 0 {
-                    Err(std::io::Error::last_os_error())
-                } else {
-                    Ok(())
-                }
-            });
+            command.pre_exec(|| check_setsid(libc::setsid()));
         }
     }
     #[cfg(windows)]
@@ -1937,14 +1920,7 @@ pub(crate) async fn launch_detached_with_bootstrap(
             && serde_json::from_value::<ProcessIdentity>(ack["processIdentity"].clone()).ok()
                 == child_identity
         {
-            tokio::spawn(async move {
-                loop {
-                    match child.try_wait() {
-                        Ok(Some(_)) | Err(_) => break,
-                        Ok(None) => tokio::time::sleep(Duration::from_millis(250)).await,
-                    }
-                }
-            });
+            tokio::spawn(reap_child_in_background(child, Duration::from_millis(250)));
             return child_identity
                 .context("Detached worker acknowledgement lost its native identity");
         }
@@ -1952,14 +1928,7 @@ pub(crate) async fn launch_detached_with_bootstrap(
             // The gate was delivered. A missing acknowledgement cannot authorise a
             // kill or second worker; the saved reservation remains the recovery anchor.
             store.update(id,|current|Ok(Some(json!({"lifecycle":merge_object(&current["lifecycle"],&json!({"startAcknowledgement":"uncertain"})),"recoveryRequired":true}))))?;
-            tokio::spawn(async move {
-                loop {
-                    match child.try_wait() {
-                        Ok(Some(_)) | Err(_) => break,
-                        Ok(None) => tokio::time::sleep(Duration::from_millis(250)).await,
-                    }
-                }
-            });
+            tokio::spawn(reap_child_in_background(child, Duration::from_millis(250)));
             bail!(
                 "Detached worker start acknowledgement was lost; session {id} is retained. Do not replay."
             );
@@ -1987,16 +1956,7 @@ pub async fn worker(store: &SessionStore, id: &str, env: &Environment) -> Result
         owns(&meta, &identity) && identity.liveness() == Liveness::Alive,
         "Detached worker identity does not match its saved owner."
     );
-    anyhow::ensure!(
-        bootstrap.is_none() || meta["mode"] == "browser",
-        "Cookie bootstrap cannot authorise an API worker"
-    );
-    anyhow::ensure!(
-        bootstrap.is_none()
-            || crate::remote_session::Connection::resolve(&meta["options"]["browserConfig"], env)
-                .is_none(),
-        "Explicit cookie bootstrap cannot authorise a remote browser worker"
-    );
+    validate_worker_bootstrap(bootstrap.is_some(), &meta, env)?;
     let provider = if meta["mode"] == "browser" {
         None
     } else {
@@ -2005,16 +1965,13 @@ pub async fn worker(store: &SessionStore, id: &str, env: &Environment) -> Result
             .get(&committed.route.key_source)
             .filter(|s| !s.trim().is_empty())
             .context("Saved provider credential source is unavailable")?;
-        Some(HttpProvider::new(
-            committed.route,
-            Secret::new(key.trim().to_owned()),
-            http_timeout(&meta["options"])?,
-        )?)
+        let timeout = http_timeout(&meta["options"])?;
+        let secret = Secret::new(key.trim().to_owned());
+        Some(HttpProvider::new(committed.route, secret, timeout)?)
     };
-    atomic_json(
-        &store.directory(id)?.join("worker-started.json"),
-        &json!({"sessionId":id,"pid":identity.pid,"processIdentity":identity,"acknowledgedAt":timestamp()}),
-    )?;
+    let started_path = store.directory(id)?.join("worker-started.json");
+    let started_body = json!({"sessionId":id,"pid":identity.pid,"processIdentity":identity,"acknowledgedAt":timestamp()});
+    atomic_json(&started_path, &started_body)?;
     let cancel = CancellationToken::new();
     let watcher_cancel = cancel.clone();
     let marker = store
@@ -2048,13 +2005,46 @@ pub async fn worker(store: &SessionStore, id: &str, env: &Environment) -> Result
     if let Err(error) = &result
         && remote.is_none()
         && !cancel.is_cancelled()
-        && let Err(log_error) = log_failure(store, id, error)
     {
-        eprintln!("Unable to log the session failure: {log_error:#}");
+        log_worker_failure(store, id, error);
     }
     cancel.cancel();
     watcher.await?;
     result.map(|_| ())
+}
+#[cfg(unix)]
+fn check_setsid(result: libc::c_int) -> std::io::Result<()> {
+    if result < 0 {
+        Err(std::io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+async fn reap_child_in_background(mut child: tokio::process::Child, interval: Duration) {
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) | Err(_) => break,
+            Ok(None) => tokio::time::sleep(interval).await,
+        }
+    }
+}
+fn validate_worker_bootstrap(has_bootstrap: bool, meta: &Value, env: &Environment) -> Result<()> {
+    anyhow::ensure!(
+        !has_bootstrap || meta["mode"] == "browser",
+        "Cookie bootstrap cannot authorise an API worker"
+    );
+    anyhow::ensure!(
+        !has_bootstrap
+            || crate::remote_session::Connection::resolve(&meta["options"]["browserConfig"], env)
+                .is_none(),
+        "Explicit cookie bootstrap cannot authorise a remote browser worker"
+    );
+    Ok(())
+}
+fn log_worker_failure(store: &SessionStore, id: &str, error: &anyhow::Error) {
+    if let Err(log_error) = log_failure(store, id, error) {
+        eprintln!("Unable to log the session failure: {log_error:#}");
+    }
 }
 #[cfg(test)]
 mod failure_tests {
@@ -2122,6 +2112,88 @@ mod provider_tests {
             let error = super::resolve(&input, &json!({}), &environment, home.path()).unwrap_err();
             assert!(format!("{error:#}").contains(message), "{input}: {error:#}");
         }
+    }
+    #[tokio::test]
+    async fn worker_helpers_and_precancelled_execute_cover_error_paths() {
+        #[cfg(unix)]
+        {
+            super::check_setsid(0).unwrap();
+            assert!(super::check_setsid(-1).is_err());
+        }
+        let remote_env = crate::config::Environment::from([(
+            "ORACLE_REMOTE_HOST".into(),
+            "127.0.0.1:9473".into(),
+        )]);
+        super::validate_worker_bootstrap(false, &json!({"mode": "api"}), &remote_env).unwrap();
+        assert!(
+            super::validate_worker_bootstrap(true, &json!({"mode": "api"}), &remote_env).is_err()
+        );
+        assert!(
+            super::validate_worker_bootstrap(
+                true,
+                &json!({"mode": "browser", "options": {"browserConfig": {}}}),
+                &remote_env,
+            )
+            .is_err()
+        );
+        super::validate_worker_bootstrap(
+            true,
+            &json!({"mode": "browser", "options": {"browserConfig": {}}}),
+            &crate::config::Environment::new(),
+        )
+        .unwrap();
+
+        let home = tempfile::tempdir().unwrap();
+        let store = super::SessionStore::new(home.path());
+        super::log_worker_failure(&store, "missing-id", &anyhow::anyhow!("boom"));
+
+        // Reap a short-lived child so Ok(None) sleep path is hit before exit.
+        #[cfg(unix)]
+        let child = tokio::process::Command::new("sleep")
+            .arg("0.05")
+            .spawn()
+            .unwrap();
+        #[cfg(windows)]
+        let child = tokio::process::Command::new("cmd")
+            .args(["/C", "ping -n 2 127.0.0.1 >nul"])
+            .spawn()
+            .unwrap();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            super::reap_child_in_background(child, std::time::Duration::from_millis(5)),
+        )
+        .await
+        .unwrap();
+
+        // Pre-cancelled execute_observed hits !issued error path.
+        let env =
+            crate::config::Environment::from([("OPENAI_API_KEY".into(), "PUBLIC-key".into())]);
+        let req = super::resolve(
+            &json!({"prompt": "PUBLIC precancel", "engine": "api", "model": "gpt-6-astra"}),
+            &json!({}),
+            &env,
+            home.path(),
+        )
+        .unwrap();
+        let (route, key) =
+            crate::providers::resolve_route("gpt-6-astra", &req.options, &env).unwrap();
+        let session = super::prepare(&store, &req, home.path(), route.clone()).unwrap();
+        let id = session["id"].as_str().unwrap();
+        let identity = crate::process::ProcessIdentity::current().unwrap();
+        super::start_owner(&store, id, &identity, false).unwrap();
+        let provider = crate::providers::HttpProvider::new(
+            route,
+            key.unwrap(),
+            std::time::Duration::from_secs(5),
+        )
+        .unwrap();
+        let cancel = tokio_util::sync::CancellationToken::new();
+        cancel.cancel();
+        assert!(
+            super::execute_observed(&store, id, &provider, &identity, &cancel, None)
+                .await
+                .is_err()
+        );
     }
 }
 #[cfg(test)]

@@ -321,20 +321,12 @@ pub async fn doctor(
             problems.push("Remote token is missing. Run `alcuin bridge client --connect <...>` or set ORACLE_REMOTE_TOKEN.".into());
         } else if tcp.is_ok() {
             let health = tokio::time::timeout(std::time::Duration::from_secs(5), async {
-                crate::remote_client::RemoteClient::new(
-                    host,
-                    token.map(str::to_owned),
-                    store.clone(),
-                )?
-                .health(cancel)
-                .await
+                let tok = token.map(str::to_owned);
+                let client = crate::remote_client::RemoteClient::new(host, tok, store.clone())?;
+                client.health(cancel).await
             })
             .await;
-            let health = match health {
-                Ok(Ok(value)) => value,
-                Ok(Err(error)) => json!({"ok":false,"error":error.to_string()}),
-                Err(_) => json!({"ok":false,"error":"Health check timed out"}),
-            };
+            let health = health_result(health);
             if health["ok"] == true {
                 lines.push(format!(
                     "Auth (/health): {}",
@@ -374,21 +366,14 @@ pub async fn doctor(
         }
     } else {
         lines.push("Remote service: not configured".into());
-        if let Some(path) = crate::browser_detect::chrome(env) {
-            lines.push(format!("Chrome: {}", path.display()));
-        } else {
-            lines.push("Chrome: not found".into());
-            problems.push("No Chrome installation detected. Install Chrome/Chromium or set --browser-chrome-path.".into());
-        }
-        if cfg!(windows) {
-            lines.push("Cookies: (cookie sync disabled on Windows)".into());
-            warnings.push("Cookie sync is disabled on Windows; use --browser-manual-login or run browser automation on another host.".into());
-        } else if let Some(path) = crate::browser_detect::cookie_db(env) {
-            lines.push(format!("Cookies DB: {}", path.display()));
-        } else {
-            lines.push("Cookies DB: not found".into());
-            warnings.push("Chrome cookies DB not detected. You may need --browser-cookie-path or --browser-manual-login.".into());
-        }
+        describe_local_browser(
+            crate::browser_detect::chrome(env),
+            crate::browser_detect::cookie_db(env),
+            cfg!(windows),
+            &mut lines,
+            &mut warnings,
+            &mut problems,
+        );
     }
     lines.extend([
         "".into(),
@@ -406,6 +391,37 @@ pub async fn doctor(
         text = text.replace(token, "[redacted]");
     }
     Ok((text, i32::from(!problems.is_empty())))
+}
+fn health_result(health: std::result::Result<Result<Value>, tokio::time::error::Elapsed>) -> Value {
+    match health {
+        Ok(Ok(value)) => value,
+        Ok(Err(error)) => json!({"ok":false,"error":error.to_string()}),
+        Err(_) => json!({"ok":false,"error":"Health check timed out"}),
+    }
+}
+fn describe_local_browser(
+    chrome: Option<PathBuf>,
+    cookie_db: Option<PathBuf>,
+    is_windows: bool,
+    lines: &mut Vec<String>,
+    warnings: &mut Vec<String>,
+    problems: &mut Vec<String>,
+) {
+    if let Some(path) = chrome {
+        lines.push(format!("Chrome: {}", path.display()));
+    } else {
+        lines.push("Chrome: not found".into());
+        problems.push("No Chrome installation detected. Install Chrome/Chromium or set --browser-chrome-path.".into());
+    }
+    if is_windows {
+        lines.push("Cookies: (cookie sync disabled on Windows)".into());
+        warnings.push("Cookie sync is disabled on Windows; use --browser-manual-login or run browser automation on another host.".into());
+    } else if let Some(path) = cookie_db {
+        lines.push(format!("Cookies DB: {}", path.display()));
+    } else {
+        lines.push("Cookies DB: not found".into());
+        warnings.push("Chrome cookies DB not detected. You may need --browser-cookie-path or --browser-manual-login.".into());
+    }
 }
 pub async fn configure_client(
     options: &Value,
@@ -650,6 +666,27 @@ mod tests {
         );
         assert_eq!(std::fs::read(&path).unwrap(), bytes);
         host.shutdown().await.unwrap();
+    }
+    #[tokio::test]
+    async fn health_result_and_local_browser_description_cover_error_and_windows_branches() {
+        assert_eq!(health_result(Ok(Ok(json!({"ok": true}))))["ok"], true);
+        assert_eq!(
+            health_result(Ok(Err(anyhow::anyhow!("boom"))))["error"],
+            "boom"
+        );
+        let elapsed = tokio::time::timeout(
+            std::time::Duration::ZERO,
+            std::future::pending::<Result<Value>>(),
+        )
+        .await;
+        assert_eq!(health_result(elapsed)["error"], "Health check timed out");
+
+        let (mut lines, mut warnings, mut problems) = (vec![], vec![], vec![]);
+        describe_local_browser(None, None, true, &mut lines, &mut warnings, &mut problems);
+        assert!(lines.iter().any(|l| l == "Chrome: not found"));
+        assert!(lines.iter().any(|l| l.contains("disabled on Windows")));
+        assert_eq!(problems.len(), 1);
+        assert_eq!(warnings.len(), 1);
     }
 }
 #[cfg(test)]

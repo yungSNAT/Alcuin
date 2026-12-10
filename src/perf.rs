@@ -60,6 +60,12 @@ pub struct PerfSummary {
 fn failure(index: usize, category: &str) -> anyhow::Error {
     anyhow::anyhow!("perf-summary input {index}: {category}.")
 }
+fn require_regular_file(metadata: &fs::Metadata, index: usize) -> Result<()> {
+    if !metadata.is_file() {
+        return Err(failure(index, "regular file required"));
+    }
+    Ok(())
+}
 fn read_trace(path: &Path, index: usize, seen: &mut BTreeSet<PathBuf>) -> Result<Value> {
     let canonical = fs::canonicalize(path).map_err(|_| failure(index, "unreadable file"))?;
     #[cfg(windows)]
@@ -70,16 +76,12 @@ fn read_trace(path: &Path, index: usize, seen: &mut BTreeSet<PathBuf>) -> Result
         return Err(failure(index, "duplicate file"));
     }
     let metadata = fs::metadata(&canonical).map_err(|_| failure(index, "unreadable file"))?;
-    if !metadata.is_file() {
-        return Err(failure(index, "regular file required"));
-    }
+    require_regular_file(&metadata, index)?;
     let file = fs::File::open(canonical).map_err(|_| failure(index, "unreadable file"))?;
     let metadata = file
         .metadata()
         .map_err(|_| failure(index, "unreadable file"))?;
-    if !metadata.is_file() {
-        return Err(failure(index, "regular file required"));
-    }
+    require_regular_file(&metadata, index)?;
     if metadata.len() > MAX_BYTES {
         return Err(failure(index, "file exceeds 2 MiB"));
     }
@@ -824,6 +826,15 @@ mod trace_tests {
         }
         let (args, value, _) = normalise_args(&strings(&["--", "--perf-trace=x"]));
         assert_eq!((args, value), (strings(&["--", "--perf-trace=x"]), None));
+    }
+    #[test]
+    fn require_regular_file_rejects_directories_and_accepts_regular_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let err = require_regular_file(&fs::metadata(dir.path()).unwrap(), 3).unwrap_err();
+        assert!(err.to_string().contains("regular file required"));
+        let file_path = dir.path().join("trace.json");
+        fs::write(&file_path, b"{}").unwrap();
+        require_regular_file(&fs::metadata(&file_path).unwrap(), 3).unwrap();
     }
 }
 #[cfg(test)]

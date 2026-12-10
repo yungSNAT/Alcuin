@@ -442,6 +442,32 @@ async fn run_session(
     connection: Option<Connection>,
     cancel: &CancellationToken,
 ) -> Result<i32> {
+    let exe = std::env::current_exe()?;
+    run_session_with_exe(
+        store,
+        id,
+        request,
+        wait,
+        environment,
+        route,
+        connection,
+        cancel,
+        &exe,
+    )
+    .await
+}
+#[allow(clippy::too_many_arguments)] // Execution retains the prepared route, session and explicit wait contract.
+async fn run_session_with_exe(
+    store: &SessionStore,
+    id: &str,
+    request: &ResolvedRequest,
+    wait: bool,
+    environment: &Environment,
+    route: Option<(Route, Secret)>,
+    connection: Option<Connection>,
+    cancel: &CancellationToken,
+    executable: &std::path::Path,
+) -> Result<i32> {
     anyhow::ensure!(
         connection.is_none() || request.cookie_bootstrap.is_none(),
         "Explicit cookie bootstrap cannot be sent to a remote browser service"
@@ -450,20 +476,14 @@ async fn run_session(
     if detached && let Some((route, key)) = &route {
         // Reference executeSession logs runOracle's header from the worker; only this process
         // holds the resolved files and key, so it writes the same lines before the launch.
-        let header = api_header(
-            request,
-            route,
-            key,
-            &execution::committed_request(store, id)?.body,
-            &session_cwd(store, id)?,
-        )?;
+        let header = session_api_header(store, id, request, route, key)?;
         store.append_log(id, Some(&route.model), &format!("{}\n", header.join("\n")))?;
     }
     if detached {
         match execution::launch_detached_with_bootstrap(
             store,
             id,
-            &std::env::current_exe()?,
+            executable,
             environment,
             request.cookie_bootstrap.as_ref(),
             crate::perf::detached_value(
@@ -495,15 +515,7 @@ async fn run_session(
                 .await?;
                 let failed = store.require(id)?;
                 // The attachment has already printed a partial run's notice.
-                if exit == 1 && crate::session_display::incomplete_notice(&failed).is_none() {
-                    bail!(
-                        "Session {id} failed: {}",
-                        failed["errorMessage"]
-                            .as_str()
-                            .unwrap_or("inspect its saved log for details")
-                    );
-                }
-                return Ok(exit);
+                return finish_attached_exit(id, exit, &failed);
             }
             Err(error) => {
                 // launch_detached records native lifecycle authority before delivering its start gate.
@@ -522,29 +534,13 @@ async fn run_session(
     let started = execution::start_owner(store, id, &identity, false)?;
     // Reference runInteractiveSession prints and logs the lifecycle block before the run. Browser
     // and remote runs print their session log after the run, so they show it from there.
-    let block = lifecycle_block(&started);
-    if !block.is_empty()
-        && let Some(model) = started["model"].as_str()
-    {
-        if request.engine == "api" {
-            for line in &block {
-                println!("{line}");
-            }
-        }
-        store.append_log(id, Some(model), &format!("{}\n", block.join("\n")))?;
-    }
+    log_lifecycle_block(store, id, &started, &request.engine)?;
     let stream = crate::cli::CliStream::default();
     let result = if let Some(connection) = &connection {
         remote_session::execute(store, id, connection, &identity, cancel).await
     } else if let Some((route, key)) = route {
         // Reference combinedLog: the header goes to stdout and the session log alike.
-        let header = api_header(
-            request,
-            &route,
-            &key,
-            &execution::committed_request(store, id)?.body,
-            &session_cwd(store, id)?,
-        )?;
+        let header = session_api_header(store, id, request, &route, &key)?;
         for line in &header {
             println!("{line}");
         }
@@ -569,10 +565,7 @@ async fn run_session(
         && connection.is_none()
         && !cancel.is_cancelled()
     {
-        match execution::log_failure(store, id, error) {
-            Ok(lines) => logged = Some(lines),
-            Err(log_error) => eprintln!("Unable to log the session failure: {log_error:#}"),
-        }
+        logged = record_failure_log(store, id, error);
     }
     if request.engine == "api" {
         // The answer tail and finish line follow publication; failures keep the plain log.
@@ -890,6 +883,60 @@ mod lifecycle_tests {
         assert!(lifecycle_block(&json!({"id":"public-run","model":"gpt-6-astra"})).is_empty());
     }
 }
+fn session_api_header(
+    store: &SessionStore,
+    id: &str,
+    request: &ResolvedRequest,
+    route: &Route,
+    key: &Secret,
+) -> Result<Vec<String>> {
+    let body = execution::committed_request(store, id)?.body;
+    let cwd = session_cwd(store, id)?;
+    api_header(request, route, key, &body, &cwd)
+}
+fn finish_attached_exit(id: &str, exit: i32, failed: &Value) -> Result<i32> {
+    if exit == 1 && crate::session_display::incomplete_notice(failed).is_none() {
+        bail!(
+            "Session {id} failed: {}",
+            failed["errorMessage"]
+                .as_str()
+                .unwrap_or("inspect its saved log for details")
+        );
+    }
+    Ok(exit)
+}
+fn log_lifecycle_block(
+    store: &SessionStore,
+    id: &str,
+    started: &Value,
+    engine: &str,
+) -> Result<()> {
+    let block = lifecycle_block(started);
+    if !block.is_empty()
+        && let Some(model) = started["model"].as_str()
+    {
+        if engine == "api" {
+            for line in &block {
+                println!("{line}");
+            }
+        }
+        store.append_log(id, Some(model), &format!("{}\n", block.join("\n")))?;
+    }
+    Ok(())
+}
+fn record_failure_log(
+    store: &SessionStore,
+    id: &str,
+    error: &anyhow::Error,
+) -> Option<Vec<String>> {
+    match execution::log_failure(store, id, error) {
+        Ok(lines) => Some(lines),
+        Err(log_error) => {
+            eprintln!("Unable to log the session failure: {log_error:#}");
+            None
+        }
+    }
+}
 #[cfg(test)]
 mod a4_tests {
     use super::*;
@@ -937,6 +984,80 @@ mod a4_tests {
                 format!("est\u{2192}actual={grouped}\u{2192}{grouped}"),
             ]
         );
+    }
+    #[tokio::test]
+    async fn detached_fallback_and_exit_helpers_cover_error_paths() {
+        assert_eq!(finish_attached_exit("s1", 0, &json!({})).unwrap(), 0);
+        assert!(
+            finish_attached_exit("s1", 1, &json!({"errorMessage": "boom"}))
+                .unwrap_err()
+                .to_string()
+                .contains("boom")
+        );
+        let home = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(home.path());
+        log_lifecycle_block(&store, "unused", &json!({}), "api").unwrap();
+        assert!(record_failure_log(&store, "missing-id", &anyhow::anyhow!("boom")).is_none());
+
+        let env = Environment::from([("OPENAI_API_KEY".into(), "PUBLIC-key".into())]);
+        let request = execution::resolve(
+            &json!({"prompt": "PUBLIC detach fallback", "engine": "api", "model": "gpt-6-astra"}),
+            &json!({}),
+            &env,
+            home.path(),
+        )
+        .unwrap();
+        let (route, _) =
+            crate::providers::resolve_route("gpt-6-astra", &request.options, &env).unwrap();
+        let missing_exe = home.path().join("missing-alcuin-exe");
+
+        // wait=false refuses inline fallback after detach launch failure.
+        let s1 = execution::prepare(&store, &request, home.path(), route.clone()).unwrap();
+        let id1 = s1["id"].as_str().unwrap();
+        let err = run_session_with_exe(
+            &store,
+            id1,
+            &request,
+            false,
+            &env,
+            Some((route.clone(), Secret::new("PUBLIC-key".into()))),
+            None,
+            &CancellationToken::new(),
+            &missing_exe,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("Unable to start in background"),
+            "{err:#}"
+        );
+
+        // wait=true falls back to inline execution after detach launch failure.
+        let request2 = execution::resolve(
+            &json!({"prompt": "PUBLIC detach fallback 2", "engine": "api", "model": "gpt-6-astra"}),
+            &json!({}),
+            &env,
+            home.path(),
+        )
+        .unwrap();
+        let s2 = execution::prepare(&store, &request2, home.path(), route.clone()).unwrap();
+        let id2 = s2["id"].as_str().unwrap();
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let exit = run_session_with_exe(
+            &store,
+            id2,
+            &request2,
+            true,
+            &env,
+            Some((route, Secret::new("PUBLIC-key".into()))),
+            None,
+            &cancel,
+            &missing_exe,
+        )
+        .await
+        .unwrap();
+        assert_eq!(exit, 130);
     }
 }
 #[cfg(test)]
