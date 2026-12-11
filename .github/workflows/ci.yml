@@ -190,7 +190,7 @@ jobs:
             chmod 700 "$KEYRING_HOME/run"
             printf "\n" | env HOME="$KEYRING_HOME" XDG_DATA_HOME="$KEYRING_HOME/data" XDG_CONFIG_HOME="$KEYRING_HOME/config" XDG_RUNTIME_DIR="$KEYRING_HOME/run" \
               gnome-keyring-daemon --unlock --components=secrets --daemonize >/dev/null
-            cargo llvm-cov --no-clean --no-report --locked --lib -- --ignored --exact --test-threads=1 browser_cookie_keys::linux_tests::linux_password_reads_secret_from_isolated_keyring
+            cargo llvm-cov --no-report --locked --lib -- --ignored --exact --test-threads=1 browser_cookie_keys::linux_tests::linux_password_reads_secret_from_isolated_keyring
           '
           cargo llvm-cov report --lcov --output-path coverage-rust.lcov
         env:
