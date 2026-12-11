@@ -590,14 +590,38 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         let pid_file = home.path().join("chrome.pid");
         let _guard = KillPidFile(pid_file.clone());
+        let profile_dir = home.path().join("manual-profile");
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut request = [0u8; 1024];
+                let _ = socket.read(&mut request).await;
+                let body = format!(
+                    r#"{{"webSocketDebuggerUrl":"ws://127.0.0.1:{port}/devtools/browser/test-manual-login"}}"#
+                );
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(reply.as_bytes()).await;
+            }
+        });
         let wrapper = home.path().join("chromium");
         let script = format!(
-            "#!/bin/sh\necho $$ > '{}'\nCHROME=/usr/lib/chromium/chromium\n[ -x \"$CHROME\" ] || CHROME=$(command -v chromium chromium-browser google-chrome | head -n 1)\nexec \"$CHROME\" --headless=new --no-sandbox --disable-gpu '--host-resolver-rules=MAP * ~NOTFOUND' --password-store=basic --disable-component-update --renderer-process-limit=2 \"$@\"\n",
-            pid_file.display()
+            "#!/bin/sh\necho $$ > '{}'\nprintf '{}\\n/devtools/browser/test-manual-login\\n' > '{}/DevToolsActivePort'\nexec sleep 30\n",
+            pid_file.display(),
+            port,
+            profile_dir.display()
         );
         std::fs::write(&wrapper, script).unwrap();
         std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let profile_dir = home.path().join("manual-profile");
         let env = Environment::from([
             ("CHROME_PATH".into(), wrapper.display().to_string()),
             ("ORACLE_HOME_DIR".into(), home.path().display().to_string()),
@@ -611,6 +635,7 @@ mod tests {
         let started = bootstrap(&browser, &env, home.path(), &CancellationToken::new())
             .await
             .unwrap();
+        server.abort();
         assert!(started);
     }
 }
