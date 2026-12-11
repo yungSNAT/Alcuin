@@ -2246,6 +2246,14 @@ fn profile_processes(profile: &Path) -> Result<Vec<u32>> {
 }
 #[cfg(target_os = "linux")]
 fn profile_processes_at(profile: &Path, proc_root: &Path) -> Result<Vec<u32>> {
+    profile_processes_with_cmdline(profile, proc_root, read_proc_cmdline)
+}
+#[cfg(target_os = "linux")]
+fn profile_processes_with_cmdline(
+    profile: &Path,
+    proc_root: &Path,
+    mut read_cmdline: impl FnMut(&Path) -> Result<Option<Vec<u8>>>,
+) -> Result<Vec<u32>> {
     let mut owners = Vec::new();
     for entry in fs::read_dir(proc_root)? {
         let entry = entry?;
@@ -2273,7 +2281,7 @@ fn profile_processes_at(profile: &Path, proc_root: &Path) -> Result<Vec<u32>> {
         if !chrome_basename(&name) {
             continue;
         }
-        let Some(raw) = read_proc_cmdline(&entry.path())? else {
+        let Some(raw) = read_cmdline(&entry.path())? else {
             continue;
         };
         let args: Vec<_> = raw.split(|b| *b == 0).filter(|a| !a.is_empty()).collect();
@@ -6390,7 +6398,7 @@ exit 3
         fs::create_dir_all(&entry).unwrap();
         std::os::unix::fs::symlink("/usr/bin/chromium", entry.join("exe")).unwrap();
         assert!(
-            profile_processes_at(&profile_dir, &fake_proc)
+            profile_processes_with_cmdline(&profile_dir, &fake_proc, |_| Ok(None))
                 .unwrap()
                 .is_empty()
         );
