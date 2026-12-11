@@ -226,16 +226,10 @@ mod linux_tests {
         let service = SecretService::connect(EncryptionType::Dh)
             .await
             .expect("connect to isolated SecretService");
-        let collection = match service.get_default_collection().await {
-            Ok(c) => c,
-            Err(_) => service
-                .create_collection("default", "default")
-                .await
-                .expect("create isolated default collection"),
-        };
-        if collection.is_locked().await.unwrap_or(false) {
-            collection.unlock().await.expect("unlock collection");
-        }
+        let collection = service
+            .get_default_collection()
+            .await
+            .expect("default keyring collection");
         let item = collection
             .create_item(
                 "Chrome Safe Storage",
