@@ -137,10 +137,7 @@ impl AlcuinMcp {
             // The fixture lookup above admits only these 5 names, so this is project_sources.
             _ => {
                 // Reference buildProjectSourcesBrowserConfig: the environment names apply here too.
-                let mut overrides = json!({});
-                if let Some(names) = project_sources::cookie_names(None, &self.env) {
-                    overrides["cookieNames"] = names;
-                }
+                let overrides = project_sources_overrides(&self.env);
                 self.project_sources(&arguments, &overrides, cancel).await
             }
         }
@@ -423,15 +420,8 @@ impl AlcuinMcp {
             );
         }
         // Reference ensureBrowserAvailable, before any session exists.
-        if request.engine == "browser"
-            && remote.is_none()
-            && self.env.get("CHROME_PATH").is_none_or(String::is_empty)
-            && crate::browser_detect::chrome(&self.env).is_none()
-        {
-            bail!(
-                "Browser engine unavailable: no Chrome installation found and CHROME_PATH is unset."
-            );
-        }
+        let (eng, rem) = (&request.engine, remote.is_some());
+        require_local_chrome(eng, rem, &self.env, crate::browser_detect::chrome)?;
         if let Some(connection) = &remote
             && connection.token.is_none()
         {
@@ -459,13 +449,9 @@ impl AlcuinMcp {
             let key = key.with_context(|| providers::missing_key_message(&route))?;
             let session = execution::prepare(&self.store, &request, &self.cwd, route.clone())?;
             let id = session["id"].as_str().context("Missing session ID")?;
-            let header = crate::cli_execution::api_header(
-                &request,
-                &route,
-                &key,
-                &execution::committed_request(&self.store, id)?.body,
-                &self.cwd,
-            )?;
+            let body = execution::committed_request(&self.store, id)?.body;
+            let api_header = crate::cli_execution::api_header;
+            let header = api_header(&request, &route, &key, &body, &self.cwd)?;
             let provider =
                 HttpProvider::new(route, key, execution::http_timeout(&request.options)?)?;
             (session, Some((provider, header)))
@@ -530,11 +516,9 @@ impl AlcuinMcp {
             } else {
                 let (provider, header) = provider.as_ref().context("Missing API provider")?;
                 // Reference performSessionRun log: the preamble, answer and finish lines.
-                self.store.append_log(
-                    id,
-                    Some(&provider.route().model),
-                    &format!("{}\n", header.join("\n")),
-                )?;
+                let text = format!("{}\n", header.join("\n"));
+                self.store
+                    .append_log(id, Some(&provider.route().model), &text)?;
                 execution::execute_logged(&self.store, id, provider, &identity, cancel, None).await
             }
         };
@@ -577,15 +561,7 @@ impl AlcuinMcp {
             .to_owned(),
             structured,
         );
-        if meta["status"] == "completed"
-            && (meta["cleanupWarning"].is_string()
-                || (meta["recoveryRequired"] == true
-                    && meta["browser"]["runtime"]["targetDispositionPending"] == true))
-        {
-            response.content.push(ContentBlock::text(
-                "Answer saved. Owned browser tab cleanup is pending.",
-            ));
-        }
+        append_pending_cleanup_notice(&mut response, &meta);
         Ok(response)
     }
     pub(crate) async fn project_sources(
@@ -892,13 +868,13 @@ fn dry_run_summary(request: &execution::ResolvedRequest) -> Result<Vec<String>> 
     if request.engine != "browser" {
         return crate::cli::api_preview_lines(request);
     }
-    let mut prompt = crate::browser_prompt::BrowserPrompt::assemble(
-        &request.files,
-        request.options["prompt"].as_str().unwrap_or(""),
-        request.options["system"].as_str(),
-        &request.options,
-        &std::env::temp_dir(),
-    )?;
+    let (opts, tmp) = (&request.options, std::env::temp_dir());
+    let (text, sys) = (
+        opts["prompt"].as_str().unwrap_or(""),
+        opts["system"].as_str(),
+    );
+    let assemble = crate::browser_prompt::BrowserPrompt::assemble;
+    let mut prompt = assemble(&request.files, text, sys, opts, &tmp)?;
     let lines = prompt.preview_lines(
         &request.browser_preview,
         request.options["model"].as_str().unwrap_or("gpt-6-pro"),
@@ -909,6 +885,39 @@ fn dry_run_summary(request: &execution::ResolvedRequest) -> Result<Vec<String>> 
     );
     prompt.cleanup()?;
     lines
+}
+fn project_sources_overrides(env: &Environment) -> Value {
+    let mut overrides = json!({});
+    if let Some(names) = project_sources::cookie_names(None, env) {
+        overrides["cookieNames"] = names;
+    }
+    overrides
+}
+fn require_local_chrome(
+    engine: &str,
+    has_remote: bool,
+    env: &Environment,
+    detected: impl FnOnce(&Environment) -> Option<PathBuf>,
+) -> Result<()> {
+    if engine == "browser"
+        && !has_remote
+        && env.get("CHROME_PATH").is_none_or(String::is_empty)
+        && detected(env).is_none()
+    {
+        bail!("Browser engine unavailable: no Chrome installation found and CHROME_PATH is unset.");
+    }
+    Ok(())
+}
+fn append_pending_cleanup_notice(response: &mut CallToolResult, meta: &Value) {
+    if meta["status"] == "completed"
+        && (meta["cleanupWarning"].is_string()
+            || (meta["recoveryRequired"] == true
+                && meta["browser"]["runtime"]["targetDispositionPending"] == true))
+    {
+        response.content.push(ContentBlock::text(
+            "Answer saved. Owned browser tab cleanup is pending.",
+        ));
+    }
 }
 fn tool_result(text: impl Into<String>, structured: Value) -> CallToolResult {
     // Parsing the source wire shape avoids constructor-only fields on older MCP peers. One
@@ -1287,6 +1296,37 @@ mod a4_tests {
             .resource(&format!("oracle-session://{id}/request"))
             .unwrap();
         assert_eq!(resource["contents"][0]["text"], "PUBLIC raw request\n");
+    }
+
+    #[test]
+    fn mcp_helper_branches_cover_cookie_names_missing_chrome_and_cleanup_notice() {
+        let env = Environment::from([("ORACLE_BROWSER_COOKIE_NAMES".into(), "a, b".into())]);
+        assert_eq!(
+            project_sources_overrides(&env)["cookieNames"],
+            json!(["a", "b"])
+        );
+        assert_eq!(project_sources_overrides(&Environment::new()), json!({}));
+
+        assert!(
+            require_local_chrome("browser", false, &Environment::new(), |_| None)
+                .unwrap_err()
+                .to_string()
+                .contains("Browser engine unavailable")
+        );
+        require_local_chrome("api", false, &Environment::new(), |_| None).unwrap();
+
+        let mut res = tool_result("ok", json!({}));
+        append_pending_cleanup_notice(&mut res, &json!({"status": "completed"}));
+        assert_eq!(res.content.len(), 1);
+        append_pending_cleanup_notice(
+            &mut res,
+            &json!({
+                "status": "completed",
+                "recoveryRequired": true,
+                "browser": { "runtime": { "targetDispositionPending": true } }
+            }),
+        );
+        assert_eq!(res.content.len(), 2);
     }
 
     #[test]

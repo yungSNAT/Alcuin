@@ -363,3 +363,51 @@ fn native_ack_fixture_stops_when_a_durable_record_already_exists() {
         }
     }
 }
+
+#[cfg(any(target_os = "linux", windows))]
+#[tokio::test]
+async fn finish_owned_settles_confirmed_absent_retirement() {
+    use crate::{
+        browser_disposition::{TargetCreation, TargetJournal},
+        process::ProcessIdentity,
+    };
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::Message;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let ws = format!("ws://{addr}/devtools/browser/test");
+    let server = tokio::spawn(async move {
+        let (socket, _) = listener.accept().await.unwrap();
+        let mut peer = tokio_tungstenite::accept_async(socket).await.unwrap();
+        let frame = peer.next().await.unwrap().unwrap();
+        let request: Value = serde_json::from_str(frame.to_text().unwrap()).unwrap();
+        let reply = json!({"id": request["id"], "result": {"targetInfos": []}});
+        peer.send(Message::Text(reply.to_string().into()))
+            .await
+            .unwrap();
+    });
+
+    let (_home, store, id) = store_with_session();
+    let journal = TargetJournal::open(&store).unwrap();
+    let native = ProcessIdentity::current().unwrap();
+    let creator = journal
+        .record_creation(
+            &TargetCreation::allocated("PUBLIC-target"),
+            &json!({
+                "targetId": "PUBLIC-target",
+                "host": "127.0.0.1",
+                "port": addr.port(),
+                "browserWSEndpoint": ws,
+                "claimId": Uuid::new_v4().to_string(),
+            }),
+            &native,
+            Some(&id),
+            None,
+        )
+        .unwrap();
+    let record = native_ack_fixture(&store, RUN, &creator).unwrap();
+    let warning = finalise_acknowledgement(&store, &record).await.unwrap();
+    assert_eq!(warning, None);
+    server.await.unwrap();
+}

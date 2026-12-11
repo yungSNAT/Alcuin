@@ -269,9 +269,7 @@ fn output_receipt(answer: &str, destination: &Path, cancel: &CancellationToken) 
         let (dev, ino) = NativeIdentity::legacy_stat(&linked.handle)?;
         ensure!(ino != "0", "Native output has no stable identity");
         linked.require_matches(destination)?;
-        if let Some(error) = saved.cleanup_error {
-            eprintln!("{error}");
-        }
+        log_cleanup_error(saved.cleanup_error.as_deref());
         Ok(
             json!({"file":destination,"bytes":saved.size_bytes,"sha256":saved.sha256,"dev":dev,"ino":ino}),
         )
@@ -354,18 +352,8 @@ pub(crate) async fn recover(
     .context("Open Alcuin's manual-login Chrome before recovering a native reply.")?;
     // While this reply is connected, its marker on the Chrome profile refuses idle
     // cleanup, as a borrowed run's does. Its own admission lease lives elsewhere.
-    let marker = match ProfileRegistry::open_existing(&profile) {
-        Ok(registry) => tokio::task::spawn_blocking(move || {
-            registry.mark_attachment(std::time::Instant::now() + Duration::from_secs(5))
-        })
-        .await
-        .map_err(anyhow::Error::from)
-        .and_then(|marker| marker),
-        Err(error) => Err(error),
-    };
-    if let Err(error) = &marker {
-        eprintln!("Native reply attachment marker was not recorded: {error:#}");
-    }
+    let marker = try_mark_attachment(&profile).await;
+    log_attachment_marker_error(&marker);
     let browser = endpoint
         .connect(COMMAND, cancel)
         .await
@@ -376,10 +364,7 @@ pub(crate) async fn recover(
         .disconnect_and_wait(Duration::from_millis(500))
         .await;
     drop(marker);
-    if result.is_ok() {
-        // A retired reply tab may have been the last page holding a hinted idle launch open.
-        crate::browser_runner::settle_profile_idle(store, &profile, None, true).await;
-    }
+    settle_if_recovered(store, &profile, result.is_ok()).await;
     crate::session_attach::with_cleanup(
         result,
         cleanup,
@@ -494,15 +479,43 @@ async fn recover_connected(
             if disposed["absence"] != "confirmed-absent" { eprintln!("Native reply saved; browser target retained: {}", disposed["reason"].as_str().unwrap_or("unconfirmed")); }
             Ok::<(), anyhow::Error>(())
         }.await;
-        if finalise.is_err() {
-            let _ = journal.record_disposition(&creator, "unknown", "native-commit-unconfirmed");
-            eprintln!(
-                "Native reply saved; browser target retained because its commitment is unconfirmed."
-            );
-        }
+        handle_unconfirmed_commit(&journal, &creator, finalise);
     }
     drop(heartbeat);
     Ok(answer.encode_utf16().count())
+}
+fn log_cleanup_error(error: Option<&str>) {
+    if let Some(error) = error {
+        eprintln!("{error}");
+    }
+}
+async fn try_mark_attachment(profile: &Path) -> Result<crate::browser_profile::AttachMarker> {
+    let registry = ProfileRegistry::open_existing(profile)?;
+    tokio::task::spawn_blocking(move || {
+        registry.mark_attachment(std::time::Instant::now() + Duration::from_secs(5))
+    })
+    .await
+    .map_err(anyhow::Error::from)
+    .and_then(|marker| marker)
+}
+fn log_attachment_marker_error<T>(marker: &Result<T>) {
+    if let Err(error) = marker {
+        eprintln!("Native reply attachment marker was not recorded: {error:#}");
+    }
+}
+async fn settle_if_recovered(store: &SessionStore, profile: &Path, ok: bool) {
+    if ok {
+        // A retired reply tab may have been the last page holding a hinted idle launch open.
+        crate::browser_runner::settle_profile_idle(store, profile, None, true).await;
+    }
+}
+fn handle_unconfirmed_commit(journal: &TargetJournal, creator: &Value, finalise: Result<()>) {
+    if finalise.is_err() {
+        let _ = journal.record_disposition(creator, "unknown", "native-commit-unconfirmed");
+        eprintln!(
+            "Native reply saved; browser target retained because its commitment is unconfirmed."
+        );
+    }
 }
 
 #[cfg(test)]
@@ -563,6 +576,21 @@ mod a4_tests {
             format!("{error:#}"),
             "Unable to inspect Alcuin's Chrome endpoint."
         );
+    }
+    #[tokio::test]
+    async fn recovery_helper_error_and_skip_branches() {
+        log_cleanup_error(None);
+        log_cleanup_error(Some("cleanup failed"));
+        log_attachment_marker_error(&Ok(()));
+        let home = tempfile::tempdir().unwrap();
+        let missing = try_mark_attachment(&home.path().join("missing-profile")).await;
+        assert!(missing.is_err());
+        log_attachment_marker_error(&missing);
+        let store = SessionStore::new(home.path());
+        settle_if_recovered(&store, home.path(), false).await;
+        let journal = TargetJournal::open(&store).unwrap();
+        handle_unconfirmed_commit(&journal, &json!({}), Ok(()));
+        handle_unconfirmed_commit(&journal, &json!({}), Err(anyhow::anyhow!("unconfirmed")));
     }
 }
 #[cfg(test)]

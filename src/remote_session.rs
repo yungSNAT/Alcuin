@@ -157,14 +157,11 @@ fn payload(store: &SessionStore, id: &str) -> Result<Value> {
         for source in &fallback.text_sources {
             sources.extend(attachments(Some(source), store, id)?);
         }
-        sources.extend(attachments(
-            fallback
-                .remote_source
-                .as_ref()
-                .or(fallback.raw_source.as_ref()),
-            store,
-            id,
-        )?);
+        let source = fallback
+            .remote_source
+            .as_ref()
+            .or(fallback.raw_source.as_ref());
+        sources.extend(attachments(source, store, id)?);
         payload["fallbackSubmission"] = json!({"prompt":fallback.composer_text,"attachments":sources,"bundle":fallback.pending_bundle});
     }
     Ok(payload)
@@ -253,26 +250,22 @@ fn materialise_fallback_with(
         }
     };
     before_bundle();
-    let mut plan = crate::browser_prompt::BrowserPrompt::remote_fallback(
-        &files,
-        &fallback.composer_text,
-        fallback.pending_bundle,
-        &store.directory(id)?,
-    )?;
+    let dir = store.directory(id)?;
+    let text = &fallback.composer_text;
+    let bundle = fallback.pending_bundle;
+    let mut plan =
+        crate::browser_prompt::BrowserPrompt::remote_fallback(&files, text, bundle, &dir)?;
     let serialized = (|| -> Result<Value> {
         let mut attachments = vec![];
         for attachment in &plan.attachments {
             let mut file = crate::browser_dom::UploadFile::open(&attachment.path)?;
             let bytes = file.contents()?;
-            let expected = if attachment.generated_bundle {
-                expected_bundle.as_slice()
-            } else {
-                let index = files
-                    .iter()
-                    .position(|source| source.path == attachment.path)
-                    .context("Materialised fallback has an unexpected source")?;
-                originals[index].as_slice()
-            };
+            let (generated, path, exp) = (
+                attachment.generated_bundle,
+                &attachment.path,
+                &expected_bundle,
+            );
+            let expected = expected_fallback_bytes(generated, path, exp, &files, &originals)?;
             ensure!(
                 bytes == expected,
                 "Materialised fallback bytes differ from their committed source"
@@ -474,14 +467,40 @@ impl Receiver {
             .filter(|text| !crate::policy::trim(text).is_empty())
             .or(result["answerText"].as_str())
             .unwrap_or("");
-        self.store.append_log_guarded(
-            &self.id,
-            Some(&self.model),
-            &format!("{answer}\n"),
-            |meta, _| self.require(meta),
-        )?;
+        let text = format!("{answer}\n");
+        let model = Some(self.model.as_str());
+        self.store
+            .append_log_guarded(&self.id, model, &text, |m, _| self.require(m))?;
         Ok(())
     }
+}
+fn expected_fallback_bytes<'a>(
+    generated_bundle: bool,
+    attachment_path: &Path,
+    expected_bundle: &'a [u8],
+    files: &[crate::prompts::PromptFile],
+    originals: &'a [Vec<u8>],
+) -> Result<&'a [u8]> {
+    if generated_bundle {
+        Ok(expected_bundle)
+    } else {
+        let index = files
+            .iter()
+            .position(|source| source.path == attachment_path)
+            .context("Materialised fallback has an unexpected source")?;
+        Ok(originals[index].as_slice())
+    }
+}
+fn maybe_materialise_fallback(
+    store: &SessionStore,
+    id: &str,
+    payload: &mut Value,
+    health: &Value,
+) -> Result<()> {
+    if health["ok"] != true || health["capabilities"]["deferredFallbackBundling"] != true {
+        materialise_fallback(store, id, payload)?;
+    }
+    Ok(())
 }
 pub async fn execute(
     store: &SessionStore,
@@ -514,9 +533,7 @@ pub async fn execute(
     let result = async {
         if !payload["fallbackSubmission"]["bundle"].is_null() {
             let health = client.health(cancel).await?;
-            if health["ok"] != true || health["capabilities"]["deferredFallbackBundling"] != true {
-                materialise_fallback(store, id, &mut payload)?;
-            }
+            maybe_materialise_fallback(store, id, &mut payload, &health)?;
         }
         let image_destination = crate::browser_images::requested_destination(&meta["options"])?
             .map(|path| Path::new(meta["cwd"].as_str().unwrap_or(".")).join(path));
@@ -1049,6 +1066,50 @@ mod tests {
         );
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         host.shutdown().await.unwrap();
+    }
+    #[test]
+    fn fallback_bytes_and_deferred_bundling_skip_helpers() {
+        let file = crate::prompts::PromptFile {
+            path: std::path::PathBuf::from("raw.bin"),
+            display_path: "raw.bin".into(),
+            size_bytes: 3,
+            content: String::new(),
+            scanned_sha256: None,
+        };
+        let originals = vec![b"abc".to_vec()];
+        assert_eq!(
+            expected_fallback_bytes(
+                true,
+                Path::new("bundle.zip"),
+                b"zip",
+                std::slice::from_ref(&file),
+                &originals
+            )
+            .unwrap(),
+            b"zip"
+        );
+        assert_eq!(
+            expected_fallback_bytes(
+                false,
+                Path::new("raw.bin"),
+                b"zip",
+                std::slice::from_ref(&file),
+                &originals
+            )
+            .unwrap(),
+            b"abc"
+        );
+        assert!(
+            expected_fallback_bytes(false, Path::new("other.bin"), b"zip", &[file], &originals)
+                .is_err()
+        );
+
+        let home = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(home.path());
+        let mut payload = json!({"fallbackSubmission": {"bundle": {"format": "zip"}}});
+        let health = json!({"ok": true, "capabilities": {"deferredFallbackBundling": true}});
+        maybe_materialise_fallback(&store, "unused", &mut payload, &health).unwrap();
+        assert!(!payload["fallbackSubmission"]["bundle"].is_null());
     }
 }
 #[cfg(test)]

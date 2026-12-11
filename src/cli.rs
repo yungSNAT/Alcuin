@@ -318,6 +318,16 @@ impl CliStream {
     /// Progress lines (retry notices among them) were printed as they happened.
     pub(crate) fn finish(&self, answer: Option<&str>, verbose: bool) -> Result<()> {
         let mut stdout = std::io::stdout().lock();
+        let terminal = stdout.is_terminal();
+        self.write_finish(answer, verbose, terminal, &mut stdout)
+    }
+    fn write_finish(
+        &self,
+        answer: Option<&str>,
+        verbose: bool,
+        terminal: bool,
+        stdout: &mut impl Write,
+    ) -> Result<()> {
         let status =
             (verbose && answer.is_some()).then_some("[verbose] Response status: completed");
         if self.printed.load(Ordering::Relaxed) {
@@ -332,24 +342,18 @@ impl CliStream {
             if let Some(status) = status {
                 writeln!(stdout, "{status}")?;
             }
-            let answer = crate::cli_format::terminal_text(answer, stdout.is_terminal());
+            let answer = crate::cli_format::terminal_text(answer, terminal);
             let newline = if answer.ends_with('\n') { "" } else { "\n" };
             write!(stdout, "\nAnswer:\n{answer}{newline}\n")?;
         }
         stdout.flush()?;
         Ok(())
     }
-}
-impl providers::ResponseObserver for CliStream {
-    fn response(&self, _: &Value) -> Result<()> {
-        Ok(())
-    }
-    fn delta(&self, text: &str) -> Result<()> {
-        let mut stdout = std::io::stdout().lock();
+    fn write_delta(&self, text: &str, terminal: bool, stdout: &mut impl Write) -> Result<()> {
         if !self.printed.load(Ordering::Relaxed) {
             stdout.write_all(b"\nAnswer:\n")?;
         }
-        if stdout.is_terminal() {
+        if terminal {
             let mut held = self.held_cr.load(Ordering::Relaxed);
             let text = crate::cli_format::terminal_chunk(text, &mut held);
             self.held_cr.store(held, Ordering::Relaxed);
@@ -360,6 +364,16 @@ impl providers::ResponseObserver for CliStream {
         stdout.flush()?;
         self.printed.store(true, Ordering::Relaxed);
         Ok(())
+    }
+}
+impl providers::ResponseObserver for CliStream {
+    fn response(&self, _: &Value) -> Result<()> {
+        Ok(())
+    }
+    fn delta(&self, text: &str) -> Result<()> {
+        let mut stdout = std::io::stdout().lock();
+        let terminal = stdout.is_terminal();
+        self.write_delta(text, terminal, &mut stdout)
     }
     fn log(&self, line: &str) -> Result<()> {
         let mut stdout = std::io::stdout().lock();
@@ -548,13 +562,9 @@ async fn run_command(args: Vec<OsString>) -> Result<i32> {
     }
     if let Some(identity) = text(&matches, "exec-window-keeper") {
         internal_entry(&matches, "exec-window-keeper", &["keeper-ready"])?;
-        crate::window_keeper::run(
-            &serde_json::from_str(identity)?,
-            std::path::Path::new(
-                text(&matches, "keeper-ready").context("Keeper readiness path missing")?,
-            ),
-        )?;
-        return Ok(0);
+        let id = serde_json::from_str(identity)?;
+        let ready = text(&matches, "keeper-ready").context("Keeper readiness path missing")?;
+        return crate::window_keeper::run(&id, Path::new(ready)).map(|()| 0);
     }
     let env = config::runtime_environment();
     let home = config::oracle_home(&env)?;
@@ -730,11 +740,14 @@ async fn browser_health_command(
     )
     .await;
     signal.abort();
-    if cancel.is_cancelled() {
+    finish_browser_health(cancel.is_cancelled(), result, flag(sub, "json"))
+}
+fn finish_browser_health(cancelled: bool, result: Result<Value>, as_json: bool) -> Result<i32> {
+    if cancelled {
         return Ok(130);
     }
     let result = result?;
-    if flag(sub, "json") {
+    if as_json {
         println!("{}", serde_json::to_string(&result)?);
     } else {
         println!("{}", crate::browser_health::format(&result));
@@ -994,11 +1007,17 @@ async fn recover_native_command(
     .await;
     signal.abort();
     let _ = signal.await;
-    if cancel.is_cancelled() {
+    finish_recover_native(cancel.is_cancelled(), result, &mut std::io::stdout().lock())
+}
+fn finish_recover_native(
+    cancelled: bool,
+    result: Result<usize>,
+    stdout: &mut impl Write,
+) -> Result<i32> {
+    if cancelled {
         return Ok(130);
     }
     let count = result?;
-    let mut stdout = std::io::stdout().lock();
     writeln!(
         stdout,
         "Recovered completed reply ({} characters).",
@@ -1016,18 +1035,23 @@ async fn recover_remote_command(store: &SessionStore, sub: &ArgMatches, cwd: &Pa
         token: text(sub, "token").map(str::to_owned),
     };
     let run_id = text(sub, "run-id").context("Missing remote recovery run ID")?;
-    let (id, result) =
+    let recovered =
         crate::remote_session::recover(store, cwd, &connection, run_id, &CancellationToken::new())
-            .await?;
-    println!("Recovered session: {id}");
-    println!(
-        "{}",
-        result["answerMarkdown"]
-            .as_str()
-            .filter(|text| !text.is_empty())
-            .or(result["answerText"].as_str())
-            .unwrap_or("")
-    );
+            .await;
+    finish_recover_remote(recovered, &mut std::io::stdout().lock())
+}
+fn finish_recover_remote(
+    recovered: Result<(String, Value)>,
+    stdout: &mut impl Write,
+) -> Result<i32> {
+    let (id, result) = recovered?;
+    let answer = result["answerMarkdown"]
+        .as_str()
+        .filter(|text| !text.is_empty())
+        .or(result["answerText"].as_str())
+        .unwrap_or("");
+    writeln!(stdout, "Recovered session: {id}")?;
+    writeln!(stdout, "{answer}")?;
     Ok(0)
 }
 /// The `project-sources` command.
@@ -1127,11 +1151,18 @@ async fn project_sources_command(
     let result = Box::pin(server.project_sources(&input, &overrides, &cancel)).await;
     signal.abort();
     let _ = signal.await;
-    if cancel.is_cancelled() {
+    finish_project_sources(
+        cancel.is_cancelled(),
+        result.map(|r| r.structured_content.unwrap_or_default()),
+        flag(option_scope(matches, &[child, sub], "json"), "json"),
+    )
+}
+fn finish_project_sources(cancelled: bool, result: Result<Value>, as_json: bool) -> Result<i32> {
+    if cancelled {
         return Ok(130);
     }
-    let result = result?.structured_content.unwrap_or_default();
-    if flag(option_scope(matches, &[child, sub], "json"), "json") {
+    let result = result?;
+    if as_json {
         println!("{}", serde_json::to_string_pretty(&result)?);
     } else {
         println!("{}", crate::cli_format::project_sources(&result));
@@ -2552,14 +2583,9 @@ async fn session_command(
         let signal = crate::browser_signal::cancel_on_ctrl_c(cancel.clone());
         let result = crate::browser_sessions::tabs_status(store, &cancel).await;
         signal.abort();
-        if cancel.is_cancelled() {
-            return Ok(130);
-        }
-        print!(
-            "{}",
-            crate::cli_format::terminal_text(&result?, std::io::stdout().is_terminal())
-        );
-        return Ok(0);
+        let mut stdout = std::io::stdout().lock();
+        let terminal = stdout.is_terminal();
+        return finish_browser_tabs(cancel.is_cancelled(), result, terminal, &mut stdout);
     }
     if matches!(id, Some("clear" | "clean")) {
         bail!(
@@ -2635,11 +2661,7 @@ async fn session_command(
     let (entries, total, truncated) = sessions::filter_range(entries, hours, flag(m, "all"), limit);
     // A follow-up's row names the session that owns its previous response, which may predate
     // the window: read every session then.
-    let all = if !flag(m, "all") && crate::session_display::unresolved_parent(&entries, &all) {
-        store.list(true)?
-    } else {
-        all
-    };
+    let all = resolve_status_all(store, flag(m, "all"), &entries, all)?;
     for line in crate::session_display::status_listing(&entries, &all, total, truncated, examples) {
         println!("{line}");
     }
@@ -2702,9 +2724,8 @@ fn completed_answer(store: &SessionStore, id: &str) -> Result<Option<String>> {
     }
     let receipt: crate::artifacts::CaptureReceipt =
         serde_json::from_value(meta["browser"]["capturedAnswer"].clone())?;
-    Ok(Some(String::from_utf8(crate::artifacts::verify_capture(
-        store, &receipt,
-    )?)?))
+    let bytes = crate::artifacts::verify_capture(store, &receipt)?;
+    Ok(Some(String::from_utf8(bytes)?))
 }
 async fn inspect_session(
     store: &SessionStore,
@@ -2739,9 +2760,7 @@ async fn inspect_session(
             let answer = String::from_utf8(crate::artifacts::verify_capture(store, &receipt)?)?;
             println!("Recovered completed session {id}; its original browser target is absent.");
             print_inspected_answer(store, id, root, m, &answer, &cancel)?;
-            if let Some(error) = completion.cleanup_error {
-                eprintln!("Recovered answer saved; browser cleanup is incomplete: {error}");
-            }
+            log_incomplete_recovery_cleanup(completion.cleanup_error.as_deref());
             return Ok(0);
         }
         let snapshot = if flag(m, "live") {
@@ -2758,27 +2777,15 @@ async fn inspect_session(
             {
                 Ok(snapshot) => snapshot,
                 Err(error) => {
-                    let completed = if tail_owned && !cancel.is_cancelled() {
-                        completed_answer(store, id)?
-                    } else {
-                        None
-                    };
-                    let Some(answer) = completed else {
-                        return Err(error);
-                    };
-                    println!(
-                        "Session {id} completed during the live tail; showing its saved answer."
+                    return fallback_completed_live_tail(
+                        store, id, root, m, tail_owned, &cancel, error,
                     );
-                    print_inspected_answer(store, id, root, m, &answer, &cancel)?;
-                    return Ok(0);
                 }
             }
         } else {
             crate::browser_inspection::harvest(store, id, &options, env, &cancel).await?
         };
-        if cancel.is_cancelled() {
-            bail!("Browser inspection cancelled");
-        }
+        ensure_inspection_not_cancelled(&cancel)?;
         print!(
             "{}",
             crate::browser_sessions::harvest_summary(id, &snapshot)
@@ -2791,9 +2798,7 @@ async fn inspect_session(
         let shown = !flag(m, "live") || tab["state"] == "completed";
         judged.store(shown, std::sync::atomic::Ordering::Relaxed);
         let written = shown && print_inspected_answer(store, id, root, m, answer, &cancel)?;
-        if cancel.is_cancelled() {
-            bail!("Browser inspection cancelled");
-        }
+        ensure_inspection_not_cancelled(&cancel)?;
         // Recovery reads the tab, so it goes first: a session it completes retires its own
         // tab, and one it fails on keeps the tab for another try.
         let completion =
@@ -2839,14 +2844,85 @@ async fn inspect_session(
     }
     .await;
     signal.abort();
-    if cancel.is_cancelled() {
+    finish_inspect_session(
+        store,
+        id,
+        cancel.is_cancelled(),
+        judged.load(std::sync::atomic::Ordering::Relaxed),
+        result,
+    )
+}
+fn finish_browser_tabs(
+    cancelled: bool,
+    result: Result<String>,
+    terminal: bool,
+    stdout: &mut impl Write,
+) -> Result<i32> {
+    if cancelled {
+        return Ok(130);
+    }
+    write!(
+        stdout,
+        "{}",
+        crate::cli_format::terminal_text(&result?, terminal)
+    )?;
+    Ok(0)
+}
+fn resolve_status_all(
+    store: &SessionStore,
+    include_all: bool,
+    entries: &[Value],
+    all: Vec<Value>,
+) -> Result<Vec<Value>> {
+    if !include_all && crate::session_display::unresolved_parent(entries, &all) {
+        store.list(true)
+    } else {
+        Ok(all)
+    }
+}
+fn log_incomplete_recovery_cleanup(error: Option<&str>) {
+    if let Some(error) = error {
+        eprintln!("Recovered answer saved; browser cleanup is incomplete: {error}");
+    }
+}
+fn fallback_completed_live_tail(
+    store: &SessionStore,
+    id: &str,
+    root: &ArgMatches,
+    m: &ArgMatches,
+    tail_owned: bool,
+    cancel: &CancellationToken,
+    error: anyhow::Error,
+) -> Result<i32> {
+    let completed = if tail_owned && !cancel.is_cancelled() {
+        completed_answer(store, id)?
+    } else {
+        None
+    };
+    let Some(answer) = completed else {
+        return Err(error);
+    };
+    println!("Session {id} completed during the live tail; showing its saved answer.");
+    print_inspected_answer(store, id, root, m, &answer, cancel)?;
+    Ok(0)
+}
+fn ensure_inspection_not_cancelled(cancel: &CancellationToken) -> Result<()> {
+    anyhow::ensure!(!cancel.is_cancelled(), "Browser inspection cancelled");
+    Ok(())
+}
+fn finish_inspect_session(
+    store: &SessionStore,
+    id: &str,
+    cancelled: bool,
+    judged: bool,
+    result: Result<i32>,
+) -> Result<i32> {
+    if cancelled {
         eprintln!("{}", cancelled_inspection(result));
         return Ok(130);
     }
     match result {
-        Ok(0) if !judged.load(std::sync::atomic::Ordering::Relaxed) => {
-            crate::output_schema::finish(store, id)
-        }
+        Ok(0) if !judged => crate::output_schema::finish(store, id),
         other => other,
     }
 }
@@ -3608,6 +3684,164 @@ mod heartbeat_option_tests {
         assert!(
             help.contains("--host <address>") && !help.contains("--remote-chrome"),
             "{help}"
+        );
+    }
+    #[test]
+    fn cli_stream_and_command_finish_helpers_cover_terminal_cancel_and_recovery_paths() {
+        use super::*;
+        let stream = CliStream::default();
+        let mut buf = Vec::new();
+        stream
+            .write_finish(Some("plain"), true, false, &mut buf)
+            .unwrap();
+        assert!(
+            String::from_utf8(buf)
+                .unwrap()
+                .contains("[verbose] Response status: completed")
+        );
+
+        let stream = CliStream::default();
+        let mut buf = Vec::new();
+        stream.write_delta("hi\r", true, &mut buf).unwrap();
+        stream.write_delta("\nthere", true, &mut buf).unwrap();
+        assert!(String::from_utf8(buf).unwrap().contains("Answer:"));
+
+        assert_eq!(
+            finish_browser_health(true, Ok(json!({})), false).unwrap(),
+            130
+        );
+        assert_eq!(
+            finish_browser_health(
+                false,
+                Ok(json!({"status": "ready", "cleanupComplete": true})),
+                true,
+            )
+            .unwrap(),
+            0
+        );
+
+        let mut buf = Vec::new();
+        assert_eq!(finish_recover_native(true, Ok(0), &mut buf).unwrap(), 130);
+        assert_eq!(finish_recover_native(false, Ok(1234), &mut buf).unwrap(), 0);
+        assert!(String::from_utf8(buf).unwrap().contains("1,234 characters"));
+
+        let mut buf = Vec::new();
+        assert_eq!(
+            finish_recover_remote(Ok(("s1".into(), json!({"answerMarkdown": "md"}))), &mut buf,)
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            finish_recover_remote(
+                Ok((
+                    "s2".into(),
+                    json!({"answerMarkdown": "", "answerText": "txt"})
+                )),
+                &mut buf,
+            )
+            .unwrap(),
+            0
+        );
+        let text = String::from_utf8(buf).unwrap();
+        assert!(text.contains("Recovered session: s1\nmd\n"));
+        assert!(text.contains("Recovered session: s2\ntxt\n"));
+
+        assert_eq!(
+            finish_project_sources(true, Ok(json!({})), false).unwrap(),
+            130
+        );
+
+        let mut buf = Vec::new();
+        assert_eq!(
+            finish_browser_tabs(true, Ok("tabs".into()), false, &mut buf).unwrap(),
+            130
+        );
+        assert_eq!(
+            finish_browser_tabs(false, Ok("tabs".into()), false, &mut buf).unwrap(),
+            0
+        );
+        let mut empty: &mut [u8] = &mut [];
+        assert!(finish_browser_tabs(false, Ok("tabs".into()), false, &mut empty).is_err());
+
+        let home = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(home.path());
+        let _parent = store
+            .create(json!({"prompt": "parent"}), home.path(), Some("parent-id"))
+            .unwrap();
+        let child = store
+            .create(
+                json!({"prompt": "child", "previousResponseId": "resp-parent"}),
+                home.path(),
+                Some("child-id"),
+            )
+            .unwrap();
+        let all = resolve_status_all(
+            &store,
+            false,
+            std::slice::from_ref(&child),
+            vec![child.clone()],
+        )
+        .unwrap();
+        assert_eq!(all.len(), 2);
+
+        let matches = parser()
+            .try_get_matches_from(["alcuin", "session", "parent-id"])
+            .unwrap();
+        let sub = matches.subcommand_matches("session").unwrap();
+        let cancel = CancellationToken::new();
+        assert!(!print_inspected_answer(&store, "parent-id", &matches, sub, "", &cancel).unwrap());
+        log_incomplete_recovery_cleanup(None);
+        log_incomplete_recovery_cleanup(Some("cleanup warn"));
+
+        // fallback_completed_live_tail: tail_owned=false returns Err, tail_owned=true on completed returns Ok(0).
+        assert!(
+            fallback_completed_live_tail(
+                &store,
+                "parent-id",
+                &matches,
+                sub,
+                false,
+                &cancel,
+                anyhow::anyhow!("tail failed"),
+            )
+            .is_err()
+        );
+        let receipt = crate::artifacts::capture(
+            &store,
+            "parent-id",
+            "captured-answer-test.md",
+            b"saved answer",
+            &cancel,
+        )
+        .unwrap();
+        store
+            .update("parent-id", |_| {
+                Ok(Some(json!({
+                    "status": "completed",
+                    "browser": { "capturedAnswer": receipt }
+                })))
+            })
+            .unwrap();
+        assert_eq!(
+            fallback_completed_live_tail(
+                &store,
+                "parent-id",
+                &matches,
+                sub,
+                true,
+                &cancel,
+                anyhow::anyhow!("tail failed"),
+            )
+            .unwrap(),
+            0
+        );
+
+        ensure_inspection_not_cancelled(&cancel).unwrap();
+        cancel.cancel();
+        assert!(ensure_inspection_not_cancelled(&cancel).is_err());
+        assert_eq!(
+            finish_inspect_session(&store, "parent-id", true, false, Ok(0)).unwrap(),
+            130
         );
     }
 }

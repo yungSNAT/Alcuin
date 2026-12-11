@@ -1413,6 +1413,98 @@ mod tests {
         let expected = "Missing AZURE_OPENAI_API_KEY (or OPENAI_API_KEY).";
         assert!(message.starts_with(expected), "{message}");
     }
+    #[test]
+    fn stream_event_handles_empty_chat_delta_and_snapshotless_response_event() {
+        let env = Environment::from([("OPENAI_API_KEY".into(), "PUBLIC-key".into())]);
+        let (chat_route, key) = super::resolve_route(
+            "gpt-6-astra",
+            &json!({"baseUrl": "https://api.anthropic.com/v1"}),
+            &env,
+        )
+        .unwrap();
+        assert_eq!(chat_route.transport, ApiTransport::ChatCompletions);
+        let chat_provider =
+            HttpProvider::new(chat_route, key.unwrap(), Duration::from_secs(5)).unwrap();
+        let mut acc = crate::response_stream::ResponseAccumulator::default();
+        let mut chat = json!({"status": "completed", "output_text": [""]});
+        let mut done = false;
+        chat_provider
+            .stream_event(
+                crate::response_stream::Event {
+                    kind: String::new(),
+                    data: r#"{"id":"c1","choices":[{"delta":{}}]}"#.into(),
+                },
+                &mut acc,
+                &mut chat,
+                &mut done,
+                &None,
+                &IgnoreResponse,
+            )
+            .unwrap();
+
+        let (resp_route, key) = super::resolve_route("gpt-6-astra", &json!({}), &env).unwrap();
+        assert_eq!(resp_route.transport, ApiTransport::Responses);
+        let resp_provider =
+            HttpProvider::new(resp_route, key.unwrap(), Duration::from_secs(5)).unwrap();
+        let mut acc = crate::response_stream::ResponseAccumulator::default();
+        resp_provider
+            .stream_event(
+                crate::response_stream::Event {
+                    kind: String::new(),
+                    data: r#"{"type":"keepalive"}"#.into(),
+                },
+                &mut acc,
+                &mut chat,
+                &mut done,
+                &None,
+                &IgnoreResponse,
+            )
+            .unwrap();
+        assert!(acc.snapshot.is_none());
+    }
+    #[tokio::test]
+    async fn streaming_finish_propagates_trailing_event_error() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = tokio::time::timeout(Duration::from_secs(5), listener.accept())
+                .await
+                .expect("accept timeout")
+                .expect("accept failed");
+            let mut buf = [0u8; 4096];
+            let _ = stream.read(&mut buf).await;
+            let body = "data: {\"error\":{\"message\":\"trailing stream boom\"}}";
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(response.as_bytes()).await;
+            let _ = stream.shutdown().await;
+        });
+        let env = Environment::from([("OPENAI_API_KEY".into(), "PUBLIC-key".into())]);
+        let (route, key) = super::resolve_route(
+            "gpt-6-astra",
+            &json!({"baseUrl": format!("http://{addr}/v1")}),
+            &env,
+        )
+        .unwrap();
+        let provider = HttpProvider::new(route, key.unwrap(), Duration::from_secs(5)).unwrap();
+        let err = provider
+            .create_observed(
+                &json!({
+                    "model": "gpt-6-astra",
+                    "stream": true,
+                    "input": [{"role": "user", "content": [{"type": "input_text", "text": "hi"}]}]
+                }),
+                &CancellationToken::new(),
+                &IgnoreResponse,
+            )
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("trailing stream boom"), "{err:#}");
+        server.await.unwrap();
+    }
 }
 #[cfg(test)]
 #[path = "providers_coverage_tests.rs"]

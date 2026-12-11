@@ -155,13 +155,7 @@ async fn reverse_tunnel(
             use std::os::unix::process::CommandExt;
             // Each attempt owns its process group, including OpenSSH proxy helpers.
             unsafe {
-                command.pre_exec(|| {
-                    if libc::setsid() < 0 {
-                        Err(std::io::Error::last_os_error())
-                    } else {
-                        Ok(())
-                    }
-                });
+                command.pre_exec(|| check_setsid(libc::setsid()));
             }
         }
         #[cfg(windows)]
@@ -516,9 +510,7 @@ impl StartingHost {
                 #[cfg(not(target_os = "macos"))]
                 let zombie_group = false;
                 let _ = child.kill();
-                if error.raw_os_error() != Some(libc::ESRCH) && !zombie_group {
-                    return Err(error).context("Cannot stop background process group");
-                }
+                check_kill_group_error(error, zombie_group)?;
             }
         }
         #[cfg(windows)]
@@ -554,6 +546,32 @@ async fn background(
     browser: &Value,
     cancel: &CancellationToken,
 ) -> Result<()> {
+    background_with_exe(
+        &std::env::current_exe()?,
+        options,
+        store,
+        cwd,
+        env,
+        path,
+        connection,
+        browser,
+        cancel,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn background_with_exe(
+    exe: &Path,
+    options: &Value,
+    store: &SessionStore,
+    cwd: &Path,
+    env: &Environment,
+    path: &Path,
+    connection: &Value,
+    browser: &Value,
+    cancel: &CancellationToken,
+) -> Result<()> {
     use std::fs::OpenOptions;
     use std::io::Write;
     let bind = policy::nonempty(options["bind"].as_str()).unwrap_or("127.0.0.1:9473");
@@ -569,7 +587,7 @@ async fn background(
         log.mode(0o600);
     }
     let log = log.open(&log_path)?; // NOSONAR: brief local file access
-    let mut command = std::process::Command::new(std::env::current_exe()?);
+    let mut command = std::process::Command::new(exe);
     command
         .args([
             "bridge",
@@ -599,13 +617,7 @@ async fn background(
         use std::os::unix::process::CommandExt;
         // SAFETY: setsid is async-signal-safe and touches no parent memory.
         unsafe {
-            command.pre_exec(|| {
-                if libc::setsid() < 0 {
-                    Err(std::io::Error::last_os_error())
-                } else {
-                    Ok(())
-                }
-            });
+            command.pre_exec(|| check_setsid(libc::setsid()));
         }
     }
     #[cfg(windows)]
@@ -635,27 +647,63 @@ async fn background(
         .context("Background host has no start gate")?;
     let identity = crate::process::ProcessIdentity::read(pid)?
         .context("Background host has no native identity")?;
-    let result=async {
-        #[cfg(windows)] child.job.assign(child.child.as_ref().unwrap())?;
-        let mut bytes=serde_json::to_vec(&identity)?;bytes.push(b'\n');gate.write_all(&bytes)?;
-        let (local_host,local_port)=bridge::parse_host_port(bind)?;
-        let local_host=bridge::normalise_host_port(if matches!(local_host.as_str(),"0.0.0.0"|"::"){"127.0.0.1"}else{&local_host},local_port);
-        let client=crate::remote_client::RemoteClient::new(&local_host,connection["remoteToken"].as_str().map(str::to_owned),store.clone())?;
-        let deadline=tokio::time::Instant::now()+Duration::from_secs(10);
+    let result = async {
+        #[cfg(windows)]
+        child.job.assign(child.child.as_ref().unwrap())?;
+        let mut bytes = serde_json::to_vec(&identity)?;
+        bytes.push(b'\n');
+        gate.write_all(&bytes)?;
+        let (local_host, local_port) = bridge::parse_host_port(bind)?;
+        let local_host = bridge::normalise_host_port(
+            if matches!(local_host.as_str(), "0.0.0.0" | "::") {
+                "127.0.0.1"
+            } else {
+                &local_host
+            },
+            local_port,
+        );
+        let client = crate::remote_client::RemoteClient::new(
+            &local_host,
+            connection["remoteToken"].as_str().map(str::to_owned),
+            store.clone(),
+        )?;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
         loop {
-            ensure!(!cancel.is_cancelled(),"Background bridge startup cancelled");
-            ensure!(identity.liveness()==crate::process::Liveness::Alive,"Background bridge host exited before readiness");
-            let started=std::fs::read(store.home().join("bridge-host-owner.json")).ok().and_then(|bytes|serde_json::from_slice::<Value>(&bytes).ok()).is_some_and(|value|serde_json::from_value::<crate::process::ProcessIdentity>(value["processIdentity"].clone()).ok().as_ref()==Some(&identity)); // NOSONAR: brief local file access
-            if started {
-                let health=tokio::time::timeout(Duration::from_millis(500),client.health(cancel)).await;
-                if health.is_ok_and(|health|health.is_ok_and(|health|health["ok"]==true)){break;}
+            ensure!(
+                !cancel.is_cancelled(),
+                "Background bridge startup cancelled"
+            );
+            ensure!(
+                identity.liveness() == crate::process::Liveness::Alive,
+                "Background bridge host exited before readiness"
+            );
+            let owner_path = store.home().join("bridge-host-owner.json");
+            let started = tokio::task::spawn_blocking(move || std::fs::read(owner_path))
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+                .is_some_and(|value| {
+                    serde_json::from_value::<crate::process::ProcessIdentity>(
+                        value["processIdentity"].clone(),
+                    )
+                    .ok()
+                    .as_ref()
+                        == Some(&identity)
+                });
+            if started
+                && tokio::time::timeout(Duration::from_millis(500), client.health(cancel))
+                    .await
+                    .is_ok_and(|health| health.is_ok_and(|health| health["ok"] == true))
+            {
+                break;
             }
-            ensure!(tokio::time::Instant::now()<deadline,"Background bridge host did not become healthy");
-            tokio::select! {biased; _=cancel.cancelled()=>anyhow::bail!("Background bridge startup cancelled"),_=tokio::time::sleep(Duration::from_millis(50))=>{}}
+            wait_health_poll(deadline, cancel, Duration::from_millis(50)).await?;
         }
-        storage::atomic_bytes(&pid_path,format!("{pid}\n").as_bytes())?;
-        Ok::<_,anyhow::Error>(())
-    }.await;
+        storage::atomic_bytes(&pid_path, format!("{pid}\n").as_bytes())?;
+        Ok::<_, anyhow::Error>(())
+    }
+    .await;
     if let Err(error) = result {
         let tree_cleanup = child.kill_tree();
         let cleanup = tokio::time::timeout(Duration::from_secs(5), async {
@@ -669,27 +717,15 @@ async fn background(
         .await;
         #[cfg(windows)]
         let tree_cleanup = tree_cleanup.and_then(|()| child.job.wait_empty());
-        if let Err(cleanup) = tree_cleanup {
-            return Err(error.context(format!("Background descendant cleanup failed: {cleanup:#}")));
-        }
-        return match cleanup {
-            Ok(Ok(_)) => Err(error),
-            other => Err(anyhow::anyhow!(
-                "{error}; background cleanup failed: {other:?}"
-            )),
-        };
+        return Err(finish_startup_failure_cleanup(error, tree_cleanup, cleanup));
     }
     #[cfg(windows)]
     child.job.release()?;
     gate.write_all(b"commit\n")?;
     drop(gate);
     child.armed = false;
-    let mut child = child.child.take().unwrap();
-    tokio::spawn(async move {
-        while child.try_wait().is_ok_and(|status| status.is_none()) {
-            tokio::time::sleep(Duration::from_millis(250)).await;
-        }
-    });
+    let child = child.child.take().unwrap();
+    tokio::spawn(reap_background_child(child, Duration::from_millis(250)));
     let deadline = tokio::time::Instant::now()
         + Duration::from_millis(browser["approvalWaitMs"].as_u64().unwrap_or(20_000) * 2 + 35_000);
     let log_display = log_path.display();
@@ -873,17 +909,7 @@ async fn run_with_listener(
         browser_config: browser.clone(),
     };
     let ready = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
-    let actual_driver = driver.driver();
-    let admission = ready.clone();
-    let driver: crate::remote_host::RunDriver = std::sync::Arc::new(move |context| {
-        let actual_driver = actual_driver.clone();
-        let admission = admission.clone();
-        Box::pin(async move {
-            let permit = tokio::select! {biased; _=context.cancel.cancelled()=>anyhow::bail!("Bridge startup cancelled before run admission"),permit=admission.acquire_owned()=>permit?};
-            drop(permit);
-            actual_driver(context).await
-        })
-    });
+    let driver = gated_driver(driver.driver(), ready.clone());
     // Install the shutdown handlers before clients may stop the host: an uninstalled SIGTERM kills
     // the process before `host.shutdown()`. A foreground host's clients act once it answers; a
     // background child's wait for its readiness file, so a signal during its handoff or bootstrap
@@ -1694,6 +1720,231 @@ mod tests {
             .unwrap();
         assert_eq!(identity.liveness(), crate::process::Liveness::Dead);
     }
+    #[tokio::test]
+    async fn bridge_host_helpers_cover_setsid_cleanup_polling_and_gated_driver() {
+        #[cfg(unix)]
+        {
+            check_setsid(0).unwrap();
+            assert!(check_setsid(-1).is_err());
+            check_kill_group_error(std::io::Error::from_raw_os_error(libc::ESRCH), false).unwrap();
+            check_kill_group_error(std::io::Error::from_raw_os_error(libc::EPERM), true).unwrap();
+            assert!(
+                check_kill_group_error(std::io::Error::from_raw_os_error(libc::EPERM), false)
+                    .is_err()
+            );
+        }
+
+        let cancel = CancellationToken::new();
+        let expired = tokio::time::Instant::now() - Duration::from_secs(1);
+        assert!(
+            wait_health_poll(expired, &cancel, Duration::from_millis(1))
+                .await
+                .is_err()
+        );
+        let live = tokio::time::Instant::now() + Duration::from_secs(5);
+        wait_health_poll(live, &cancel, Duration::from_millis(1))
+            .await
+            .unwrap();
+        cancel.cancel();
+        assert!(
+            wait_health_poll(live, &cancel, Duration::from_millis(50))
+                .await
+                .is_err()
+        );
+
+        let err = finish_startup_failure_cleanup(
+            anyhow::anyhow!("root"),
+            Err(anyhow::anyhow!("tree")),
+            Ok(Err(std::io::Error::other("io"))),
+        );
+        assert!(
+            err.to_string()
+                .contains("Background descendant cleanup failed")
+        );
+        let elapsed = tokio::time::timeout(
+            Duration::ZERO,
+            std::future::pending::<std::io::Result<std::process::ExitStatus>>(),
+        )
+        .await;
+        let err = finish_startup_failure_cleanup(anyhow::anyhow!("root"), Ok(()), elapsed);
+        assert!(err.to_string().contains("background cleanup failed"));
+
+        #[cfg(unix)]
+        let child = std::process::Command::new("sleep")
+            .arg("0.05")
+            .spawn()
+            .unwrap();
+        #[cfg(windows)]
+        let child = std::process::Command::new("cmd")
+            .args(["/C", "ping -n 2 127.0.0.1 >nul"])
+            .spawn()
+            .unwrap();
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            reap_background_child(child, Duration::from_millis(5)),
+        )
+        .await
+        .unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let (bg_home, bg_store, bg_env, bg_bind) = bridge_home();
+            let sleeper = bg_home.path().join("slow-bridge");
+            std::fs::write(&sleeper, "#!/bin/sh\nexec sleep 5\n").unwrap();
+            std::fs::set_permissions(&sleeper, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let bg_cancel = CancellationToken::new();
+            let trigger = bg_cancel.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                trigger.cancel();
+            });
+            let conn_path = bg_home.path().join("connection.json");
+            let err = background_with_exe(
+                &sleeper,
+                &json!({"bind": bg_bind}),
+                &bg_store,
+                bg_home.path(),
+                &bg_env,
+                &conn_path,
+                &json!({}),
+                &json!({}),
+                &bg_cancel,
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains("Background bridge startup cancelled"),
+                "{err:#}"
+            );
+        }
+
+        let home = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(home.path());
+        let inner: crate::remote_host::RunDriver =
+            std::sync::Arc::new(|_| Box::pin(async { anyhow::bail!("driver invoked") }));
+        let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
+        let gated = gated_driver(inner, sem.clone());
+        let ctx = crate::remote_host::RunContext::fixture("r1", json!({}), store.clone());
+        ctx.cancel.cancel();
+        assert!(
+            gated(ctx)
+                .await
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("Bridge startup cancelled before run admission")
+        );
+        sem.add_permits(1);
+        let ctx2 = crate::remote_host::RunContext::fixture("r2", json!({}), store.clone());
+        assert!(
+            gated(ctx2)
+                .await
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("driver invoked")
+        );
+
+        let conn = home.path().join("connection.json");
+        let err = background(
+            &json!({"bind": "bad/host:9473"}),
+            &store,
+            home.path(),
+            &Environment::default(),
+            &conn,
+            &json!({}),
+            &json!({}),
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("Invalid remote host"), "{err:#}");
+
+        let err = background(
+            &json!({"bind": "0.0.0.0:9473"}),
+            &store,
+            home.path(),
+            &Environment::default(),
+            &conn,
+            &json!({}),
+            &json!({}),
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("Background bridge"), "{err:#}");
+    }
+}
+#[cfg(unix)]
+fn check_setsid(result: libc::c_int) -> std::io::Result<()> {
+    if result < 0 {
+        Err(std::io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+#[cfg(unix)]
+fn check_kill_group_error(error: std::io::Error, zombie_group: bool) -> Result<()> {
+    if error.raw_os_error() != Some(libc::ESRCH) && !zombie_group {
+        return Err(error).context("Cannot stop background process group");
+    }
+    Ok(())
+}
+async fn wait_health_poll(
+    deadline: tokio::time::Instant,
+    cancel: &CancellationToken,
+    interval: Duration,
+) -> Result<()> {
+    ensure!(
+        tokio::time::Instant::now() < deadline,
+        "Background bridge host did not become healthy"
+    );
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => anyhow::bail!("Background bridge startup cancelled"),
+        _ = tokio::time::sleep(interval) => Ok(()),
+    }
+}
+fn finish_startup_failure_cleanup(
+    error: anyhow::Error,
+    tree_cleanup: Result<()>,
+    cleanup: std::result::Result<
+        std::io::Result<std::process::ExitStatus>,
+        tokio::time::error::Elapsed,
+    >,
+) -> anyhow::Error {
+    if let Err(cleanup) = tree_cleanup {
+        return error.context(format!("Background descendant cleanup failed: {cleanup:#}"));
+    }
+    match cleanup {
+        Ok(Ok(_)) => error,
+        other => anyhow::anyhow!("{error}; background cleanup failed: {other:?}"),
+    }
+}
+async fn reap_background_child(mut child: std::process::Child, interval: Duration) {
+    while child.try_wait().is_ok_and(|status| status.is_none()) {
+        tokio::time::sleep(interval).await;
+    }
+}
+fn gated_driver(
+    actual_driver: crate::remote_host::RunDriver,
+    admission: std::sync::Arc<tokio::sync::Semaphore>,
+) -> crate::remote_host::RunDriver {
+    std::sync::Arc::new(move |context| {
+        let actual_driver = actual_driver.clone();
+        let admission = admission.clone();
+        Box::pin(async move {
+            let permit = tokio::select! {
+                biased;
+                _ = context.cancel.cancelled() => anyhow::bail!("Bridge startup cancelled before run admission"),
+                permit = admission.acquire_owned() => permit?,
+            };
+            drop(permit);
+            actual_driver(context).await
+        })
+    })
 }
 #[cfg(test)]
 #[path = "bridge_host_coverage2_tests.rs"]
