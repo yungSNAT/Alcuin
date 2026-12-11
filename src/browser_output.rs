@@ -608,9 +608,7 @@ fn export_files_mode(
                 artifact[field] = value.clone();
             }
         }
-        if let Some(warning) = publication.cleanup_error {
-            artifact["cleanupWarning"] = json!(warning);
-        }
+        attach_cleanup_warning(&mut artifact, publication.cleanup_error);
         Ok(artifact)
         })()
         .map_err(|error| {
@@ -1380,6 +1378,27 @@ mod tests {
             resume_exports(Some(&answer), saved, &cancel, None).unwrap(),
             first
         );
+    }
+    #[test]
+    fn resume_exports_propagates_resume_saved_file_failure() {
+        let home = tempfile::tempdir().unwrap();
+        let (answer, receipt) = fixture(home.path());
+        fs::remove_file(receipt["path"].as_str().unwrap()).unwrap();
+        let cancel = CancellationToken::new();
+        assert!(resume_exports(Some(&answer), &[receipt], &cancel, None).is_err());
+    }
+    #[test]
+    fn attach_cleanup_warning_sets_field_only_when_present() {
+        let mut artifact = json!({});
+        attach_cleanup_warning(&mut artifact, None);
+        assert!(artifact.get("cleanupWarning").is_none());
+        attach_cleanup_warning(&mut artifact, Some("residual staging".into()));
+        assert_eq!(artifact["cleanupWarning"], "residual staging");
+    }
+}
+fn attach_cleanup_warning(artifact: &mut Value, warning: Option<String>) {
+    if let Some(warning) = warning {
+        artifact["cleanupWarning"] = json!(warning);
     }
 }
 #[cfg(test)]

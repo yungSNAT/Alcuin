@@ -119,7 +119,7 @@ fn bounded_output(
     timeout: std::time::Duration,
     limit: usize,
 ) -> Option<String> {
-    use std::{io::Read, os::fd::AsRawFd, process::Stdio, time::Instant};
+    use std::{os::fd::AsRawFd, process::Stdio, time::Instant};
     let mut child = command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -128,14 +128,7 @@ fn bounded_output(
         .ok()?;
     let result = (|| {
         let mut stdout = child.stdout.take()?;
-        // SAFETY: stdout owns this live pipe descriptor; only its nonblocking flag changes.
-        let flags = unsafe { libc::fcntl(stdout.as_raw_fd(), libc::F_GETFL) };
-        if flags < 0
-            || unsafe { libc::fcntl(stdout.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) }
-                < 0
-        {
-            return None;
-        }
+        set_nonblocking(stdout.as_raw_fd())?;
         let deadline = Instant::now() + timeout;
         let mut output = Vec::new();
         let mut buffer = [0u8; 8192];
@@ -145,23 +138,14 @@ fn bounded_output(
             if Instant::now() >= deadline {
                 return None;
             }
-            while !eof {
-                if Instant::now() >= deadline {
-                    return None;
-                }
-                match stdout.read(&mut buffer) {
-                    Ok(0) => eof = true,
-                    Ok(count) => {
-                        if output.len().checked_add(count)? > limit {
-                            return None;
-                        }
-                        output.extend_from_slice(&buffer[..count]);
-                    }
-                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
-                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
-                    Err(_) => return None,
-                }
-            }
+            drain_nonblocking(
+                &mut stdout,
+                &mut buffer,
+                &mut output,
+                &mut eof,
+                deadline,
+                limit,
+            )?;
             if status.is_none() {
                 status = child.try_wait().ok()?;
             }
@@ -181,6 +165,44 @@ fn bounded_output(
     }
     child.wait().ok()?;
     result
+}
+
+#[cfg(unix)]
+fn set_nonblocking(fd: std::os::unix::io::RawFd) -> Option<()> {
+    // SAFETY: caller passes a descriptor (or -1 in tests); only its nonblocking flag changes.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+        return None;
+    }
+    Some(())
+}
+#[cfg(unix)]
+fn drain_nonblocking(
+    reader: &mut impl std::io::Read,
+    buffer: &mut [u8],
+    output: &mut Vec<u8>,
+    eof: &mut bool,
+    deadline: std::time::Instant,
+    limit: usize,
+) -> Option<()> {
+    while !*eof {
+        if std::time::Instant::now() >= deadline {
+            return None;
+        }
+        match reader.read(buffer) {
+            Ok(0) => *eof = true,
+            Ok(count) => {
+                if output.len().checked_add(count)? > limit {
+                    return None;
+                }
+                output.extend_from_slice(&buffer[..count]);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return None,
+        }
+    }
+    Some(())
 }
 
 #[cfg(test)]
@@ -295,5 +317,38 @@ mod tests {
             bounded_output(shell("(sleep 0.2; printf PUBLIC) & exit 0"), timeout, 1024).as_deref(),
             Some("PUBLIC")
         );
+    }
+    #[cfg(unix)]
+    #[test]
+    fn nonblocking_helpers_handle_bad_fd_deadline_interrupted_and_io_error() {
+        struct SeqReader(Vec<std::io::Result<usize>>);
+        impl std::io::Read for SeqReader {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                match self.0.remove(0) {
+                    Ok(n) => {
+                        buf[..n].fill(b'x');
+                        Ok(n)
+                    }
+                    Err(e) => Err(e),
+                }
+            }
+        }
+        assert!(set_nonblocking(-1).is_none());
+        let mut buf = [0u8; 16];
+        let mut out = Vec::new();
+        let mut eof = false;
+        let past = std::time::Instant::now();
+        let future = past + std::time::Duration::from_secs(5);
+        let mut reader = SeqReader(vec![Ok(0)]);
+        assert!(drain_nonblocking(&mut reader, &mut buf, &mut out, &mut eof, past, 16).is_none());
+        let mut reader = SeqReader(vec![
+            Err(std::io::Error::from(std::io::ErrorKind::Interrupted)),
+            Ok(2),
+            Err(std::io::Error::from(std::io::ErrorKind::WouldBlock)),
+        ]);
+        assert!(drain_nonblocking(&mut reader, &mut buf, &mut out, &mut eof, future, 16).is_some());
+        assert_eq!(out, b"xx");
+        let mut reader = SeqReader(vec![Err(std::io::Error::other("pipe broken"))]);
+        assert!(drain_nonblocking(&mut reader, &mut buf, &mut out, &mut eof, future, 16).is_none());
     }
 }

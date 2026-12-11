@@ -709,21 +709,22 @@ impl Parent {
             Provider::Chatgpt => parent["browser"]["config"].clone(),
             Provider::Grok | Provider::Gemini => {
                 crate::browser_grok::require_text_request(&self.request, &parent["options"])?;
-                crate::browser_grok::child_config_for(
+                let env = environment
+                    .context("Grok profile requires the original execution environment")?;
+                let cwd = Path::new(parent["cwd"].as_str().context("Consultation cwd missing")?);
+                let cfg = crate::browser_grok::child_config_for(
                     provider,
                     &parent["browser"]["config"],
-                    environment
-                        .context("Grok profile requires the original execution environment")?,
-                    Path::new(parent["cwd"].as_str().context("Consultation cwd missing")?),
-                )?
+                    env,
+                    cwd,
+                );
+                cfg?
             }
         };
         options["browserConfig"]["fallbackProvider"] = json!("none");
-        let mut candidate = self.store.create(
-            options,
-            Path::new(parent["cwd"].as_str().context("Consultation cwd missing")?),
-            Some(&format!("{}-attempt-{ordinal}", self.id)),
-        )?;
+        let cwd = Path::new(parent["cwd"].as_str().context("Consultation cwd missing")?);
+        let attempt_id = format!("{}-attempt-{ordinal}", self.id);
+        let mut candidate = self.store.create(options, cwd, Some(&attempt_id))?;
         let child_id = candidate["id"]
             .as_str()
             .context("Child session identity missing")?
@@ -820,13 +821,11 @@ impl Parent {
         let child_request = self
             .request
             .recapture_into(&self.store, &self.id, &child_id)?;
-        crate::storage::atomic_json(
-            &self
-                .store
-                .directory(&child_id)?
-                .join("browser-request.json"),
-            &child_request,
-        )?;
+        let request_path = self
+            .store
+            .directory(&child_id)?
+            .join("browser-request.json");
+        crate::storage::atomic_json(&request_path, &child_request)?;
         let ready = Ready {
             version: 1,
             link: link.clone(),

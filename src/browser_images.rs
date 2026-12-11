@@ -194,9 +194,7 @@ impl ImageDelivery {
         manifest["validation"] = json!({"type":"image-signature","ok":true});
         manifest["publicationReceipt"] = serde_json::to_value(&publication)?;
         manifest["transfer"] = json!({"status":"not-needed"});
-        if let Some(warning) = publication.cleanup_error {
-            manifest["cleanupWarning"] = json!(warning);
-        }
+        attach_cleanup_warning(&mut manifest, publication.cleanup_error);
         self.saved.push(manifest.clone());
         Ok(manifest)
     }
@@ -618,6 +616,19 @@ mod tests {
         )
         .unwrap();
         assert!(missing.require_complete(&[]).is_err());
+    }
+    #[test]
+    fn attach_cleanup_warning_sets_field_only_when_present() {
+        let mut manifest = json!({});
+        attach_cleanup_warning(&mut manifest, None);
+        assert!(manifest.get("cleanupWarning").is_none());
+        attach_cleanup_warning(&mut manifest, Some("staging cleanup failed".into()));
+        assert_eq!(manifest["cleanupWarning"], "staging cleanup failed");
+    }
+}
+fn attach_cleanup_warning(manifest: &mut Value, warning: Option<String>) {
+    if let Some(warning) = warning {
+        manifest["cleanupWarning"] = json!(warning);
     }
 }
 #[cfg(test)]

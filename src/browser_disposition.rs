@@ -919,9 +919,7 @@ impl TargetJournal {
         let reason = match closed {
             Ok(reason) => reason,
             Err(error) => {
-                if let Err(release) = lock.release_until(Instant::now() + Duration::from_secs(5)) {
-                    eprintln!("Target record lock release remains pending: {release:#}");
-                }
+                log_lock_release(lock.release_until(Instant::now() + Duration::from_secs(5)));
                 return Err(error);
             }
         };
@@ -2897,6 +2895,16 @@ mod tests {
             error.to_string(),
             "Historical assistant identity is missing"
         );
+    }
+    #[test]
+    fn log_lock_release_handles_ok_and_err() {
+        log_lock_release(Ok(()));
+        log_lock_release(Err(anyhow::anyhow!("lock busy")));
+    }
+}
+fn log_lock_release(result: Result<()>) {
+    if let Err(release) = result {
+        eprintln!("Target record lock release remains pending: {release:#}");
     }
 }
 #[cfg(test)]

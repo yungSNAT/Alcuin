@@ -225,10 +225,8 @@ pub(super) fn read_database(
         connection.set_limit(Limit::SQLITE_LIMIT_SQL_LENGTH, 64 * 1024)?;
         connection.set_limit(Limit::SQLITE_LIMIT_COLUMN, 200)?;
         let interrupted = cancel.clone();
-        connection.progress_handler(
-            1000,
-            Some(move || interrupted.is_cancelled() || Instant::now() >= deadline),
-        )?;
+        let stop = move || interrupted.is_cancelled() || Instant::now() >= deadline;
+        connection.progress_handler(1000, Some(stop))?;
         connection.pragma_update(None, "trusted_schema", false)?;
         connection.pragma_update(None, "query_only", true)?;
         check(deadline, cancel)?;

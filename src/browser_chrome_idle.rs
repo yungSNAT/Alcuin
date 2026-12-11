@@ -206,10 +206,9 @@ impl ChromeConnection {
             tokio::task::spawn_blocking(move || admission_profile.empty_disposal_lock(deadline))
                 .await
                 .context("Persistent admission worker failed")??;
-        let record: LaunchRecord = serde_json::from_value(
-            read_record(&profile.path().join("oracle-chrome-native.json"))?
-                .context("Persistent launch record is unavailable")?,
-        )?;
+        let raw = read_record(&profile.path().join("oracle-chrome-native.json"))?
+            .context("Persistent launch record is unavailable")?;
+        let record: LaunchRecord = serde_json::from_value(raw)?;
         ensure!(
             record.version == 1
                 && record.process_identity == *identity
@@ -229,13 +228,13 @@ impl ChromeConnection {
         })
         .await?;
         fresh_retirement::wait_native_exit(identity, deadline).await?;
-        while !observed
-            .iter()
-            .all(|process| process.liveness() == Liveness::Dead)
-            || !profile_processes(profile.path()).is_ok_and(|owners| owners.is_empty())
-        {
-            tokio::time::sleep(remaining(deadline)?.min(Duration::from_millis(25))).await;
-        }
+        wait_until_gone(deadline, || {
+            observed
+                .iter()
+                .all(|process| process.liveness() == Liveness::Dead)
+                && profile_processes(profile.path()).is_ok_and(|owners| owners.is_empty())
+        })
+        .await?;
         profile.check()?;
         let mut child = self
             .child
@@ -515,12 +514,7 @@ mod tests {
             }.await;
             // Only this fixture's synthetic launch may be stopped after a failed
             // assertion. Production settle_idle never invokes this cleanup path.
-            if checked.is_err()
-                && let Some(child) = connection.child.as_mut()
-            {
-                let _ = child.kill();
-                let _ = child.wait();
-            }
+            stop_synthetic_child(&mut connection.child);
             let _ = connection
                 .browser
                 .disconnect_and_wait(Duration::from_secs(1))
@@ -529,6 +523,46 @@ mod tests {
         }
         Ok(())
     }
+    #[test]
+    fn stop_synthetic_child_terminates_live_child_and_wait_until_gone_polls() {
+        let mut none: Option<std::process::Child> = None;
+        stop_synthetic_child(&mut none);
+        #[cfg(unix)]
+        {
+            let mut child = std::process::Command::new("/bin/sleep")
+                .arg("5")
+                .spawn()
+                .ok();
+            stop_synthetic_child(&mut child);
+        }
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let mut polls = 0usize;
+            wait_until_gone(Instant::now() + Duration::from_secs(2), || {
+                polls += 1;
+                polls >= 2
+            })
+            .await
+            .unwrap();
+            assert_eq!(polls, 2);
+            assert!(wait_until_gone(Instant::now(), || false).await.is_err());
+        });
+    }
+    fn stop_synthetic_child(child: &mut Option<std::process::Child>) {
+        if let Some(child) = child.as_mut() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+async fn wait_until_gone(deadline: Instant, mut gone: impl FnMut() -> bool) -> Result<()> {
+    while !gone() {
+        tokio::time::sleep(remaining(deadline)?.min(Duration::from_millis(25))).await;
+    }
+    Ok(())
 }
 #[cfg(test)]
 #[path = "browser_chrome_idle_coverage_tests.rs"]

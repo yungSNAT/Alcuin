@@ -92,31 +92,30 @@ fn collect_open(
             return;
         }
         *remaining -= 1;
-        let Ok(kind) = entry.file_type() else {
-            continue;
-        };
-        let name = entry.file_name();
-        if kind.is_dir()
-            && let Some(child) = open_child(directory, &name, true)
-        {
-            collect_open(&child, paths, remaining, deadline, depth + 1);
+        if let Ok(kind) = entry.file_type() {
+            let name = entry.file_name();
+            if kind.is_dir()
+                && let Some(child) = open_child(directory, &name, true)
+            {
+                collect_open(&child, paths, remaining, deadline, depth + 1);
+            }
+            // shortcut: inspect regular desktop entries only; extend for a qualified nonstandard installation.
+            if !kind.is_file()
+                || Path::new(&name)
+                    .extension()
+                    .is_none_or(|extension| extension != "desktop")
+            {
+                continue;
+            }
+            let Some(text) = read_desktop(directory, &name) else {
+                continue;
+            };
+            paths.extend(
+                text.lines()
+                    .filter_map(desktop_exec)
+                    .filter(|path| super::executable(path)),
+            );
         }
-        // shortcut: inspect regular desktop entries only; extend for a qualified nonstandard installation.
-        if !kind.is_file()
-            || Path::new(&name)
-                .extension()
-                .is_none_or(|extension| extension != "desktop")
-        {
-            continue;
-        }
-        let Some(text) = read_desktop(directory, &name) else {
-            continue;
-        };
-        paths.extend(
-            text.lines()
-                .filter_map(desktop_exec)
-                .filter(|path| super::executable(path)),
-        );
     }
 }
 #[cfg(target_os = "linux")]

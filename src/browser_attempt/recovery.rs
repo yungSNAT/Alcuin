@@ -188,12 +188,17 @@ pub(crate) async fn settle_unsent_switch(
         cancel,
     )
     .await?;
-    match restore_after_exit(store, &parent_id) {
-        Ok(restored) => Ok(restored),
+    Ok(settle_restore_after_exit(restore_after_exit(
+        store, &parent_id,
+    )))
+}
+fn settle_restore_after_exit(result: Result<bool>) -> bool {
+    match result {
+        Ok(restored) => restored,
         // Changed since the unlocked check; the caller's own checks decide.
         Err(error) => {
             eprintln!("[browser] Provider switch left unrestored: {error:#}");
-            Ok(false)
+            false
         }
     }
 }
@@ -277,15 +282,17 @@ fn remote_policy(
     if *callback == true {
         let captured = adoption::captured_selected_until(store, id, cancel, Some(deadline))?;
         let record = remote_record(store, run)?;
-        crate::remote_protocol::verify_recovered(
+        let images_required = parent["options"]["imageOutputRequested"] == true;
+        let verified = crate::remote_protocol::verify_recovered(
             store,
             run,
             &record,
             &captured,
-            parent["options"]["imageOutputRequested"] == true,
+            images_required,
             cancel,
             Some(deadline),
-        )?;
+        );
+        verified?;
     }
     if parent["status"] == "completed" {
         ensure!(
@@ -687,10 +694,17 @@ impl Guard {
             "Recovery delivery changed the final source or capture"
         );
         crate::browser_turns::verify_turn(&self.store, after, &next[index], index)?;
+        self.seal_delivered_turn(after)
+    }
+    fn seal_delivered_turn(&self, after: &Value) -> Result<()> {
         self.delivered_turn
             .set(turn(after))
             .map_err(|_| anyhow::anyhow!("Recovery delivery was already sealed"))?;
         self.require_session(&self.link.child_id, after)
+    }
+    fn require_parent(&self) -> Result<()> {
+        let current = self.store.stored_for_update(&self.link.parent_id)?;
+        self.require_session(&self.link.parent_id, &current)
     }
     pub(crate) fn acknowledge(
         &self,
@@ -908,32 +922,29 @@ impl Guard {
                 guard
                     .remote_publication_sealed
                     .store(true, Ordering::SeqCst);
-                guard.require_session(
-                    &guard.link.parent_id,
-                    &guard.store.stored_for_update(&guard.link.parent_id)?,
-                )?;
-                let produced = crate::remote_protocol::produced_until(
+                guard.require_parent()?;
+                let prod_res = crate::remote_protocol::produced_until(
                     &guard.store,
                     &callback_run,
                     captured,
                     images_required,
                     Some(&guard.cancel),
                     Some(guard.deadline),
-                )?;
-                guard.require_session(
-                    &guard.link.parent_id,
-                    &guard.store.stored_for_update(&guard.link.parent_id)?,
-                )?;
-                crate::remote_result::save_until(
+                );
+                let produced = prod_res?;
+                guard.require_parent()?;
+                let phase = crate::remote_result::Phase::Capture;
+                let save_res = crate::remote_result::save_until(
                     &guard.store,
                     &callback_run,
                     &produced.captured,
                     &produced.result,
                     &produced.artifacts,
-                    crate::remote_result::Phase::Capture,
+                    phase,
                     &guard.cancel,
                     Some(guard.deadline),
-                )?;
+                );
+                save_res?;
                 Ok(())
             });
             let result = parent.issue_capture(&hook, &self.cancel);
@@ -944,32 +955,26 @@ impl Guard {
             }
             result?;
         }
-        self.require_session(
-            &self.link.parent_id,
-            &self.store.stored_for_update(&self.link.parent_id)?,
-        )?;
-        let captured = adoption::captured_selected_until(
+        self.require_parent()?;
+        let cap_res = adoption::captured_selected_until(
             &self.store,
             &self.link.parent_id,
             &self.cancel,
             Some(self.deadline),
-        )?;
+        );
+        let captured = cap_res?;
         let capture_path = self
             .store
             .directory(&self.link.parent_id)?
             .join("remote-capture.json");
-        let record = match std::fs::symlink_metadata(&capture_path) {
-            Ok(_) => crate::remote_result::read_phase(
-                &self.store,
-                &run,
-                crate::remote_result::Phase::Capture,
-            )?,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                remote_record(&self.store, &run)?
-            }
-            Err(error) => return Err(error.into()),
+        let record = if capture_path_exists(std::fs::symlink_metadata(&capture_path))? {
+            let phase = crate::remote_result::Phase::Capture;
+            let rec_res = crate::remote_result::read_phase(&self.store, &run, phase);
+            rec_res?
+        } else {
+            remote_record(&self.store, &run)?
         };
-        crate::remote_protocol::verify_recovered(
+        let verify_res = crate::remote_protocol::verify_recovered(
             &self.store,
             &run,
             &record,
@@ -977,19 +982,18 @@ impl Guard {
             images_required,
             &self.cancel,
             Some(self.deadline),
-        )?;
+        );
+        verify_res?;
         if record.native()["phase"] == "capture" {
-            crate::remote_result::promote_capture(
+            let prom_res = crate::remote_result::promote_capture(
                 &self.store,
                 &record,
                 &self.cancel,
                 Some(self.deadline),
-            )?;
+            );
+            prom_res?;
         }
-        self.require_session(
-            &self.link.parent_id,
-            &self.store.stored_for_update(&self.link.parent_id)?,
-        )?;
+        self.require_parent()?;
         Ok(())
     }
 
@@ -1066,12 +1070,13 @@ impl Guard {
                 && turn(&child) == *self.turn_seal(),
             "Recovery cannot close before its original child and durable parent complete"
         );
-        adoption::require_selected_until(
+        let sel_res = adoption::require_selected_until(
             &self.store,
             &self.link.parent_id,
             &self.cancel,
             Some(self.deadline),
-        )?;
+        );
+        sel_res?;
         ensure!(
             !self.cancel.is_cancelled() && Instant::now() < self.deadline,
             "Recovery close authority expired or was cancelled"
@@ -1192,12 +1197,8 @@ pub(crate) async fn recover(
     .await
     .context("Public parent recovery deadline reached; original attempt retained")
     .and_then(|result| result);
-    if let Err(error) = &result
-        && let Err(settlement) = guard.record_failure(error)
-    {
-        return Err(anyhow::anyhow!(
-            "{error:#}; recovery failure settlement retained: {settlement:#}"
-        ));
+    if let Err(error) = &result {
+        combine_settlement_error(error, guard.record_failure(error))?;
     }
     let saved = store.stored_for_update(id)?;
     if result.is_ok() && (saved["status"] == "completed" || saved_partial(&saved)) {
@@ -1886,6 +1887,98 @@ mod tests {
             owner
         );
     }
+    #[tokio::test]
+    async fn recovery_helpers_cover_restore_capture_seal_and_settlement_branches() {
+        assert!(settle_restore_after_exit(Ok(true)));
+        assert!(!settle_restore_after_exit(Err(anyhow::anyhow!("changed"))));
+        let dir = tempfile::tempdir().unwrap();
+        assert!(capture_path_exists(std::fs::symlink_metadata(dir.path())).unwrap());
+        assert!(
+            !capture_path_exists(Err(std::io::Error::from(std::io::ErrorKind::NotFound))).unwrap()
+        );
+        assert!(
+            capture_path_exists(Err(std::io::Error::from(
+                std::io::ErrorKind::PermissionDenied
+            )))
+            .is_err()
+        );
+        let base = anyhow::anyhow!("primary failure");
+        combine_settlement_error(&base, Ok(())).unwrap();
+        let combined =
+            combine_settlement_error(&base, Err(anyhow::anyhow!("settlement failed"))).unwrap_err();
+        assert!(
+            combined
+                .to_string()
+                .contains("recovery failure settlement retained")
+        );
+
+        let (_root, store, manifest) = fixture();
+        let parent = manifest["parentId"].as_str().unwrap();
+        let child = manifest["childId"].as_str().unwrap();
+        let mut child_init = store.stored_for_update(child).unwrap();
+        let cid = child_init["browser"]["runtime"]["conversationId"].clone();
+        child_init["browser"]["runtime"]["userCommitReceipt"] =
+            json!({"conversation": {"conversationId": cid}});
+        crate::storage::atomic_json(
+            &store.directory(child).unwrap().join("meta.json"),
+            &child_init,
+        )
+        .unwrap();
+        let guard = Guard::acquire(
+            &store,
+            parent,
+            &RunnerLimits::default(),
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        let mut before = store.stored_for_update(child).unwrap();
+        let capture = crate::artifacts::capture_until(
+            &store,
+            child,
+            "turn-0.txt",
+            b"PUBLIC-turn",
+            &CancellationToken::new(),
+            None,
+        )
+        .unwrap();
+        let capture_val = serde_json::to_value(&capture).unwrap();
+        let index = crate::browser_turns::index(&before).unwrap();
+        before["dispatch"]["turnCapture"] = capture_val.clone();
+        let mut rows = vec![json!({"images": []}); index + 1];
+        rows[index] = json!({
+            "index": index,
+            "receipt": before["browser"]["runtime"]["userCommitReceipt"],
+            "capture": capture_val,
+            "images": [],
+        });
+        before["browser"]["runtime"]["completedBrowserTurns"] = json!(rows);
+        guard.sealed_turn.set(turn(&before)).unwrap();
+        let images = json!([{"path": "PUBLIC-delivery.png"}]);
+        rows[index]["images"] = images.clone();
+        let mut after = before.clone();
+        after["browser"]["runtime"]["completedBrowserTurns"] = json!(rows);
+        crate::storage::atomic_json(&store.directory(child).unwrap().join("meta.json"), &after)
+            .unwrap();
+        let after = store.stored_for_update(child).unwrap();
+        guard.seal_delivery(&before, &after, &images).unwrap();
+        assert!(guard.seal_delivered_turn(&after).is_err());
+    }
+}
+fn capture_path_exists(metadata: std::io::Result<std::fs::Metadata>) -> Result<bool> {
+    match metadata {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error.into()),
+    }
+}
+fn combine_settlement_error(error: &anyhow::Error, settlement: Result<()>) -> Result<()> {
+    if let Err(settlement) = settlement {
+        return Err(anyhow::anyhow!(
+            "{error:#}; recovery failure settlement retained: {settlement:#}"
+        ));
+    }
+    Ok(())
 }
 #[cfg(test)]
 #[path = "recovery_coverage2_tests.rs"]

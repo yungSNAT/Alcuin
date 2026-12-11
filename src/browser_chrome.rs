@@ -481,9 +481,8 @@ impl Drop for DisposableLaunch {
         // The owned Child pins this exact process (Windows handle, unreaped Unix PID).
         if self.kill_on_failure
             && let Some(child) = &mut self.child
-            && let Err(error) = end_child(child, Duration::from_secs(5))
         {
-            eprintln!("Failed fresh Chrome launch did not exit; profile retained: {error}");
+            log_end_child_failure(end_child(child, Duration::from_secs(5)));
         }
         #[cfg(windows)]
         if let Some(job) = self.job.take() {
@@ -632,9 +631,7 @@ impl ChromeConnection {
         let profile = match ProfileRegistry::open(&cwd.join(profile_path)) {
             Ok(profile) => profile,
             Err(error) => {
-                if let Some(mut fresh) = fresh.take() {
-                    let _ = tokio::task::spawn_blocking(move || fresh.cleanup()).await;
-                }
+                cleanup_fresh_on_open_error(fresh.take()).await;
                 return Err(error);
             }
         };
@@ -690,10 +687,10 @@ impl ChromeConnection {
                 let executable = config["chromePath"]
                     .as_str()
                     .map(PathBuf::from)
-                    .or_else(|| crate::browser_detect::chrome(environment))
-                    .context(
-                        "No Chrome installation detected; supply trusted chromePath or CHROME_PATH",
-                    )?;
+                    .or_else(|| crate::browser_detect::chrome(environment));
+                let missing =
+                    "No Chrome installation detected; supply trusted chromePath or CHROME_PATH";
+                let executable = executable.context(missing)?;
                 // Every owned headed persistent launch, ChatGPT and Grok alike, can exit once
                 // idle. Fresh and copied profiles keep about:blank: their own disposal proves it.
                 let startup_url = if fresh.is_none()
@@ -853,10 +850,11 @@ impl ChromeConnection {
         cancel: &CancellationToken,
     ) -> Result<Self> {
         #[cfg(target_os = "linux")]
-        refuse_wsl(
-            std::env::var_os("WSL_DISTRO_NAME").as_deref(),
-            &fs::read_to_string("/proc/sys/kernel/osrelease").unwrap_or_default(), // NOSONAR: brief local file access
-        )?;
+        {
+            let wsl = std::env::var_os("WSL_DISTRO_NAME");
+            let osrelease = fs::read_to_string("/proc/sys/kernel/osrelease").unwrap_or_default(); // NOSONAR: brief local file access
+            refuse_wsl(wsl.as_deref(), &osrelease)?;
+        }
         let directory = copied.as_ref().map(|copy| copy.directory.clone());
         let mut disposable = DisposableLaunch::new(copied.map(|copy| copy.profile));
         disposable.kill_on_failure = fresh;
@@ -891,30 +889,20 @@ impl ChromeConnection {
             )?,
             None => None,
         };
-        if let Some(record) = record {
-            match record.process_identity.liveness() {
-                Liveness::Alive => {
-                    let (endpoint, browser) =
-                        Self::attach_recorded(&profile, &record, &options, bootstrap, cancel)
-                            .await?;
-                    return Self::borrowed_process(
-                        profile,
-                        endpoint,
-                        browser,
-                        record.process_identity,
-                        lock,
-                        admission,
-                    )
-                    .await;
-                }
-                Liveness::Unknown => {
-                    bail!(ChromeIdentityRefusal(
-                        "Chrome native process identity is unknown; preserving profile"
-                    ))
-                }
-                // The stale record alone cannot rule out a separately launched profile owner.
-                Liveness::Dead => {}
-            }
+        if let Some(record) = record
+            && record_requires_attach(record.process_identity.liveness())?
+        {
+            let (endpoint, browser) =
+                Self::attach_recorded(&profile, &record, &options, bootstrap, cancel).await?;
+            return Self::borrowed_process(
+                profile,
+                endpoint,
+                browser,
+                record.process_identity,
+                lock,
+                admission,
+            )
+            .await;
         }
         let owners = settled_owners(
             || profile_processes(profile.path()),
@@ -982,13 +970,11 @@ impl ChromeConnection {
             .current_dir(&options.cwd)
             .env_clear()
             .envs(chrome_environment(&options.environment));
+        let stderr_file = private_file(&profile.path().join(STARTUP_STDERR), false)?;
         command
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::from(private_file(
-                &profile.path().join(STARTUP_STDERR),
-                false,
-            )?));
+            .stderr(Stdio::from(stderr_file));
         #[cfg(unix)]
         {
             use std::os::unix::process::CommandExt;
@@ -1086,27 +1072,17 @@ impl ChromeConnection {
         }
         // A new process replaces any earlier owner's browser; an idle owner records itself
         // once its session saves persistentBrowserOwner.
-        if let Err(error) = profile.clear_idle_owner() {
-            eprintln!("Earlier persistent idle owner hint was not cleared: {error:#}");
-        }
+        log_clear_idle_owner(profile.clear_idle_owner());
         let browser = endpoint.connect_admitted(options.timeout, cancel).await?;
         let idle_startup = if idle_launch {
-            Some(
-                match idle_retirement::IdleStartup::observe(
-                    &browser,
-                    startup_url,
-                    options.timeout,
-                    cancel,
-                )
-                .await
-                {
-                    Ok(startup) => startup,
-                    Err(error) => {
-                        eprintln!("Persistent startup observation remains pending: {error:#}");
-                        idle_retirement::IdleStartup::pending(startup_url)
-                    }
-                },
+            let observed = idle_retirement::IdleStartup::observe(
+                &browser,
+                startup_url,
+                options.timeout,
+                cancel,
             )
+            .await;
+            Some(settle_idle_startup_observation(observed, startup_url))
         } else {
             None
         };
@@ -1292,17 +1268,13 @@ impl ChromeConnection {
             ChromeIdentityRefusal("The profile's debugging endpoint belongs to another browser")
         );
         profile.check()?;
-        anyhow::ensure!(
-            settled_owners(
-                || profile_processes(profile.path()),
-                options.timeout,
-                cancel
-            )
-            .await?
-                == [pid]
-                && identity.liveness() == Liveness::Alive,
-            ChromeIdentityRefusal("The profile's browser changed during attachment")
-        );
+        let owners = settled_owners(
+            || profile_processes(profile.path()),
+            options.timeout,
+            cancel,
+        )
+        .await?;
+        require_unchanged_attached_browser(&owners, pid, identity.liveness())?;
         Self::borrowed_process(profile, endpoint, browser, identity, lock, admission).await
     }
     pub fn borrowed(&self) -> bool {
@@ -1328,13 +1300,8 @@ impl ChromeConnection {
         {
             return Ok(false);
         }
-        if let Some(executable) = executable {
-            let actual = native_executable(identity.pid)?;
-            let running = NativeEntry::open(&actual, false)?.identity;
-            let expected = fs::canonicalize(executable)?; // NOSONAR: brief local file access
-            if running != NativeEntry::open(&expected, false)?.identity {
-                return Ok(false);
-            }
+        if !executable_matches_running(identity.pid, executable)? {
+            return Ok(false);
         }
         let owners = settled_owners(|| profile_processes(profile.path()), timeout, cancel).await?;
         profile.check()?;
@@ -1602,17 +1569,13 @@ impl ChromeConnection {
         .await?;
         fresh_retirement::wait_native_exit(identity, deadline).await?;
         // Browser exit alone does not attest renderer/helper exit.
-        while !observed
-            .iter()
-            .all(|process| process.liveness() == Liveness::Dead)
-            || !profile_processes(profile.path()).is_ok_and(|owners| owners.is_empty())
-        {
-            anyhow::ensure!(
-                std::time::Instant::now() < deadline,
-                "Fresh Chrome descendants remain alive or occupancy is unknown; profile retained"
-            );
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
+        wait_fresh_descendants(deadline, || {
+            observed
+                .iter()
+                .all(|process| process.liveness() == Liveness::Dead)
+                && profile_processes(profile.path()).is_ok_and(|owners| owners.is_empty())
+        })
+        .await?;
         profile.check()?;
         // Close admission before releasing its in-profile lock for directory removal.
         // This marker records in-memory disposal, never restart close authority.
@@ -1622,13 +1585,10 @@ impl ChromeConnection {
             !marker.try_exists()?,
             "Fresh profile already has disposal work"
         );
-        crate::storage::atomic_json_until(
-            &marker,
-            &serde_json::json!({
-                "version":1,"kind":"in-memory-fresh-disposal","processIdentity":identity
-            }),
-            deadline,
-        )?;
+        let marker_payload = serde_json::json!({
+            "version":1,"kind":"in-memory-fresh-disposal","processIdentity":identity
+        });
+        crate::storage::atomic_json_until(&marker, &marker_payload, deadline)?;
         let marker_entry = NativeEntry::open(&marker, false)?;
         #[cfg(test)]
         anyhow::ensure!(
@@ -1655,13 +1615,7 @@ impl ChromeConnection {
         })
         .await
         .context("Fresh Chrome cleanup worker failed")?;
-        match (result, startup.release_until(deadline)) {
-            (Err(cleanup), Err(release)) => Err(cleanup.context(format!(
-                "Fresh Chrome startup exclusion release also failed: {release:#}"
-            ))),
-            (Err(error), _) | (_, Err(error)) => Err(error),
-            (Ok(()), Ok(())) => Ok(()),
-        }
+        merge_fresh_cleanup(result, startup.release_until(deadline))
     }
 }
 /// The exact Chrome a termination signal may end and the disposable profile it then removes
@@ -1689,7 +1643,9 @@ impl SignalTarget {
         }
     }
     pub(crate) fn terminate(&self) {
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        self.terminate_with_deadline(std::time::Instant::now() + Duration::from_secs(5));
+    }
+    fn terminate_with_deadline(&self, deadline: std::time::Instant) {
         if let Some(identity) = &self.identity
             && identity.liveness() == Liveness::Alive
         {
@@ -1714,21 +1670,15 @@ impl SignalTarget {
             return;
         };
         // Only a confirmed exit permits removal, as for every disposable profile.
-        while !(self
-            .identity
-            .as_ref()
-            .is_none_or(|identity| identity.liveness() == Liveness::Dead)
-            && profile_processes(profile.path()).is_ok_and(|owners| owners.is_empty()))
-        {
-            if std::time::Instant::now() >= deadline {
-                eprintln!("Chrome did not exit; profile retained");
-                return;
-            }
-            std::thread::sleep(Duration::from_millis(25));
+        if !wait_disposable_exit_sync(deadline, || {
+            self.identity
+                .as_ref()
+                .is_none_or(|identity| identity.liveness() == Liveness::Dead)
+                && profile_processes(profile.path()).is_ok_and(|owners| owners.is_empty())
+        }) {
+            return;
         }
-        if let Err(error) = profile.remove(deadline) {
-            eprintln!("Chrome profile retained: {error:#}");
-        }
+        remove_disposable_profile(profile, deadline);
     }
 }
 impl ChromeConnection {
@@ -1808,15 +1758,8 @@ async fn startup_pages(browser: &Cdp, timeout: Duration) -> std::collections::BT
     }
 }
 async fn reap_persistent(mut child: Child) {
-    loop {
-        match child.try_wait() {
-            Ok(Some(_)) => return,
-            Ok(None) => tokio::time::sleep(Duration::from_millis(250)).await,
-            Err(error) => {
-                eprintln!("Persistent Chrome child reap failed: {error}");
-                return;
-            }
-        }
+    while should_continue_reap(child.try_wait()) {
+        tokio::time::sleep(Duration::from_millis(250)).await;
     }
 }
 #[cfg(target_os = "linux")]
@@ -2003,11 +1946,7 @@ pub fn chrome_flags(
         "--remote-debugging-port={}",
         debug_port.unwrap_or(0)
     ));
-    if headless {
-        flags.push("--headless=new".into());
-    } else if hide_window && cfg!(target_os = "macos") {
-        flags.push("--window-position=-32000,-32000".into());
-    }
+    push_visibility_flags(&mut flags, headless, hide_window, cfg!(target_os = "macos"));
     // Opt-in only, for container and CI Chromium that cannot use the sandbox.
     if no_sandbox {
         flags.extend(["--no-sandbox".into(), "--disable-dev-shm-usage".into()]);
@@ -2307,6 +2246,14 @@ fn profile_processes(profile: &Path) -> Result<Vec<u32>> {
 }
 #[cfg(target_os = "linux")]
 fn profile_processes_at(profile: &Path, proc_root: &Path) -> Result<Vec<u32>> {
+    profile_processes_with_cmdline(profile, proc_root, read_proc_cmdline)
+}
+#[cfg(target_os = "linux")]
+fn profile_processes_with_cmdline(
+    profile: &Path,
+    proc_root: &Path,
+    mut read_cmdline: impl FnMut(&Path) -> Result<Option<Vec<u8>>>,
+) -> Result<Vec<u32>> {
     let mut owners = Vec::new();
     for entry in fs::read_dir(proc_root)? {
         let entry = entry?;
@@ -2325,9 +2272,7 @@ fn profile_processes_at(profile: &Path, proc_root: &Path) -> Result<Vec<u32>> {
                         .read_to_end(&mut raw)?;
                     Ok(raw)
                 })();
-                denied_profile_candidate(pid, comm, || {
-                    entry.path().try_exists().map(|exists| !exists)
-                })?;
+                denied_profile_candidate(pid, comm, || path_disappeared(&entry.path()))?;
                 continue;
             }
             Err(e) => return Err(e.into()),
@@ -2336,15 +2281,8 @@ fn profile_processes_at(profile: &Path, proc_root: &Path) -> Result<Vec<u32>> {
         if !chrome_basename(&name) {
             continue;
         }
-        let raw = match fs::read(entry.path().join("cmdline")) {
-            Ok(raw) => raw,
-            Err(error)
-                if error.kind() == std::io::ErrorKind::NotFound
-                    && !entry.path().try_exists()? =>
-            {
-                continue;
-            }
-            Err(error) => return Err(error.into()),
+        let Some(raw) = read_cmdline(&entry.path())? else {
+            continue;
         };
         let args: Vec<_> = raw.split(|b| *b == 0).filter(|a| !a.is_empty()).collect();
         if let &[title] = args.as_slice()
@@ -3182,6 +3120,137 @@ fn prefer_system_tmp(linux: bool, tmp: &Path, home: &Path) -> bool {
                 .next()
                 .is_some_and(|first| first.as_os_str().to_string_lossy().starts_with('.'))
         })
+}
+fn log_end_child_failure(result: Result<()>) {
+    if let Err(error) = result {
+        eprintln!("Failed fresh Chrome launch did not exit; profile retained: {error}");
+    }
+}
+async fn cleanup_fresh_on_open_error(fresh: Option<TemporaryProfile>) {
+    if let Some(mut fresh) = fresh {
+        let _ = tokio::task::spawn_blocking(move || fresh.cleanup()).await;
+    }
+}
+fn record_requires_attach(liveness: Liveness) -> Result<bool> {
+    match liveness {
+        Liveness::Alive => Ok(true),
+        Liveness::Unknown => bail!(ChromeIdentityRefusal(
+            "Chrome native process identity is unknown; preserving profile"
+        )),
+        // The stale record alone cannot rule out a separately launched profile owner.
+        Liveness::Dead => Ok(false),
+    }
+}
+fn log_clear_idle_owner(result: Result<()>) {
+    if let Err(error) = result {
+        eprintln!("Earlier persistent idle owner hint was not cleared: {error:#}");
+    }
+}
+fn settle_idle_startup_observation(
+    result: Result<idle_retirement::IdleStartup>,
+    startup_url: &str,
+) -> idle_retirement::IdleStartup {
+    match result {
+        Ok(startup) => startup,
+        Err(error) => {
+            eprintln!("Persistent startup observation remains pending: {error:#}");
+            idle_retirement::IdleStartup::pending(startup_url)
+        }
+    }
+}
+fn require_unchanged_attached_browser(owners: &[u32], pid: u32, liveness: Liveness) -> Result<()> {
+    anyhow::ensure!(
+        owners == [pid] && liveness == Liveness::Alive,
+        ChromeIdentityRefusal("The profile's browser changed during attachment")
+    );
+    Ok(())
+}
+fn executable_matches_running(pid: u32, executable: Option<&Path>) -> Result<bool> {
+    if let Some(executable) = executable {
+        let actual = native_executable(pid)?;
+        let running = NativeEntry::open(&actual, false)?.identity;
+        let expected = fs::canonicalize(executable)?; // NOSONAR: brief local file access
+        if running != NativeEntry::open(&expected, false)?.identity {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+async fn wait_fresh_descendants(
+    deadline: std::time::Instant,
+    mut done: impl FnMut() -> bool,
+) -> Result<()> {
+    while !done() {
+        anyhow::ensure!(
+            std::time::Instant::now() < deadline,
+            "Fresh Chrome descendants remain alive or occupancy is unknown; profile retained"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    Ok(())
+}
+fn merge_fresh_cleanup(result: Result<()>, release: Result<()>) -> Result<()> {
+    match (result, release) {
+        (Err(cleanup), Err(release)) => Err(cleanup.context(format!(
+            "Fresh Chrome startup exclusion release also failed: {release:#}"
+        ))),
+        (Err(error), _) | (_, Err(error)) => Err(error),
+        (Ok(()), Ok(())) => Ok(()),
+    }
+}
+fn wait_disposable_exit_sync(deadline: std::time::Instant, mut gone: impl FnMut() -> bool) -> bool {
+    while !gone() {
+        if std::time::Instant::now() >= deadline {
+            eprintln!("Chrome did not exit; profile retained");
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    true
+}
+fn remove_disposable_profile(
+    profile: &crate::browser_profile_copy::ProfilePins,
+    deadline: std::time::Instant,
+) {
+    if let Err(error) = profile.remove(deadline) {
+        eprintln!("Chrome profile retained: {error:#}");
+    }
+}
+fn should_continue_reap(status: std::io::Result<Option<std::process::ExitStatus>>) -> bool {
+    match status {
+        Ok(Some(_)) => false,
+        Ok(None) => true,
+        Err(error) => {
+            eprintln!("Persistent Chrome child reap failed: {error}");
+            false
+        }
+    }
+}
+fn push_visibility_flags(
+    flags: &mut Vec<String>,
+    headless: bool,
+    hide_window: bool,
+    is_macos: bool,
+) {
+    if headless {
+        flags.push("--headless=new".into());
+    } else if hide_window && is_macos {
+        flags.push("--window-position=-32000,-32000".into());
+    }
+}
+#[cfg(target_os = "linux")]
+fn path_disappeared(path: &Path) -> std::io::Result<bool> {
+    path.try_exists().map(|exists| !exists)
+}
+#[cfg(target_os = "linux")]
+fn read_proc_cmdline(dir: &Path) -> Result<Option<Vec<u8>>> {
+    match fs::read(dir.join("cmdline")) {
+        Ok(raw) => Ok(Some(raw)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound && !dir.try_exists()? => {
+            Ok(None)
+        }
+        Err(error) => Err(error.into()),
+    }
 }
 #[cfg(test)]
 mod tests {
@@ -4071,12 +4140,7 @@ mod tests {
                     .await
                 {
                     // The occupancy scan refuses while the previous case's renderers exit.
-                    Err(error)
-                        if attempts < 10
-                            && error
-                                .to_string()
-                                .contains("command identity is unavailable") =>
-                    {
+                    Err(error) if attempts < 10 && is_transient_occupancy_error(&error) => {
                         attempts += 1;
                         tokio::time::sleep(Duration::from_millis(500)).await;
                     }
@@ -4628,14 +4692,10 @@ mod tests {
             );
             disposal_store.update(id, |_| Ok(Some(saved.clone())))?;
         }
-        let mut outcome = retire_saved_fresh(disposal_store, id, Duration::from_secs(5)).await?;
-        if outcome
-            .as_ref()
-            .is_some_and(|value| value["disposition"] != "removed")
-        {
-            tokio::time::sleep(Duration::from_millis(100)).await;
-            outcome = retire_saved_fresh(disposal_store, id, Duration::from_secs(5)).await?;
-        }
+        let outcome = retire_fresh_with_retry(|| {
+            retire_saved_fresh(disposal_store, id, Duration::from_secs(5))
+        })
+        .await?;
         anyhow::ensure!(
             outcome
                 .as_ref()
@@ -6213,6 +6273,163 @@ exit 3
             })
             .unwrap()
         );
+    }
+    #[tokio::test]
+    async fn browser_chrome_helpers_cover_launch_cleanup_reap_and_proc_branches() {
+        log_end_child_failure(Ok(()));
+        log_end_child_failure(Err(anyhow::anyhow!("still running")));
+        log_clear_idle_owner(Ok(()));
+        log_clear_idle_owner(Err(anyhow::anyhow!("busy")));
+
+        let home = tempfile::tempdir().unwrap();
+        let fresh = TemporaryProfile::create(home.path()).unwrap();
+        let fresh_path = fresh.path().to_owned();
+        cleanup_fresh_on_open_error(None).await;
+        cleanup_fresh_on_open_error(Some(fresh)).await;
+        assert!(!fresh_path.exists());
+
+        assert!(record_requires_attach(Liveness::Alive).unwrap());
+        assert!(!record_requires_attach(Liveness::Dead).unwrap());
+        assert!(record_requires_attach(Liveness::Unknown).is_err());
+
+        let profile = ProfileRegistry::open(home.path()).unwrap();
+        crate::browser_window::prepare_hidden_launch(&profile).unwrap();
+        let pending =
+            settle_idle_startup_observation(Err(anyhow::anyhow!("timeout")), "about:blank");
+        assert!(pending.target.is_none());
+
+        require_unchanged_attached_browser(&[42], 42, Liveness::Alive).unwrap();
+        assert!(require_unchanged_attached_browser(&[42], 42, Liveness::Dead).is_err());
+
+        let self_pid = std::process::id();
+        let self_exe = std::env::current_exe().unwrap();
+        let other = home.path().join("other-exe");
+        fs::write(&other, b"x").unwrap();
+        assert!(executable_matches_running(self_pid, None).unwrap());
+        assert!(executable_matches_running(self_pid, Some(&self_exe)).unwrap());
+        assert!(!executable_matches_running(self_pid, Some(&other)).unwrap());
+
+        let mut polls = 0usize;
+        wait_fresh_descendants(std::time::Instant::now() + Duration::from_secs(2), || {
+            polls += 1;
+            polls >= 2
+        })
+        .await
+        .unwrap();
+        assert_eq!(polls, 2);
+        assert!(
+            wait_fresh_descendants(std::time::Instant::now(), || false)
+                .await
+                .is_err()
+        );
+
+        merge_fresh_cleanup(Ok(()), Ok(())).unwrap();
+        assert!(merge_fresh_cleanup(Err(anyhow::anyhow!("a")), Err(anyhow::anyhow!("b"))).is_err());
+        assert!(merge_fresh_cleanup(Err(anyhow::anyhow!("a")), Ok(())).is_err());
+        assert!(merge_fresh_cleanup(Ok(()), Err(anyhow::anyhow!("b"))).is_err());
+
+        drop(DisposableLaunch::new(None));
+        let mut sync_polls = 0usize;
+        assert!(wait_disposable_exit_sync(
+            std::time::Instant::now() + Duration::from_secs(2),
+            || {
+                sync_polls += 1;
+                sync_polls >= 2
+            }
+        ));
+        assert!(!wait_disposable_exit_sync(
+            std::time::Instant::now(),
+            || false
+        ));
+        let bad_temp = TemporaryProfile::create(home.path()).unwrap();
+        let bad_pins = bad_temp.pins().unwrap();
+        remove_disposable_profile(&bad_pins, std::time::Instant::now());
+
+        assert!(!should_continue_reap(Err(std::io::Error::other("echld"))));
+        assert!(should_continue_reap(Ok(None)));
+
+        let mut flags = Vec::new();
+        push_visibility_flags(&mut flags, true, true, true);
+        assert_eq!(flags, ["--headless=new"]);
+        flags.clear();
+        push_visibility_flags(&mut flags, false, true, true);
+        assert_eq!(flags, ["--window-position=-32000,-32000"]);
+
+        #[cfg(target_os = "linux")]
+        {
+            assert!(!path_disappeared(home.path()).unwrap());
+            assert!(path_disappeared(&home.path().join("missing")).unwrap());
+            let proc_dir = home.path().join("fake-proc");
+            fs::create_dir(&proc_dir).unwrap();
+            assert!(read_proc_cmdline(&proc_dir).is_err());
+            fs::write(proc_dir.join("cmdline"), b"chrome\0").unwrap();
+            assert_eq!(read_proc_cmdline(&proc_dir).unwrap().unwrap(), b"chrome\0");
+            assert!(
+                read_proc_cmdline(&home.path().join("gone-proc"))
+                    .unwrap()
+                    .is_none()
+            );
+        }
+
+        assert!(is_transient_occupancy_error(&anyhow::anyhow!(
+            "command identity is unavailable"
+        )));
+        assert!(!is_transient_occupancy_error(&anyhow::anyhow!("other")));
+        let mut tries = 0usize;
+        let retried = retire_fresh_with_retry(|| {
+            tries += 1;
+            let disp = if tries == 1 { "pending" } else { "removed" };
+            async move { Ok(Some(serde_json::json!({"disposition": disp}))) }
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(tries, 2);
+        assert_eq!(retried["disposition"], "removed");
+    }
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn signal_target_expired_terminate_and_missing_proc_cmdline_are_covered() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile_dir = dir.path().join("profile");
+        fs::create_dir(&profile_dir).unwrap();
+        let fake_proc = dir.path().join("proc");
+        let entry = fake_proc.join("123456");
+        fs::create_dir_all(&entry).unwrap();
+        std::os::unix::fs::symlink("/usr/bin/chromium", entry.join("exe")).unwrap();
+        assert!(
+            profile_processes_with_cmdline(&profile_dir, &fake_proc, |_| Ok(None))
+                .unwrap()
+                .is_empty()
+        );
+
+        let mut child = Command::new("sleep").arg("5").spawn().unwrap();
+        let temp_profile = TemporaryProfile::create(dir.path()).unwrap();
+        let target = SignalTarget::new(Some(&child), Some(&temp_profile));
+        target.terminate_with_deadline(std::time::Instant::now() - Duration::from_secs(1));
+        assert!(temp_profile.path().is_dir());
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    fn is_transient_occupancy_error(error: &anyhow::Error) -> bool {
+        error
+            .to_string()
+            .contains("command identity is unavailable")
+    }
+    async fn retire_fresh_with_retry<F, Fut>(mut f: F) -> Result<Option<Value>>
+    where
+        F: FnMut() -> Fut,
+        Fut: std::future::Future<Output = Result<Option<Value>>>,
+    {
+        let mut outcome = f().await?;
+        if outcome
+            .as_ref()
+            .is_some_and(|value| value["disposition"] != "removed")
+        {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            outcome = f().await?;
+        }
+        Ok(outcome)
     }
 }
 #[cfg(test)]

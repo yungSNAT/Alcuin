@@ -67,13 +67,11 @@ impl ChromeConnection {
             .as_ref()
             .context("Fresh Chrome has no process identity")?;
         let entry = NativeEntry::open(profile.path(), true)?;
-        let parent = NativeEntry::open(
-            profile
-                .path()
-                .parent()
-                .context("Fresh profile has no parent")?,
-            true,
-        )?;
+        let parent_dir = profile
+            .path()
+            .parent()
+            .context("Fresh profile has no parent")?;
+        let parent = NativeEntry::open(parent_dir, true)?;
         let (launch, digest) = launch_digest(profile.path())?;
         ensure!(
             launch.version == 1
@@ -577,19 +575,18 @@ pub(crate) async fn retire_saved_fresh(
             "Fresh Chrome remains alive without its profile"
         );
         if marker.is_some() {
-            crate::native_fs::remove_owned_file(
-                &marker_path,
-                &NativeEntry::open(&marker_path, false)?,
-            )?;
+            let marker_entry = NativeEntry::open(&marker_path, false)?;
+            crate::native_fs::remove_owned_file(&marker_path, &marker_entry)?;
         }
         startup.release_until(deadline)?;
         return Ok(Some(json!({"version":1,"disposition":"removed"})));
     }
-    let mut fresh = TemporaryProfile::reopen_owned(
+    let fresh_res = TemporaryProfile::reopen_owned(
         &owner.profile,
         &owner.profile_identity,
         &owner.parent_identity,
-    )?;
+    );
+    let mut fresh = fresh_res?;
     let profile = ProfileRegistry::open_existing(&owner.profile)?;
     let bringup = DirectoryLock::acquire_async(
         &owner.profile.join("oracle-browser-bringup.lock"),
@@ -628,49 +625,43 @@ pub(crate) async fn retire_saved_fresh(
             })
             .transpose()?
             .unwrap_or_default();
-    match owner.process_identity.liveness() {
-        Liveness::Alive => {
-            ensure!(
-                read_devtools_endpoint(&owner.profile)?.as_ref() == Some(&owner.endpoint),
-                "Fresh Chrome endpoint changed"
-            );
-            let browser = owner
-                .endpoint
-                .connect_admitted(remaining(deadline)?, &CancellationToken::new())
-                .await?;
-            let result = async {
-                observed = qualify_processes(&browser, &owner.profile, &owner.process_identity, deadline).await.context("Fresh native process qualification failed")?;
-                let current = require_completed(store, session, &owner, &receipt)?;
-                let survivor = saved_survivor(store, &current)?;
-                untouched_targets(&browser.call("Target.getTargets", json!({}), remaining(deadline)?, &CancellationToken::new()).await?, &owner.startup_targets, survivor.as_deref())?;
-                let completed = require_completed(store, session, &owner, &receipt)?;
-                store.update_until(session, deadline, |current| {
-                    ensure!(current["browser"]["runtime"]["freshProfileOwner"] == receipt
-                        && current == &completed, "Fresh disposal owner changed before close");
-                    Ok(Some(json!({"browser":crate::sessions::merge_object(&current["browser"], &json!({"runtime":crate::sessions::merge_object(&current["browser"]["runtime"], &json!({"freshProfileDisposal":{"version":1,"disposition":"closing","observedProcesses":observed}}))}))})))
-                })?;
-                require_completed(store, session, &owner, &receipt)?;
-                profile.check()?;
-                parent.require_matches(owner.profile.parent().context("Fresh profile has no parent")?)?;
-                ensure!(launch_digest(&owner.profile)?.1 == owner.launch_sha256,
-                    "Fresh launch receipt changed before close");
-                close_proven_blanks(&browser, &owner.startup_targets, survivor.as_deref(), &owner.process_identity, deadline).await.context("Exact disposable blank closure remains unconfirmed")?;
-                wait_native_exit(&owner.process_identity, deadline).await?;
-                Ok::<(), anyhow::Error>(())
-            }.await;
-            let _ = browser
-                .disconnect_and_wait(
-                    deadline
-                        .saturating_duration_since(Instant::now())
-                        .min(Duration::from_millis(250)),
-                )
-                .await;
-            result?;
-        }
-        Liveness::Dead => {}
-        Liveness::Unknown => {
-            bail!("Fresh Chrome native identity is unknown; preserving its process and profile")
-        }
+    if require_known_fresh_liveness(owner.process_identity.liveness())? {
+        ensure!(
+            read_devtools_endpoint(&owner.profile)?.as_ref() == Some(&owner.endpoint),
+            "Fresh Chrome endpoint changed"
+        );
+        let browser = owner
+            .endpoint
+            .connect_admitted(remaining(deadline)?, &CancellationToken::new())
+            .await?;
+        let result = async {
+            observed = qualify_processes(&browser, &owner.profile, &owner.process_identity, deadline).await.context("Fresh native process qualification failed")?;
+            let current = require_completed(store, session, &owner, &receipt)?;
+            let survivor = saved_survivor(store, &current)?;
+            untouched_targets(&browser.call("Target.getTargets", json!({}), remaining(deadline)?, &CancellationToken::new()).await?, &owner.startup_targets, survivor.as_deref())?;
+            let completed = require_completed(store, session, &owner, &receipt)?;
+            store.update_until(session, deadline, |current| {
+                ensure!(current["browser"]["runtime"]["freshProfileOwner"] == receipt
+                    && current == &completed, "Fresh disposal owner changed before close");
+                Ok(Some(json!({"browser":crate::sessions::merge_object(&current["browser"], &json!({"runtime":crate::sessions::merge_object(&current["browser"]["runtime"], &json!({"freshProfileDisposal":{"version":1,"disposition":"closing","observedProcesses":observed}}))}))})))
+            })?;
+            require_completed(store, session, &owner, &receipt)?;
+            profile.check()?;
+            parent.require_matches(owner.profile.parent().context("Fresh profile has no parent")?)?;
+            ensure!(launch_digest(&owner.profile)?.1 == owner.launch_sha256,
+                "Fresh launch receipt changed before close");
+            close_proven_blanks(&browser, &owner.startup_targets, survivor.as_deref(), &owner.process_identity, deadline).await.context("Exact disposable blank closure remains unconfirmed")?;
+            wait_native_exit(&owner.process_identity, deadline).await?;
+            Ok::<(), anyhow::Error>(())
+        }.await;
+        let _ = browser
+            .disconnect_and_wait(
+                deadline
+                    .saturating_duration_since(Instant::now())
+                    .min(Duration::from_millis(250)),
+            )
+            .await;
+        result?;
     }
     #[cfg(test)]
     ensure!(
@@ -702,12 +693,11 @@ pub(crate) async fn retire_saved_fresh(
             "Fresh disposal native exit evidence changed"
         );
         crate::storage::atomic_json_until(&marker_path, &expected, deadline)?;
-        parent.require_matches(
-            owner
-                .profile
-                .parent()
-                .context("Fresh profile has no parent")?,
-        )?;
+        let owner_parent = owner
+            .profile
+            .parent()
+            .context("Fresh profile has no parent")?;
+        parent.require_matches(owner_parent)?;
     }
     admission.release_until(deadline)?;
     bringup.release_until(deadline)?;
@@ -723,10 +713,8 @@ pub(crate) async fn retire_saved_fresh(
             bail!("PUBLIC injected interruption after launch record removal");
         }
         fresh.cleanup_until(deadline)?;
-        crate::native_fs::remove_owned_file(
-            &marker_path,
-            &NativeEntry::open(&marker_path, false)?,
-        )?;
+        let marker_entry = NativeEntry::open(&marker_path, false)?;
+        crate::native_fs::remove_owned_file(&marker_path, &marker_entry)?;
         json!({"version":1,"disposition":"removed","observedProcesses":observed})
     } else {
         json!({"version":1,"disposition":"browser-exited-profile-retained","observedProcesses":observed,
@@ -954,13 +942,14 @@ pub(super) async fn retire_last_page_fixture(
         disposed["decision"] == "retired" && disposed["absence"] == "confirmed-absent",
         "Actual last-page retirement failed: {disposed}"
     );
-    crate::browser_runner::settle_completed_retirement(
+    let settle_res = crate::browser_runner::settle_completed_retirement(
         store,
         &journal,
         &creator,
         &disposed,
         Instant::now() + timeout,
-    )?;
+    );
+    settle_res?;
     let saved = store.stored_for_update(id)?;
     let survivor = saved["browser"]["runtime"]["freshDisposalSurvivor"]["targetId"]
         .as_str()
@@ -1049,10 +1038,9 @@ pub(crate) async fn mount_completed_page(
             if event["method"] != "Fetch.requestPaused" || event["sessionId"] != session {
                 continue;
             }
-            browser.with_session(session.clone()).call("Fetch.fulfillRequest",json!({"requestId":event["params"]["requestId"],"responseCode":200,
-                "responseHeaders":[{"name":"Content-Type","value":"text/html"}],"body":STANDARD.encode(body)}),timeout,&CancellationToken::new()).await?;
+            let _ = browser.with_session(session.clone()).call("Fetch.fulfillRequest",json!({"requestId":event["params"]["requestId"],"responseCode":200,
+                "responseHeaders":[{"name":"Content-Type","value":"text/html"}],"body":STANDARD.encode(body)}),timeout,&CancellationToken::new()).await;
         }
-        Ok::<_, anyhow::Error>(())
     });
     let mounted = async {
         let url = "https://chatgpt.com/c/PUBLIC-conversation";
@@ -1075,6 +1063,16 @@ pub(crate) async fn mount_completed_page(
     mounted?;
     disabled?;
     Ok(())
+}
+
+fn require_known_fresh_liveness(liveness: Liveness) -> Result<bool> {
+    match liveness {
+        Liveness::Alive => Ok(true),
+        Liveness::Dead => Ok(false),
+        Liveness::Unknown => {
+            bail!("Fresh Chrome native identity is unknown; preserving its process and profile")
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1393,6 +1391,12 @@ mod tests {
                 Some(message) => assert_eq!(result.unwrap_err().to_string(), message),
             }
         }
+    }
+    #[test]
+    fn require_known_fresh_liveness_classifies_all_states() {
+        assert!(require_known_fresh_liveness(Liveness::Alive).unwrap());
+        assert!(!require_known_fresh_liveness(Liveness::Dead).unwrap());
+        assert!(require_known_fresh_liveness(Liveness::Unknown).is_err());
     }
 }
 #[cfg(test)]

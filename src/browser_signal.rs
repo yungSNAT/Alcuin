@@ -140,15 +140,12 @@ fn termination_handlers() {
         (SignalKind::terminate(), "SIGTERM", libc::SIGTERM),
         (SignalKind::quit(), "SIGQUIT", libc::SIGQUIT),
     ] {
-        match signal(kind) {
-            Ok(mut stream) => {
-                tokio::spawn(async move {
-                    if stream.recv().await.is_some() && !run_hooks(name, 1, || {}) {
-                        default_disposition(number);
-                    }
-                });
-            }
-            Err(error) => eprintln!("{name} handler was not installed: {error}"),
+        if let Some(mut stream) = report_signal_install(name, signal(kind)) {
+            tokio::spawn(async move {
+                if stream.recv().await.is_some() && !run_hooks(name, 1, || {}) {
+                    default_disposition(number);
+                }
+            });
         }
     }
 }
@@ -223,6 +220,29 @@ fn default_disposition(number: i32) {
     std::process::exit(128 + number);
 }
 
+#[cfg(unix)]
+fn report_signal_install<T>(name: &str, result: std::io::Result<T>) -> Option<T> {
+    match result {
+        Ok(stream) => Some(stream),
+        Err(error) => {
+            eprintln!("{name} handler was not installed: {error}");
+            None
+        }
+    }
+}
+#[cfg(all(test, unix))]
+mod install_error_tests {
+    use super::*;
+
+    #[test]
+    fn report_signal_install_handles_ok_and_err() {
+        assert_eq!(report_signal_install("SIGTERM", Ok(7usize)), Some(7));
+        assert!(
+            report_signal_install::<usize>("SIGTERM", Err(std::io::Error::other("unsupported")))
+                .is_none()
+        );
+    }
+}
 #[cfg(test)]
 #[path = "browser_signal_coverage2_tests.rs"]
 mod coverage2_tests;

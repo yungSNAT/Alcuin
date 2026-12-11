@@ -343,11 +343,10 @@ impl ProfileRegistry {
                 let (admitted, position, maintenance_wait) = self.transaction_locked(lock, Some(native_deadline), |registry, waiters| {
                     check_cancel(cancel)?;
                     settled = retry_failed_releases(&self.path, registry, waiters);
-                    let retiring = fresh_disposal_marker(&self.path).map(|path| match fs::symlink_metadata(path) {
-                        Ok(_) => Ok(true),
-                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
-                        Err(error) => Err(error),
-                    }).transpose()?.unwrap_or(false);
+                    let retiring = fresh_disposal_marker(&self.path)
+                        .map(|path| marker_exists(fs::symlink_metadata(path)))
+                        .transpose()?
+                        .unwrap_or(false);
                     anyhow::ensure!(!retiring, "Fresh browser profile is being retired; admission is closed");
                     prune(registry, jiff::Timestamp::now().as_millisecond())?;
                     let leases = registry["leases"].as_array().unwrap();
@@ -385,13 +384,7 @@ impl ProfileRegistry {
                         registry: self.clone(),
                         owner,
                     };
-                    if cancel.is_cancelled() {
-                        registered = false;
-                        if let Err(cleanup) = lease.release_unissued_before(deadline_cleanup()) {
-                            return Err(UnsettledAdmission(format!("Browser admission was cancelled; exact admission cleanup remains pending: {cleanup:#}")).into());
-                        }
-                        bail!("Browser admission was cancelled");
-                    }
+                    let lease = ensure_not_cancelled_after_acquire(cancel, &mut registered, lease)?;
                     eprintln!(
                         "[browser] Acquired ChatGPT browser slot {} ({max_tabs} max).",
                         &lease_id[..8]
@@ -587,19 +580,12 @@ impl ProfileRegistry {
                     .as_u64()
                     .and_then(|pid| u32::try_from(pid).ok())
                     .context("Invalid target creator PID")?;
-                match ProcessIdentity::read(pid) {
-                    Ok(None) => true,
-                    Ok(Some(actual)) => {
-                        creator["controllerStartedAtMs"]
-                            .as_f64()
-                            .is_some_and(|start| start != actual.started_at_ms)
-                            || allow_current_owner
-                                && actual == current
-                                && creator["controllerStartedAtMs"].as_f64()
-                                    == Some(actual.started_at_ms)
-                    }
-                    Err(_) => false,
-                }
+                creator_is_dead(
+                    ProcessIdentity::read(pid),
+                    creator,
+                    allow_current_owner,
+                    &current,
+                )
             };
             anyhow::ensure!(
                 dead,
@@ -636,7 +622,7 @@ impl ProfileRegistry {
         self.transaction_until(Some(deadline), |registry, waiters| {
             let native = require_receipt()?;
             let rows = registry["leases"].as_array_mut().unwrap();
-            let Some(index) = rows.iter().position(|lease| lease["id"] == lease_id) else {
+            let Some(index) = find_lease_index(rows, lease_id) else {
                 return Ok(false);
             };
             let lease = &rows[index];
@@ -1303,11 +1289,63 @@ fn record_liveness(v: &Value) -> Liveness {
     else {
         return Liveness::Unknown;
     };
-    match ProcessIdentity::read(pid) {
+    liveness_from_identity(ProcessIdentity::read(pid), v["processStartedAtMs"].as_f64())
+}
+fn marker_exists(meta: std::io::Result<fs::Metadata>) -> std::io::Result<bool> {
+    match meta {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+fn ensure_not_cancelled_after_acquire(
+    cancel: &CancellationToken,
+    registered: &mut bool,
+    lease: TabLease,
+) -> Result<TabLease> {
+    if cancel.is_cancelled() {
+        *registered = false;
+        if let Err(cleanup) = lease.release_unissued_before(deadline_cleanup()) {
+            return Err(UnsettledAdmission(format!(
+                "Browser admission was cancelled; exact admission cleanup remains pending: {cleanup:#}"
+            ))
+            .into());
+        }
+        bail!("Browser admission was cancelled");
+    }
+    Ok(lease)
+}
+fn creator_is_dead(
+    observed: Result<Option<ProcessIdentity>>,
+    creator: &Value,
+    allow_current_owner: bool,
+    current: &ProcessIdentity,
+) -> bool {
+    match observed {
+        Ok(None) => true,
+        Ok(Some(actual)) => {
+            creator["controllerStartedAtMs"]
+                .as_f64()
+                .is_some_and(|start| start != actual.started_at_ms)
+                || allow_current_owner
+                    && actual == *current
+                    && creator["controllerStartedAtMs"].as_f64() == Some(actual.started_at_ms)
+        }
+        Err(_) => false,
+    }
+}
+fn find_lease_index(rows: &[Value], lease_id: &str) -> Option<usize> {
+    rows.iter().position(|lease| lease["id"] == lease_id)
+}
+fn liveness_from_identity(
+    observed: Result<Option<ProcessIdentity>>,
+    started_at_ms: Option<f64>,
+) -> Liveness {
+    match observed {
         Ok(None) => Liveness::Dead,
         // Legacy (reference-written) start times come from another clock reader; the reference
         // accepts 10 s of skew (PROCESS_START_TIME_TOLERANCE_MS) before calling a PID reused.
-        Ok(Some(actual)) => match v["processStartedAtMs"].as_f64() {
+        Ok(Some(actual)) => match started_at_ms {
             Some(expected)
                 if expected.is_finite()
                     && (expected - actual.started_at_ms).abs() <= LEGACY_START_TOLERANCE_MS =>
@@ -3234,6 +3272,61 @@ mod tests {
                 "skew {skew}"
             );
         }
+    }
+    #[tokio::test]
+    async fn profile_helpers_cover_marker_cancel_creator_and_liveness_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(marker_exists(fs::symlink_metadata(dir.path())).unwrap());
+        assert!(!marker_exists(Err(std::io::Error::from(std::io::ErrorKind::NotFound))).unwrap());
+        assert!(
+            marker_exists(Err(std::io::Error::from(
+                std::io::ErrorKind::PermissionDenied
+            )))
+            .is_err()
+        );
+
+        let current = ProcessIdentity::current().unwrap();
+        assert!(!creator_is_dead(
+            Err(anyhow::anyhow!("proc")),
+            &json!({}),
+            false,
+            &current
+        ));
+        assert_eq!(
+            liveness_from_identity(Err(anyhow::anyhow!("proc")), None),
+            Liveness::Unknown
+        );
+        assert_eq!(find_lease_index(&[json!({"id": "a"})], "b"), None);
+
+        let profile = ProfileRegistry::open(dir.path()).unwrap();
+        let cancel = CancellationToken::new();
+        let lease = profile
+            .acquire_admission("cancel-ok", 2, Duration::from_secs(2), &cancel, true)
+            .await
+            .unwrap();
+        cancel.cancel();
+        let mut registered = true;
+        let err = ensure_not_cancelled_after_acquire(&cancel, &mut registered, lease)
+            .err()
+            .unwrap();
+        assert!(!registered);
+        assert!(err.to_string().contains("cancelled"));
+
+        let broken_dir = tempfile::tempdir().unwrap();
+        let broken_profile = ProfileRegistry::open(broken_dir.path()).unwrap();
+        let live_cancel = CancellationToken::new();
+        let lease2 = broken_profile
+            .acquire_admission("cancel-err", 2, Duration::from_secs(2), &live_cancel, true)
+            .await
+            .unwrap();
+        fs::remove_dir_all(broken_dir.path()).unwrap();
+        live_cancel.cancel();
+        let mut registered2 = true;
+        let err2 = ensure_not_cancelled_after_acquire(&live_cancel, &mut registered2, lease2)
+            .err()
+            .unwrap();
+        assert!(!registered2);
+        assert!(err2.downcast_ref::<UnsettledAdmission>().is_some());
     }
 }
 #[cfg(test)]

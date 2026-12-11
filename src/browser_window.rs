@@ -213,11 +213,9 @@ async fn configure_on(
                             cancel,
                         )
                         .await?;
-                    save(
-                        profile,
-                        &Bounds::saved(&observed["bounds"])
-                            .context("Chrome returned invalid pre-hide bounds")?,
-                    )?;
+                    let bounds = Bounds::saved(&observed["bounds"])
+                        .context("Chrome returned invalid pre-hide bounds")?;
+                    save(profile, &bounds)?;
                 }
                 json!({"left":-32000,"top":-32000,"windowState":"normal"})
             } else {

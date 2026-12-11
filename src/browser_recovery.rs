@@ -95,10 +95,7 @@ pub(crate) async fn reopen_within(
         result=&mut operation=>result,
         _=tokio::time::sleep(timeout)=>{
             operation_cancel.cancel();
-            match operation.await {
-                Ok(resource)=>{let cleanup=resource.finish(true).await;bail!("Conversation reopening timed out; late observation cleanup {}",if cleanup.is_ok(){"confirmed"}else{"unconfirmed; admission retained"});},
-                Err(error)=>Err(error.context("Conversation reopening timed out after observation cleanup")),
-            }
+            settle_timed_out_reopen(operation.await).await
         }
     }
 }
@@ -125,13 +122,8 @@ async fn reopen_inner(
                 .home()
                 .join("observation-admission")
                 .join(sha256(endpoint.browser_ws_endpoint.as_bytes()));
-            let profile = match ProfileRegistry::open(&admission) {
-                Ok(profile) => profile,
-                Err(error) => {
-                    connection.leave_open(Duration::from_millis(500)).await?;
-                    return Err(error);
-                }
-            };
+            let (connection, profile) =
+                open_admission_or_leave_open(connection, &admission).await?;
             return open_on_connection(
                 connection,
                 profile,
@@ -229,20 +221,12 @@ async fn open_on_connection(
     let mut target = match result {
         Ok(target) => target,
         Err(error) => {
-            let mut error = error;
-            if acquisition.state().await == AllocationState::Idle
-                && let Err(cleanup) = lease
-                    .release_before(Some(std::time::Instant::now() + Duration::from_millis(500)))
-            {
-                error = error.context(format!("Observation admission retained: {cleanup}"));
-            }
+            let state = acquisition.state().await;
+            let error = attach_idle_lease_cleanup(error, &state, || {
+                lease.release_before(Some(std::time::Instant::now() + Duration::from_millis(500)))
+            });
             // An unacknowledged allocation retains its transport for the bounded late observer.
-            if matches!(
-                acquisition.state().await,
-                AllocationState::Idle | AllocationState::Absent
-            ) {
-                connection.leave_open(Duration::from_millis(500)).await?;
-            }
+            leave_open_for_state(&state, connection).await?;
             return Err(error);
         }
     };
@@ -298,6 +282,247 @@ async fn open_on_connection(
         connection,
         _heartbeat: heartbeat,
     })
+}
+
+async fn settle_timed_out_reopen(
+    result: Result<RecoveredConversation>,
+) -> Result<RecoveredConversation> {
+    match result {
+        Ok(resource) => {
+            let cleanup = resource.finish(true).await;
+            Err(timeout_cleanup_message(cleanup))
+        }
+        Err(error) => {
+            Err(error.context("Conversation reopening timed out after observation cleanup"))
+        }
+    }
+}
+fn timeout_cleanup_message(cleanup: Result<()>) -> anyhow::Error {
+    anyhow::anyhow!(
+        "Conversation reopening timed out; late observation cleanup {}",
+        if cleanup.is_ok() {
+            "confirmed"
+        } else {
+            "unconfirmed; admission retained"
+        }
+    )
+}
+async fn open_admission_or_leave_open(
+    connection: ChromeConnection,
+    admission: &Path,
+) -> Result<(ChromeConnection, Arc<ProfileRegistry>)> {
+    match ProfileRegistry::open(admission) {
+        Ok(profile) => Ok((connection, profile)),
+        Err(error) => {
+            connection.leave_open(Duration::from_millis(500)).await?;
+            Err(error)
+        }
+    }
+}
+fn attach_idle_lease_cleanup<T>(
+    error: anyhow::Error,
+    state: &AllocationState,
+    release: impl FnOnce() -> Result<T>,
+) -> anyhow::Error {
+    if *state == AllocationState::Idle
+        && let Err(cleanup) = release()
+    {
+        return error.context(format!("Observation admission retained: {cleanup}"));
+    }
+    error
+}
+async fn leave_open_for_state(state: &AllocationState, connection: ChromeConnection) -> Result<()> {
+    if matches!(state, AllocationState::Idle | AllocationState::Absent) {
+        connection.leave_open(Duration::from_millis(500)).await?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+pub(crate) mod recovery_helper_tests {
+    use super::*;
+    use crate::cdp::fake::{Browser, Reply, browser, peer};
+
+    fn fake_connection(cdp: crate::cdp::Cdp) -> ChromeConnection {
+        let mut conn = ChromeConnection::fixture(
+            crate::browser_chrome::AttachmentEndpoint {
+                host: "127.0.0.1".into(),
+                port: 9222,
+                browser_ws_endpoint: "ws://127.0.0.1:9222/devtools/browser/1".into(),
+            },
+            cdp,
+            None,
+            None,
+        );
+        conn.retain_process().unwrap();
+        conn
+    }
+
+    pub(crate) async fn test_recovered_conversation() -> (
+        tempfile::TempDir,
+        tempfile::TempDir,
+        Browser,
+        RecoveredConversation,
+    ) {
+        const URL: &str = "https://chatgpt.com/c/public-recovery-helper";
+        const TARGET: &str = "PUBLIC-recovery-helper-target";
+        const SESSION: &str = "PUBLIC-recovery-helper-session";
+        let info = |navigated: bool| {
+            json!({
+                "targetId": TARGET,
+                "type": "page",
+                "title": "",
+                "url": if navigated { URL } else { "about:blank" },
+                "attached": true,
+                "canAccessOpener": false,
+                "browserContextId": "PUBLIC-context"
+            })
+        };
+        let startup = tempfile::tempdir().unwrap();
+        let profiles = tempfile::tempdir().unwrap();
+        let profile_path = profiles.path().join("PUBLIC-profile");
+        let (fake, recovered) = crate::browser_chrome::TEST_STARTUP_LOCK
+            .scope(startup.path().join("startup.lock"), async {
+                let mut created = false;
+                let mut navigated = false;
+                let fake = browser(json!([]), move |request| match request.method.as_str() {
+                    "Target.getTargets" => {
+                        let infos: Vec<_> = created.then(|| info(navigated)).into_iter().collect();
+                        Reply::Result(json!({ "targetInfos": infos }))
+                    }
+                    "Target.createTarget" => {
+                        created = true;
+                        Reply::WithEvents(
+                            json!({ "targetId": TARGET }),
+                            vec![json!({
+                                "method": "Target.targetCreated",
+                                "params": { "targetInfo": info(false) }
+                            })],
+                        )
+                    }
+                    "Target.attachToTarget" => Reply::WithEvents(
+                        json!({ "sessionId": SESSION }),
+                        vec![json!({
+                            "method": "Target.attachedToTarget",
+                            "params": {
+                                "sessionId": SESSION,
+                                "targetInfo": info(false),
+                                "waitingForDebugger": false
+                            }
+                        })],
+                    ),
+                    "Target.getTargetInfo" => {
+                        Reply::Result(json!({ "targetInfo": info(navigated) }))
+                    }
+                    "Page.navigate" => {
+                        navigated = true;
+                        Reply::ok()
+                    }
+                    "Runtime.evaluate" => Reply::value(json!({ "url": URL, "unclaimed": true })),
+                    _ => Reply::ok(),
+                })
+                .await;
+                let cancel = CancellationToken::new();
+                let endpoint = AttachmentEndpoint {
+                    host: "127.0.0.1".into(),
+                    port: fake.port,
+                    browser_ws_endpoint: fake.browser_ws(),
+                };
+                let connection =
+                    ChromeConnection::attach(endpoint, Duration::from_secs(2), &cancel)
+                        .await
+                        .unwrap();
+                let profile = ProfileRegistry::open(&profile_path).unwrap();
+                let recovered = open_on_connection(
+                    connection,
+                    profile,
+                    profiles.path(),
+                    "PUBLIC-session",
+                    URL,
+                    &json!({}),
+                    Instant::now() + Duration::from_secs(3),
+                    &cancel,
+                )
+                .await
+                .unwrap();
+                (fake, recovered)
+            })
+            .await;
+        (startup, profiles, fake, recovered)
+    }
+
+    #[tokio::test]
+    async fn recovery_helpers_cover_timeout_admission_and_idle_cleanup() {
+        assert!(
+            timeout_cleanup_message(Ok(()))
+                .to_string()
+                .contains("confirmed")
+        );
+        assert!(
+            timeout_cleanup_message(Err(anyhow::anyhow!("busy")))
+                .to_string()
+                .contains("unconfirmed")
+        );
+        assert!(
+            settle_timed_out_reopen(Err(anyhow::anyhow!("late")))
+                .await
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("timed out")
+        );
+        let (_startup, _profiles, _fake, recovered) = test_recovered_conversation().await;
+        assert!(
+            settle_timed_out_reopen(Ok(recovered))
+                .await
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("confirmed")
+        );
+        let fail_release = || Err::<bool, _>(anyhow::anyhow!("locked"));
+        let err = attach_idle_lease_cleanup(
+            anyhow::anyhow!("base"),
+            &AllocationState::Idle,
+            fail_release,
+        );
+        assert!(err.to_string().contains("Observation admission retained"));
+        let err2 = attach_idle_lease_cleanup(
+            anyhow::anyhow!("base"),
+            &AllocationState::Pending,
+            fail_release,
+        );
+        assert_eq!(err2.to_string(), "base");
+
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("not-a-dir");
+        std::fs::write(&file, b"x").unwrap();
+        let (cdp, _peer) = peer(Duration::from_secs(2), |_| Reply::ok()).await;
+        let conn = fake_connection(cdp);
+        assert!(open_admission_or_leave_open(conn, &file).await.is_err());
+        let (cdp2, _peer2) = peer(Duration::from_secs(2), |_| Reply::ok()).await;
+        leave_open_for_state(&AllocationState::Idle, fake_connection(cdp2))
+            .await
+            .unwrap();
+
+        let idle_dir = tempfile::tempdir().unwrap();
+        let idle_profile = ProfileRegistry::open(&idle_dir.path().join("profile")).unwrap();
+        let (cdp3, _peer3) = peer(Duration::from_secs(2), |_| Reply::ok()).await;
+        assert!(
+            open_on_connection(
+                fake_connection(cdp3),
+                idle_profile,
+                idle_dir.path(),
+                "PUBLIC-idle",
+                "https://chatgpt.com/",
+                &json!({}),
+                Instant::now() + Duration::from_secs(2),
+                &CancellationToken::new(),
+            )
+            .await
+            .is_err()
+        );
+    }
 }
 
 #[cfg(test)]

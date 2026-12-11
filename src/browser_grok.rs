@@ -449,6 +449,31 @@ pub(crate) fn accept_saved_answer(
 }
 
 #[cfg(test)]
+mod retirement_error_tests {
+    use super::*;
+    use crate::cdp::fake::{Reply, peer};
+
+    #[tokio::test]
+    async fn observe_retirement_refuses_missing_request_and_invalid_saved_answer() {
+        let home = tempfile::tempdir().unwrap();
+        let store = crate::sessions::SessionStore::new(home.path());
+        let session = store
+            .create(
+                json!({"prompt": "PUBLIC"}),
+                home.path(),
+                Some("grok-ret-err"),
+            )
+            .unwrap();
+        let (cdp, _peer) = peer(Duration::from_secs(2), |_| Reply::ok()).await;
+        assert!(
+            observe_retirement(&store, &session, &cdp, "marker", Duration::from_secs(2))
+                .await
+                .is_err()
+        );
+    }
+}
+
+#[cfg(test)]
 #[path = "browser_grok_coverage_tests.rs"]
 mod coverage_tests;
 #[cfg(test)]

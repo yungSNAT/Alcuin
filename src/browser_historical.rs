@@ -260,13 +260,13 @@ fn guard(
         && same_basis(current, saved)
         && controllers_dead(current)
         && match owned {
-            Some(owned) => !foreign_controller(
-                store,
-                saved["id"]
+            Some(owned) => {
+                let saved_id = saved["id"]
                     .as_str()
-                    .context("Missing saved session identity")?,
-                owned,
-            )?,
+                    .context("Missing saved session identity")?;
+                let foreign = foreign_controller(store, saved_id, owned);
+                !foreign?
+            }
             None => legacy_record(current),
         })
 }
@@ -447,10 +447,8 @@ fn commit_observed(
         if current["options"]["writeArtifacts"]==true {
             let mut files=source_files(current);
             for file in &mut files {
-                let path=file["path"].as_str().context("Historical artifact has no path")?;
-                if !Path::new(path).is_absolute() {
-                    file["path"]=json!(crate::prompts::absolute(Path::new(current["cwd"].as_str().context("Historical artifact has no working directory")?),path));
-                }
+                let path = file["path"].as_str().context("Historical artifact has no path")?;
+                file["path"] = json!(resolve_artifact_path(current["cwd"].as_str(), path)?);
             }
             let exports=browser_output::export_files(browser["requiredTextOutput"]["file"].as_str().map(Path::new),&files,cancel)?;
             additions.extend(exports);
@@ -472,10 +470,8 @@ fn commit_observed(
         return Ok(None);
     }
     if let Some((journal, _)) = &authority {
-        let commit = journal.commit(
-            creator.unwrap(),
-            &proposed_commit.context("Historical journal commitment missing")?,
-        )?;
+        let proposed = proposed_commit.context("Historical journal commitment missing")?;
+        let commit = journal.commit(creator.unwrap(), &proposed)?;
         journal.finalise(&commit)?;
     }
     Ok(Some(completed))
@@ -558,16 +554,8 @@ pub async fn complete_owned(
             && saved["options"]["providerAttempt"].is_null(),
         "Provider attempts complete through their original public parent session"
     );
-    let saved = if let Some(child) = crate::browser_attempt::active_target(store, &saved)? {
-        ensure!(
-            child["lifecycle"]["processIdentity"].is_object()
-                && child["browser"]["runtime"]["submissionOwner"].is_object(),
-            "Provider completion requires its original native attempt"
-        );
-        child
-    } else {
-        saved
-    };
+    let active = crate::browser_attempt::active_target(store, &saved)?;
+    let saved = select_active_target(saved, active)?;
     complete_saved_owned(store, id, saved, snapshot, cancel).await
 }
 /// Resume a persisted retirement after the exact original target has disappeared.
@@ -642,11 +630,7 @@ pub(crate) async fn resume_creatorless_absence(
         .disconnect_and_wait(Duration::from_millis(250))
         .await;
     let mut result = result?;
-    if let Some(completion) = &mut result
-        && let Err(error) = cleanup
-    {
-        completion.add_cleanup_error(error);
-    }
+    attach_disconnect_error(&mut result, cleanup);
     Ok(result)
 }
 async fn complete_saved_owned(
@@ -788,12 +772,10 @@ async fn complete_saved_owned(
                 }
                 Err(error) => completion.cleanup_error = Some(error.to_string()),
             }
-            if let Err(error) = browser
+            let disconnect = browser
                 .disconnect_and_wait(Duration::from_millis(500))
-                .await
-            {
-                completion.add_cleanup_error(error);
-            }
+                .await;
+            record_completion_cleanup(&mut completion, disconnect);
         }
         Err(error) => completion.cleanup_error = Some(error.to_string()),
     }
@@ -856,6 +838,87 @@ fn settle_creatorless_retirement_until(
                 &json!({"targetDispositionPending":false,"targetRetiredAt":sessions::timestamp()}))}))})))
     })?;
     Ok(())
+}
+
+fn resolve_artifact_path(cwd: Option<&str>, path: &str) -> Result<String> {
+    if Path::new(path).is_absolute() {
+        Ok(path.to_owned())
+    } else {
+        let cwd = cwd.context("Historical artifact has no working directory")?;
+        Ok(crate::prompts::absolute(Path::new(cwd), path)
+            .to_string_lossy()
+            .into_owned())
+    }
+}
+fn select_active_target(saved: Value, active: Option<Value>) -> Result<Value> {
+    if let Some(child) = active {
+        ensure!(
+            child["lifecycle"]["processIdentity"].is_object()
+                && child["browser"]["runtime"]["submissionOwner"].is_object(),
+            "Provider completion requires its original native attempt"
+        );
+        Ok(child)
+    } else {
+        Ok(saved)
+    }
+}
+fn attach_disconnect_error(result: &mut Option<HistoricalCompletion>, cleanup: Result<()>) {
+    if let Some(completion) = result {
+        record_completion_cleanup(completion, cleanup);
+    }
+}
+fn record_completion_cleanup(completion: &mut HistoricalCompletion, cleanup: Result<()>) {
+    if let Err(error) = cleanup {
+        completion.add_cleanup_error(error);
+    }
+}
+
+#[cfg(test)]
+mod historical_helper_tests {
+    use super::*;
+
+    #[test]
+    fn historical_helpers_cover_paths_active_target_and_cleanup_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().to_str().unwrap();
+        let abs = dir.path().join("report.txt");
+        let abs_str = abs.to_str().unwrap();
+        assert_eq!(resolve_artifact_path(None, abs_str).unwrap(), abs_str);
+        assert!(
+            resolve_artifact_path(Some(cwd), "rel.txt")
+                .unwrap()
+                .ends_with("rel.txt")
+        );
+        assert_eq!(
+            resolve_artifact_path(None, "rel.txt")
+                .unwrap_err()
+                .to_string(),
+            "Historical artifact has no working directory"
+        );
+
+        let saved = json!({"id": "parent"});
+        assert_eq!(select_active_target(saved.clone(), None).unwrap(), saved);
+        let valid_child = json!({
+            "id": "child",
+            "lifecycle": {"processIdentity": {"pid": 1}},
+            "browser": {"runtime": {"submissionOwner": {"id": "o1"}}}
+        });
+        assert_eq!(
+            select_active_target(saved.clone(), Some(valid_child.clone())).unwrap(),
+            valid_child
+        );
+        assert!(select_active_target(saved, Some(json!({"id": "bad"}))).is_err());
+
+        let mut opt = Some(HistoricalCompletion {
+            session: json!({}),
+            disposition: None,
+            cleanup_error: None,
+        });
+        attach_disconnect_error(&mut opt, Ok(()));
+        assert!(opt.as_ref().unwrap().cleanup_error.is_none());
+        attach_disconnect_error(&mut opt, Err(anyhow::anyhow!("close failed")));
+        assert!(opt.as_ref().unwrap().cleanup_error.is_some());
+    }
 }
 
 #[cfg(test)]

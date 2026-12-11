@@ -754,11 +754,9 @@ impl UploadFile {
         self.verify()?;
         self.entry.handle.seek(SeekFrom::Start(0))?;
         let mut saved = private_file(destination, true)?;
-        let copied = std::io::copy(
-            &mut Read::by_ref(&mut self.entry.handle)
-                .take(self.bytes.checked_add(1).context("Upload size overflow")?),
-            &mut saved,
-        )?;
+        let limit = self.bytes.checked_add(1).context("Upload size overflow")?;
+        let mut reader = Read::by_ref(&mut self.entry.handle).take(limit);
+        let copied = std::io::copy(&mut reader, &mut saved)?;
         saved.sync_all()?;
         drop(saved);
         self.entry.require_matches(&self.path)?;

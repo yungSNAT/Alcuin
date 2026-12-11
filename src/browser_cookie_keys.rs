@@ -93,7 +93,6 @@ pub(super) async fn linux_password(
     cancel: &tokio_util::sync::CancellationToken,
 ) -> Result<Zeroizing<Vec<u8>>> {
     use secret_service::{EncryptionType, SecretService};
-    use std::collections::HashMap;
     ensure!(
         !cancel.is_cancelled(),
         "Chrome Safe Storage lookup cancelled"
@@ -104,28 +103,14 @@ pub(super) async fn linux_password(
     );
     let work = async {
         let service = SecretService::connect(EncryptionType::Dh).await?;
-        let mut matches = service
-            .search_items(HashMap::from([
-                ("service", "Chrome Safe Storage"),
-                ("account", "Chrome"),
-            ]))
-            .await?;
-        if matches.unlocked.is_empty() && matches.locked.is_empty() {
-            matches = service
-                .search_items(HashMap::from([("application", "chrome")]))
-                .await?;
-        }
-        // Never unlock or choose among ambiguous entries from another account/store.
-        ensure!(
-            matches.locked.is_empty() && matches.unlocked.len() == 1,
-            "Chrome Safe Storage is locked, missing or ambiguous"
-        );
-        let password = Zeroizing::new(matches.unlocked.remove(0).get_secret().await?);
-        ensure!(
-            !password.is_empty() && password.len() <= 16 * 1024,
-            "Chrome Safe Storage password has an unsupported size"
-        );
-        Ok::<_, anyhow::Error>(password)
+        resolve_linux_secret(
+            |attrs| async {
+                let m = service.search_items(attrs).await?;
+                Ok((m.unlocked, m.locked.len()))
+            },
+            |item| async move { Ok(item.get_secret().await?) },
+        )
+        .await
     };
     tokio::select! {
         biased;
@@ -137,9 +122,77 @@ pub(super) async fn linux_password(
     }
 }
 
+#[cfg(target_os = "linux")]
+async fn resolve_linux_secret<T, S, SFut, G, GFut>(
+    mut search: S,
+    get_secret: G,
+) -> Result<Zeroizing<Vec<u8>>>
+where
+    S: FnMut(std::collections::HashMap<&'static str, &'static str>) -> SFut,
+    SFut: std::future::Future<Output = Result<(Vec<T>, usize)>>,
+    G: FnOnce(T) -> GFut,
+    GFut: std::future::Future<Output = Result<Vec<u8>>>,
+{
+    let mut matches = search(std::collections::HashMap::from([
+        ("service", "Chrome Safe Storage"),
+        ("account", "Chrome"),
+    ]))
+    .await?;
+    if matches.0.is_empty() && matches.1 == 0 {
+        matches = search(std::collections::HashMap::from([("application", "chrome")])).await?;
+    }
+    // Never unlock or choose among ambiguous entries from another account/store.
+    ensure!(
+        matches.1 == 0 && matches.0.len() == 1,
+        "Chrome Safe Storage is locked, missing or ambiguous"
+    );
+    let password = Zeroizing::new(get_secret(matches.0.remove(0)).await?);
+    ensure!(
+        !password.is_empty() && password.len() <= 16 * 1024,
+        "Chrome Safe Storage password has an unsupported size"
+    );
+    Ok(password)
+}
+
 #[cfg(all(test, target_os = "linux"))]
 mod linux_tests {
     use super::*;
+    #[tokio::test]
+    async fn resolve_linux_secret_handles_fallback_ambiguity_and_bounds() {
+        let mut calls = 0usize;
+        let identity = |item| async move { Ok(item) };
+        let secret = resolve_linux_secret(
+            |attrs| {
+                calls += 1;
+                let has_app = attrs.contains_key("application");
+                async move {
+                    Ok((
+                        if has_app {
+                            vec![b"ok".to_vec()]
+                        } else {
+                            vec![]
+                        },
+                        0,
+                    ))
+                }
+            },
+            identity,
+        )
+        .await
+        .unwrap();
+        assert_eq!(calls, 2);
+        assert_eq!(&*secret, b"ok");
+        assert!(
+            resolve_linux_secret(|_| async { Ok((vec![b"a".to_vec()], 1)) }, identity)
+                .await
+                .is_err()
+        );
+        assert!(
+            resolve_linux_secret(|_| async { Ok((vec![Vec::new()], 0)) }, identity)
+                .await
+                .is_err()
+        );
+    }
     #[tokio::test]
     async fn cancelled_or_expired_lookup_never_opens_the_user_keyring() {
         let cancel = tokio_util::sync::CancellationToken::new();
@@ -164,6 +217,38 @@ mod linux_tests {
             .to_string()
             .contains("deadline")
         );
+    }
+    #[tokio::test]
+    #[ignore = "requires isolated dbus-run-session and gnome-keyring-daemon"]
+    async fn linux_password_reads_secret_from_isolated_keyring() {
+        use secret_service::{EncryptionType, SecretService};
+        use std::collections::HashMap;
+        let service = SecretService::connect(EncryptionType::Dh)
+            .await
+            .expect("connect to isolated SecretService");
+        let collection = service
+            .get_default_collection()
+            .await
+            .expect("default keyring collection");
+        let item = collection
+            .create_item(
+                "Chrome Safe Storage",
+                HashMap::from([("service", "Chrome Safe Storage"), ("account", "Chrome")]),
+                b"PUBLIC-test-keyring-pw",
+                true,
+                "text/plain",
+            )
+            .await
+            .expect("create synthetic secret item");
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let got = linux_password(
+            std::time::Instant::now() + std::time::Duration::from_secs(5),
+            &cancel,
+        )
+        .await
+        .expect("linux_password reads isolated keyring item");
+        assert_eq!(&*got, b"PUBLIC-test-keyring-pw");
+        let _ = item.delete().await;
     }
 }
 

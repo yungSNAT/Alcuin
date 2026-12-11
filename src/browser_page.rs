@@ -254,6 +254,16 @@ impl Drop for DialogDismissal {
         self.0.abort();
     }
 }
+async fn next_dialog_event(events: &mut tokio::sync::broadcast::Receiver<Value>) -> Option<Value> {
+    loop {
+        match events.recv().await {
+            Ok(event) => return Some(event),
+            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+            Err(tokio::sync::broadcast::error::RecvError::Closed) => return None,
+        }
+    }
+}
+
 pub(crate) async fn dismiss_dialogs(
     page: &Cdp,
     timeout: Duration,
@@ -265,12 +275,7 @@ pub(crate) async fn dismiss_dialogs(
     let page = page.clone();
     let session = page.session_id().map(str::to_owned);
     Ok(DialogDismissal(tokio::spawn(async move {
-        loop {
-            let event = match events.recv().await {
-                Ok(event) => event,
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-                Err(_) => break,
-            };
+        while let Some(event) = next_dialog_event(&mut events).await {
             if event["method"] != "Page.javascriptDialogOpening"
                 || event["sessionId"].as_str() != session.as_deref()
             {
@@ -666,6 +671,21 @@ async fn press_chat(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod dialog_close_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn dialog_dismissal_exits_when_cdp_event_stream_closes() {
+        let (tx, mut rx) = tokio::sync::broadcast::channel::<Value>(1);
+        tx.send(json!({"n": 1})).unwrap();
+        tx.send(json!({"n": 2})).unwrap();
+        assert_eq!(next_dialog_event(&mut rx).await, Some(json!({"n": 2})));
+        drop(tx);
+        assert_eq!(next_dialog_event(&mut rx).await, None);
+    }
 }
 
 #[cfg(test)]
