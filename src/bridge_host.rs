@@ -651,8 +651,11 @@ async fn background(
                 identity.liveness() == crate::process::Liveness::Alive,
                 "Background bridge host exited before readiness"
             );
-            let started = std::fs::read(store.home().join("bridge-host-owner.json"))
+            let owner_path = store.home().join("bridge-host-owner.json");
+            let started = tokio::task::spawn_blocking(move || std::fs::read(owner_path))
+                .await
                 .ok()
+                .and_then(Result::ok)
                 .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
                 .is_some_and(|value| {
                     serde_json::from_value::<crate::process::ProcessIdentity>(
@@ -661,7 +664,7 @@ async fn background(
                     .ok()
                     .as_ref()
                         == Some(&identity)
-                }); // NOSONAR: brief local file access
+                });
             if started
                 && tokio::time::timeout(Duration::from_millis(500), client.health(cancel))
                     .await

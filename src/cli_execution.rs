@@ -442,7 +442,6 @@ async fn run_session(
     connection: Option<Connection>,
     cancel: &CancellationToken,
 ) -> Result<i32> {
-    let exe = std::env::current_exe()?;
     run_session_with_exe(
         store,
         id,
@@ -452,7 +451,7 @@ async fn run_session(
         route,
         connection,
         cancel,
-        &exe,
+        None,
     )
     .await
 }
@@ -466,7 +465,7 @@ async fn run_session_with_exe(
     route: Option<(Route, Secret)>,
     connection: Option<Connection>,
     cancel: &CancellationToken,
-    executable: &std::path::Path,
+    executable: Option<&std::path::Path>,
 ) -> Result<i32> {
     anyhow::ensure!(
         connection.is_none() || request.cookie_bootstrap.is_none(),
@@ -480,10 +479,14 @@ async fn run_session_with_exe(
         store.append_log(id, Some(&route.model), &format!("{}\n", header.join("\n")))?;
     }
     if detached {
+        let executable = match executable {
+            Some(path) => path.to_path_buf(),
+            None => std::env::current_exe()?,
+        };
         match execution::launch_detached_with_bootstrap(
             store,
             id,
-            executable,
+            &executable,
             environment,
             request.cookie_bootstrap.as_ref(),
             crate::perf::detached_value(
@@ -1023,7 +1026,7 @@ mod a4_tests {
             Some((route.clone(), Secret::new("PUBLIC-key".into()))),
             None,
             &CancellationToken::new(),
-            &missing_exe,
+            Some(&missing_exe),
         )
         .await
         .unwrap_err();
@@ -1053,7 +1056,7 @@ mod a4_tests {
             Some((route, Secret::new("PUBLIC-key".into()))),
             None,
             &cancel,
-            &missing_exe,
+            Some(&missing_exe),
         )
         .await
         .unwrap();
