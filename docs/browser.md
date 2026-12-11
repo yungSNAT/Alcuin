@@ -12,7 +12,7 @@ Every new request asks for Latest (GPT-6). `--model` takes `gpt-6-pro` (the brow
 - An Extra High request never tries Pro.
 - Any other level, such as `heavy` or `light`, is refused before anything is sent. A `--dry-run` preview does not check the level.
 
-`--browser-model-strategy` sets how the picker is used: `select` (the default) chooses the requested model, `current` keeps the model already selected and `ignore` leaves the picker alone. The label ChatGPT shows does not prove which backend model answered.
+`--browser-model-strategy` sets how the picker is used: `select` (the default) chooses the requested model. New browser dispatches refuse both `current` and `ignore` before any picker change; only follow-ups use `current` to verify the model and thinking level already selected. The label ChatGPT shows does not prove which backend model answered.
 
 `alcuin browser-health` opens a fresh tab and reports whether you are signed in and which model and thinking level are selected, without selecting anything or sending a prompt. Add `--json` for the result as JSON.
 

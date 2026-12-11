@@ -983,6 +983,7 @@ const SELECTION_EVIDENCE: [(&str, &[&str]); 2] = [
         &[
             "requestedModel",
             "resolvedLabel",
+            "observedLabel",
             "status",
             "strategy",
             "verified",
@@ -995,6 +996,7 @@ const SELECTION_EVIDENCE: [(&str, &[&str]); 2] = [
         &[
             "requestedLevel",
             "resolvedLabel",
+            "observedModelLabel",
             "status",
             "verified",
             "strictFailClosed",
@@ -1049,7 +1051,14 @@ pub fn add_summaries(out: &mut Value, meta: &Value) {
             .into_iter()
             .find(|evidence| evidence.is_object())
         {
-            out[key] = select(evidence, fields);
+            let mut summary = select(evidence, fields);
+            if key == "thinkingSelection"
+                && let Some(level) =
+                    crate::policy::nonempty(evidence["observation"]["selectedLevel"].as_str())
+            {
+                summary["observedLevel"] = json!(level);
+            }
+            out[key] = summary;
         }
     }
     if let Some(artifacts) = meta["artifacts"].as_array().filter(|a| !a.is_empty()) {
@@ -1278,6 +1287,45 @@ mod a4_tests {
             .resource(&format!("oracle-session://{id}/request"))
             .unwrap();
         assert_eq!(resource["contents"][0]["text"], "PUBLIC raw request\n");
+    }
+
+    #[test]
+    fn add_summaries_propagates_observed_picker_fields_only_when_present() {
+        let meta = json!({
+            "status": "completed",
+            "browser": {
+                "modelSelection": {
+                    "requestedModel": "GPT-6",
+                    "resolvedLabel": "GPT-6",
+                    "observedLabel": "GPT-6 Pro",
+                    "verified": true
+                },
+                "thinkingSelection": {
+                    "requestedLevel": "extra-high",
+                    "resolvedLabel": "Extra High",
+                    "observedModelLabel": "GPT-6 Pro",
+                    "verified": true,
+                    "observation": {"selectedLevel": "extra-high"}
+                }
+            }
+        });
+        let mut out = json!({});
+        add_summaries(&mut out, &meta);
+        assert_eq!(out["modelSelection"]["observedLabel"], "GPT-6 Pro");
+        assert_eq!(out["thinkingSelection"]["observedModelLabel"], "GPT-6 Pro");
+        assert_eq!(out["thinkingSelection"]["observedLevel"], "extra-high");
+
+        let minimal = json!({
+            "status": "completed",
+            "browser": {
+                "modelSelection": {"resolvedLabel": "GPT-6", "verified": true},
+                "thinkingSelection": {"resolvedLabel": "Pro", "verified": true}
+            }
+        });
+        let mut out_min = json!({});
+        add_summaries(&mut out_min, &minimal);
+        assert!(out_min["modelSelection"].get("observedLabel").is_none());
+        assert!(out_min["thinkingSelection"].get("observedLevel").is_none());
     }
 }
 #[cfg(test)]
