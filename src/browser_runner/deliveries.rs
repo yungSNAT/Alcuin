@@ -520,7 +520,9 @@ async fn collect_delivery_inventory(
     let saved=async {
         let mut saved=previous;
         let mut settled_image_failure=false;
-        for (kind,candidate) in candidates {
+        let mut active = true;
+        let mut pending = candidates.into_iter();
+        while active && let Some((kind, candidate)) = pending.next() {
             outcome.require(&store.require(id)?,witness,None,cancel)?;
             let raw=candidate["url"].as_str().unwrap();
             let url=if raw=="browser-download" {Value::Null}else{json!(browser_download::download_url(raw)?.as_str())};
@@ -534,38 +536,36 @@ async fn collect_delivery_inventory(
             browser::require_original_source_pair(&current_meta,&current)?;
             if kind=="image" && browser_download::image_type(&bytes).is_none() {
                 owner.discard_non_image(row["guid"].as_str().context("Owned download GUID missing")?,&bytes)?;
-                if !buttons {settled_image_failure=true;saved.push(json!({"kind":"warning","code":"image-download-failed","message":"Generated image download returned no verified image signature","fallbackAllowed":true}));outcome.update(store,id,witness,cancel,|current|Ok(Some(json!({"artifacts":sessions::merge_artifacts(&current["artifacts"],&json!(saved),&metadata["artifacts"])}))))?;break;}
+                if !buttons {
+                    settled_image_failure = true;
+                    let warning = json!({"kind":"warning","code":"image-download-failed","message":"Generated image download returned no verified image signature","fallbackAllowed":true});
+                    record_artifact_warning(store, id, witness, outcome, &mut saved, &metadata, warning, cancel)?;
+                    break;
+                }
                 continue;
             }
             let suggested=row["suggestedFilename"].as_str().unwrap_or("download.bin");
             let name=candidate["filename"].as_str().filter(|s|!s.is_empty()).unwrap_or(suggested);
             let origin=json!({"mode":"local","targetId":target.id(),"frameId":row["frameId"],"downloadGuid":row["guid"],"assistantMessageId":observed["lastAssistantMessageId"],"assistantTurnId":observed["lastAssistantTurnId"]});
-            let mut image_candidate=candidate.clone();image_candidate["origin"]=origin.clone();
-            if buttons {image_candidate["alt"]=candidate["label"].clone();}
-            let mut publication=None;
-            let mut automatic_save_error=None;
-            outcome.update(store,id,witness,cancel,|current| {
-                let result=if kind=="image" {image_delivery.publish(&bytes,&image_candidate,cancel)}else{browser_download::publish_download(&bytes,&directory,name,false,cancel)};
-                let manifest=match result {
-                    Ok(manifest)=>manifest,
-                    Err(error) if kind=="image"&&!image_delivery.requested&&!cancel.is_cancelled()=>{automatic_save_error=Some(error);return Ok(None)},
-                    Err(error)=>return Err(error),
-                };
-                let mut manifest=manifest;
-                if kind=="file" {manifest["sourceUrl"]=candidate["url"].clone();manifest["filename"]=json!(name);manifest["candidateId"]=candidate["candidateId"].clone();}
-                if buttons {image_delivery.record_button_image(&image_candidate);}
-                manifest["origin"]=origin;
-                owner.publication_confirmed(row["guid"].as_str().unwrap(),&manifest)?;
-                publication=Some(manifest.clone());
-                Ok(Some(json!({"artifacts":sessions::merge_artifacts(&current["artifacts"],&json!([manifest]),&Value::Null)})))
-            })?;
-            if let Some(error)=automatic_save_error {
-                saved.push(json!({"kind":"warning","code":"image-download-failed","message":error.to_string(),"fallbackAllowed":false}));
-                outcome.update(store,id,witness,cancel,|current|Ok(Some(json!({"artifacts":sessions::merge_artifacts(&current["artifacts"],&json!(saved),&metadata["artifacts"])}))))?;
-                break;
-            }
-            let manifest=publication.context("Artifact publication produced no receipt")?;
-            saved.push(manifest.clone());
+            let guid = row["guid"].as_str().unwrap();
+            active = publish_downloaded_candidate(
+                store,
+                id,
+                witness,
+                outcome,
+                &metadata,
+                &mut image_delivery,
+                &directory,
+                kind,
+                buttons,
+                &candidate,
+                name,
+                origin,
+                &bytes,
+                |manifest| owner.publication_confirmed(guid, manifest),
+                &mut saved,
+                cancel,
+            )?;
         }
         if (!image_delivery.generated.is_empty() || image_delivery.has_saved_images()) && !(image_delivery.requested && settled_image_failure && !image_delivery.has_saved_images()) {
             image_delivery.require_complete(&saved)?;
@@ -577,11 +577,114 @@ async fn collect_delivery_inventory(
     if finished.is_ok() {
         outcome.download_settled(store, id, witness)?;
     }
+    settle_download_outcome(
+        store, id, witness, outcome, &metadata, saved, finished, cancel,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_artifact_warning(
+    store: &SessionStore,
+    id: &str,
+    witness: &ExecutionWitness,
+    outcome: &OutcomeWitness,
+    saved: &mut Vec<Value>,
+    metadata: &Value,
+    warning: Value,
+    cancel: &CancellationToken,
+) -> Result<()> {
+    saved.push(warning);
+    outcome.update(store, id, witness, cancel, |current| {
+        Ok(Some(json!({
+            "artifacts": sessions::merge_artifacts(&current["artifacts"], &json!(saved), &metadata["artifacts"])
+        })))
+    })?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn publish_downloaded_candidate(
+    store: &SessionStore,
+    id: &str,
+    witness: &ExecutionWitness,
+    outcome: &OutcomeWitness,
+    metadata: &Value,
+    image_delivery: &mut ImageDelivery,
+    directory: &Path,
+    kind: &str,
+    buttons: bool,
+    candidate: &Value,
+    name: &str,
+    origin: Value,
+    bytes: &[u8],
+    mut on_confirmed: impl FnMut(&Value) -> Result<()>,
+    saved: &mut Vec<Value>,
+    cancel: &CancellationToken,
+) -> Result<bool> {
+    let mut image_candidate = candidate.clone();
+    image_candidate["origin"] = origin.clone();
+    if buttons {
+        image_candidate["alt"] = candidate["label"].clone();
+    }
+    let mut publication = None;
+    let mut automatic_save_error = None;
+    outcome.update(store, id, witness, cancel, |current| {
+        let result = if kind == "image" {
+            image_delivery.publish(bytes, &image_candidate, cancel)
+        } else {
+            browser_download::publish_download(bytes, directory, name, false, cancel)
+        };
+        let mut manifest = match result {
+            Ok(manifest) => manifest,
+            Err(error) if kind == "image" && !image_delivery.requested && !cancel.is_cancelled() => {
+                automatic_save_error = Some(error);
+                return Ok(None);
+            }
+            Err(error) => return Err(error),
+        };
+        if kind == "file" {
+            manifest["sourceUrl"] = candidate["url"].clone();
+            manifest["filename"] = json!(name);
+            manifest["candidateId"] = candidate["candidateId"].clone();
+        }
+        if buttons {
+            image_delivery.record_button_image(&image_candidate);
+        }
+        manifest["origin"] = origin.clone();
+        on_confirmed(&manifest)?;
+        publication = Some(manifest.clone());
+        Ok(Some(json!({
+            "artifacts": sessions::merge_artifacts(&current["artifacts"], &json!([manifest]), &Value::Null)
+        })))
+    })?;
+    if let Some(error) = automatic_save_error {
+        let warning = json!({"kind":"warning","code":"image-download-failed","message":error.to_string(),"fallbackAllowed":false});
+        let m = metadata;
+        record_artifact_warning(store, id, witness, outcome, saved, m, warning, cancel)?;
+        return Ok(false);
+    }
+    let manifest = publication.context("Artifact publication produced no receipt")?;
+    saved.push(manifest);
+    Ok(true)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn settle_download_outcome(
+    store: &SessionStore,
+    id: &str,
+    witness: &ExecutionWitness,
+    outcome: &OutcomeWitness,
+    metadata: &Value,
+    saved: Result<Vec<Value>>,
+    finished: Result<Option<String>>,
+    cancel: &CancellationToken,
+) -> Result<Vec<Value>> {
     match (saved, finished) {
         (Ok(mut saved), Ok(warning)) => {
             if let Some(warning) = warning {
-                saved.push(json!({"kind":"warning","code":"artifact-staging-cleanup-failed","message":warning}));
-                outcome.update(store,id,witness,cancel,|current|Ok(Some(json!({"artifacts":sessions::merge_artifacts(&current["artifacts"],&json!(saved),&metadata["artifacts"])}))))?;
+                let note = json!({"kind":"warning","code":"artifact-staging-cleanup-failed","message":warning});
+                let m = metadata;
+                record_artifact_warning(store, id, witness, outcome, &mut saved, m, note, cancel)?;
             }
             Ok(saved)
         }

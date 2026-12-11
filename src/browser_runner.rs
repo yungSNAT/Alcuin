@@ -287,10 +287,8 @@ fn prepare_with_base(
         None => plan.composer_text.clone(),
     };
     private_dir(store.home())?;
-    let lock = DirectoryLock::acquire(
-        &store.home().join("dispatch-admission.lock"),
-        Duration::from_secs(10),
-    )?;
+    let lock_path = store.home().join("dispatch-admission.lock");
+    let lock = DirectoryLock::acquire(&lock_path, Duration::from_secs(10))?;
     if source.is_none() && request.options["force"] != true {
         // The API guard's rule: the trimmed prompt and follow-ups, refused as DuplicatePrompt.
         // A run whose worker and controller are verifiably dead no longer counts as running.
@@ -370,10 +368,8 @@ fn prepare_with_base(
         .chain(end_marker.map(|marker| ("endMarker".to_owned(), json!(marker))))
         .collect(),
     };
-    atomic_json(
-        &store.directory(id)?.join("browser-request.json"),
-        &committed,
-    )?;
+    let request_path = store.directory(id)?.join("browser-request.json");
+    atomic_json(&request_path, &committed)?;
     plan.cleanup()?;
     lock.release()?;
     Ok(meta)
@@ -492,17 +488,23 @@ fn fail_owned(
         .context("Browser model record is unavailable")?
         .to_owned();
     store.update_session_and_model(id, &model, |meta, run| {
-        if witness.require(meta).is_err()
-            || sessions::terminal(meta["status"].as_str().unwrap_or(""))
-        {
-            return Ok(None);
-        }
-        let changes = decide(meta);
-        let model_patch = run
-            .is_none_or(|run| !sessions::terminal(run["status"].as_str().unwrap_or("")))
-            .then(|| terminal_model_patch(&changes));
-        Ok(Some((changes, model_patch)))
+        Ok(fail_owned_transition(witness, meta, run, decide))
     })
+}
+fn fail_owned_transition(
+    witness: &ExecutionWitness,
+    meta: &Value,
+    run: Option<&Value>,
+    decide: impl FnOnce(&Value) -> Value,
+) -> Option<(Value, Option<Value>)> {
+    if witness.require(meta).is_err() || sessions::terminal(meta["status"].as_str().unwrap_or("")) {
+        return None;
+    }
+    let changes = decide(meta);
+    let model_patch = run
+        .is_none_or(|run| !sessions::terminal(run["status"].as_str().unwrap_or("")))
+        .then(|| terminal_model_patch(&changes));
+    Some((changes, model_patch))
 }
 /// Reference connection-lost error: a DevTools transport that closed under the run is classified
 /// by the liveness probe and reported in the reference wording. The run is never replayed.
@@ -631,17 +633,12 @@ pub(crate) async fn settle_deferred_fresh(store: &SessionStore, session: Option<
                 .await;
             continue;
         }
-        let disposal = match connection.settle_fresh(Duration::from_secs(5)).await {
-            Ok(()) => json!({"version":1,"disposition":"removed"}),
-            Err(error) => json!({"version":1,"disposition":"retained","reason":error.to_string()}),
-        };
-        if let Err(error) = connection
+        let fresh = connection.settle_fresh(Duration::from_secs(5)).await;
+        let disconnected = connection
             .browser
             .disconnect_and_wait(Duration::from_secs(1))
-            .await
-        {
-            eprintln!("Deferred Chrome connection cleanup remains pending: {error:#}");
-        }
+            .await;
+        let disposal = deferred_fresh_disposal(fresh, disconnected);
         // The session is already terminal; this records cleanup only.
         if let Err(error) = store.update_until(&id, std::time::Instant::now() + Duration::from_secs(1), |current| {
             Ok(Some(json!({"browser":merge_object(&current["browser"], &json!({"runtime":fresh_disposal_runtime(current,&disposal)}))})))
@@ -659,6 +656,16 @@ pub(crate) async fn settle_deferred_fresh(store: &SessionStore, session: Option<
         }
         settle_hinted_idle(store, id, false).await;
     }
+}
+fn deferred_fresh_disposal(fresh: Result<()>, disconnected: Result<()>) -> Value {
+    let disposal = match fresh {
+        Ok(()) => json!({"version":1,"disposition":"removed"}),
+        Err(error) => json!({"version":1,"disposition":"retained","reason":error.to_string()}),
+    };
+    if let Err(error) = disconnected {
+        eprintln!("Deferred Chrome connection cleanup remains pending: {error:#}");
+    }
+    disposal
 }
 /// A borrowed run's retired answer tab may have been the last page holding its
 /// launching session's idle browser open. Retry that launcher through the profile
@@ -730,12 +737,28 @@ pub(crate) async fn settle_borrowed_run(
         }
     }
 }
+trait IdleCleanup {
+    fn has_idle_startup(&self) -> bool;
+    fn retain_process(&mut self) -> Result<()>;
+    fn settle_idle(&mut self, timeout: Duration) -> impl std::future::Future<Output = Result<()>>;
+}
+impl IdleCleanup for crate::browser_chrome::ChromeConnection {
+    fn has_idle_startup(&self) -> bool {
+        self.has_idle_startup()
+    }
+    fn retain_process(&mut self) -> Result<()> {
+        self.retain_process()
+    }
+    async fn settle_idle(&mut self, timeout: Duration) -> Result<()> {
+        self.settle_idle(timeout).await
+    }
+}
 /// An idle persistent launch is a separate lifetime from disposable profile
 /// deletion. Deferred provider attempts get here only after parent completion.
-async fn settle_completed_idle(
+async fn settle_completed_idle<C: IdleCleanup>(
     store: &SessionStore,
     id: &str,
-    connection: &mut crate::browser_chrome::ChromeConnection,
+    connection: &mut C,
     grace: bool,
 ) -> bool {
     if !connection.has_idle_startup() {
@@ -851,18 +874,8 @@ pub(crate) async fn settle_saved_idle_now(
     {
         return None;
     }
-    let (outcome, pending) =
-        match crate::browser_chrome::retire_saved_idle(store, id, Duration::from_secs(5)).await {
-            Ok(Some(value)) => (Ok(value), None),
-            Ok(None) => return None,
-            Err(error) => {
-                eprintln!("Persistent Chrome disposal remains pending: {error:#}");
-                (
-                    Err(format!("{error:#}")),
-                    crate::browser_chrome::ExitPending::of(&error),
-                )
-            }
-        };
+    let retired = crate::browser_chrome::retire_saved_idle(store, id, Duration::from_secs(5)).await;
+    let (outcome, pending) = classify_saved_idle_outcome(retired)?;
     #[cfg(test)]
     if let Some(concurrent) = TEST_BEFORE_IDLE_RECEIPT.take() {
         concurrent();
@@ -880,12 +893,53 @@ pub(crate) async fn settle_saved_idle_now(
     }) {eprintln!("Persistent browser disposal receipt remains pending: {error:#}");}
     pending
 }
+fn classify_saved_idle_outcome(
+    result: Result<Option<Value>>,
+) -> Option<(
+    Result<Value, String>,
+    Option<crate::browser_chrome::ExitPending>,
+)> {
+    match result {
+        Ok(Some(value)) => Some((Ok(value), None)),
+        Ok(None) => None,
+        Err(error) => {
+            eprintln!("Persistent Chrome disposal remains pending: {error:#}");
+            Some((
+                Err(format!("{error:#}")),
+                crate::browser_chrome::ExitPending::of(&error),
+            ))
+        }
+    }
+}
+trait FreshCleanup {
+    fn is_fresh(&self) -> bool;
+    fn retain_process(&mut self) -> Result<()>;
+    fn release_fresh_for_saved_disposal(&mut self) -> Result<()>;
+}
+impl FreshCleanup for crate::browser_chrome::ChromeConnection {
+    fn is_fresh(&self) -> bool {
+        self.is_fresh()
+    }
+    fn retain_process(&mut self) -> Result<()> {
+        self.retain_process()
+    }
+    fn release_fresh_for_saved_disposal(&mut self) -> Result<()> {
+        self.release_fresh_for_saved_disposal()
+    }
+}
 /// Completed launches always use durable native exit evidence and the admission
 /// marker. The earlier child-kill path cannot recover a partly deleted profile.
 pub(crate) async fn settle_completed_fresh(
     store: &SessionStore,
     id: &str,
     connection: &mut crate::browser_chrome::ChromeConnection,
+) -> bool {
+    settle_completed_fresh_inner(store, id, connection).await
+}
+async fn settle_completed_fresh_inner<C: FreshCleanup>(
+    store: &SessionStore,
+    id: &str,
+    connection: &mut C,
 ) -> bool {
     if !connection.is_fresh() {
         return false;
@@ -926,26 +980,31 @@ pub(crate) async fn settle_completed_fresh(
 }
 /// Disposal is a separate receipt: a failed retry never changes the captured answer.
 pub(crate) async fn settle_saved_fresh(store: &SessionStore, id: &str) {
-    let Ok(saved) = store.stored_for_update(id) else {
-        return;
-    };
+    let _ = settle_saved_fresh_inner(store, id).await;
+}
+fn classify_saved_fresh_outcome(result: Result<Option<Value>>) -> Option<Result<Value, String>> {
+    match result {
+        Ok(Some(outcome)) => Some(Ok(outcome)),
+        Ok(None) => None,
+        Err(error) => {
+            eprintln!("Fresh Chrome disposal remains pending: {error:#}");
+            Some(Err(error.to_string()))
+        }
+    }
+}
+async fn settle_saved_fresh_inner(store: &SessionStore, id: &str) -> Option<()> {
+    let saved = store.stored_for_update(id).ok()?;
     let owner = &saved["browser"]["runtime"]["freshProfileOwner"];
     if !owner.is_object()
         || saved["status"] != "completed"
         || saved["browser"]["runtime"]["targetDispositionPending"] != false
         || saved["recoveryRequired"] == true
     {
-        return;
+        return None;
     }
-    let outcome =
-        match crate::browser_chrome::retire_saved_fresh(store, id, Duration::from_secs(5)).await {
-            Ok(Some(outcome)) => Ok(outcome),
-            Ok(None) => return,
-            Err(error) => {
-                eprintln!("Fresh Chrome disposal remains pending: {error:#}");
-                Err(error.to_string())
-            }
-        };
+    let retired =
+        crate::browser_chrome::retire_saved_fresh(store, id, Duration::from_secs(5)).await;
+    let outcome = classify_saved_fresh_outcome(retired)?;
     if let Err(error) = store.update_until(id, std::time::Instant::now() + Duration::from_secs(1), |current| {
         anyhow::ensure!(current["status"] == "completed"
             && current["browser"]["runtime"]["freshProfileOwner"] == *owner,
@@ -959,6 +1018,7 @@ pub(crate) async fn settle_saved_fresh(store: &SessionStore, id: &str) {
         };
         Ok(Some(json!({"browser":merge_object(&current["browser"], &json!({"runtime":fresh_disposal_runtime(current,&disposal)}))})))
     }) { eprintln!("Fresh Chrome disposal receipt remains pending: {error:#}"); }
+    Some(())
 }
 fn recovery_identity(metadata: &Value) -> Value {
     let mut identity = json!({});
@@ -1260,10 +1320,8 @@ fn complete(
     })?;
     store.update_session_and_model(id, model, |meta, run| {
         outcome.require(meta, witness, run, cancel)?;
-        let (status, response) = crate::browser_log::answer_outcome(
-            &run.map_or(Value::Null, |run| run["response"].clone()),
-            incomplete,
-        )?;
+        let prior = run.map_or(Value::Null, |run| run["response"].clone());
+        let (status, response) = crate::browser_log::answer_outcome(&prior, incomplete)?;
         let mut changes = changes(meta)?;
         changes["status"] = json!(status);
         if incomplete.is_some() {
@@ -1344,11 +1402,8 @@ fn save_transcript(
         }
     })?;
     if let Some(error) = failure {
-        store.append_log(
-            id,
-            Some(model),
-            &format!("[browser] Failed to save session artifact: {error:#}\n"),
-        )?;
+        let line = format!("[browser] Failed to save session artifact: {error:#}\n");
+        store.append_log(id, Some(model), &line)?;
     }
     Ok(())
 }
@@ -1377,13 +1432,8 @@ fn publish_answer(
         && let Some(file) = published["browser"]["requiredTextOutput"]["file"].as_str()
     {
         // Reference sessionRunner logs the saved answer before copying file artifacts.
-        outcome.log(
-            store,
-            id,
-            worker,
-            cancel,
-            &format!("Saved assistant output to {file}\n"),
-        )?;
+        let line = format!("Saved assistant output to {file}\n");
+        outcome.log(store, id, worker, cancel, &line)?;
     }
     let mut exported = vec![];
     outcome.update(store,id,worker,cancel,|current| {
@@ -1464,16 +1514,9 @@ fn reuse_published_capture(
                 .as_str()
                 .context("Saved output requested path missing")?,
         );
-        crate::browser_output::reuse_answer(
-            &saved["browser"]["requiredTextOutput"],
-            &destination,
-            &crate::browser_output::required_answer_bytes(
-                &saved["browser"]["requiredTextOutput"],
-                saved,
-                &bytes,
-            )?,
-            cancel,
-        )?;
+        let required = &saved["browser"]["requiredTextOutput"];
+        let expected = crate::browser_output::required_answer_bytes(required, saved, &bytes)?;
+        crate::browser_output::reuse_answer(required, &destination, &expected, cancel)?;
     } else {
         let source = captured_source_text(store, saved)?;
         let complete = image_answer_text(&source, &saved["browser"]["runtime"]["imageDelivery"])?;
@@ -1776,10 +1819,15 @@ async fn run_native_consultation(
                     let notice=format!("[browser] ChatGPT attempt {} stopped before sending anything ({error:#}); retrying once in a fresh tab as attempt {}.",first.child_id,retry.child_id);
                     eprintln!("{notice}");
                     store.append_log(id,initial["model"].as_str(),&format!("{notice}\n"))?;
-                    let ran=match start_owner(store,&retry.child_id,identity) {
-                        Ok(_) => Box::pin(run_native_prepared(store,&retry.child_id,environment,identity,cancel,CaptureBoundary::ParentAttempt,bootstrap)).await,
-                        Err(failed) => Err(failed),
-                    };
+                    let ran = run_child_attempt(
+                        store,
+                        &retry.child_id,
+                        environment,
+                        identity,
+                        cancel,
+                        bootstrap,
+                    )
+                    .await;
                     ran.with_context(||format!("{retained} ({error:#}); its single fresh-tab retry {} also failed",retry.child_id))?;
                     retry
                 } else {
@@ -1794,10 +1842,15 @@ async fn run_native_consultation(
                 };
                 let provider = alternate.provider.id();
                 eprintln!("[browser] ChatGPT attempt {} failed after bounded original-target recovery; consulting {provider} once in its separate profile.",first.child_id);
-                let ran=match start_owner(store,&alternate.child_id,identity) {
-                    Ok(_) => Box::pin(run_native_prepared(store,&alternate.child_id,environment,identity,cancel,CaptureBoundary::ParentAttempt,None)).await,
-                    Err(failed) => Err(failed),
-                };
+                let ran = run_child_attempt(
+                    store,
+                    &alternate.child_id,
+                    environment,
+                    identity,
+                    cancel,
+                    None,
+                )
+                .await;
                 if let Err(failed)=ran {
                     return Err(match parent.revert_unsent_switch(&format!("{provider}-not-sent")) {
                         Ok(()) => anyhow::anyhow!("ChatGPT failed and {provider} did not submit (the prompt may remain in its composer): {failed:#}. Recover ChatGPT attempt {} ({error:#}) read-only through this consultation; {provider} attempt {} is retained",first.child_id,alternate.child_id),
@@ -1854,6 +1907,175 @@ async fn run_native_consultation(
         // The consultation and its attempts are terminal now: close their tabs.
         crate::browser_retirement::close_failed_consultation(store, id).await;
     }
+    result
+}
+async fn run_child_attempt(
+    store: &SessionStore,
+    child_id: &str,
+    environment: &crate::config::Environment,
+    identity: &ProcessIdentity,
+    cancel: &CancellationToken,
+    bootstrap: Option<&crate::browser_auth::CookieBootstrap>,
+) -> Result<Value> {
+    start_owner(store, child_id, identity)?;
+    Box::pin(run_native_prepared(
+        store,
+        child_id,
+        environment,
+        identity,
+        cancel,
+        CaptureBoundary::ParentAttempt,
+        bootstrap,
+    ))
+    .await
+}
+fn log_signal_line(store: &SessionStore, session: &str, line: &str) {
+    eprintln!("{line}");
+    progress(store, session, line);
+}
+trait PreparedDisposal {
+    fn defer_copy_retirement(
+        &mut self,
+        timeout: Duration,
+    ) -> impl std::future::Future<Output = Result<()>>;
+    fn fresh_disposal_owner(&self, id: &str, identity: &ProcessIdentity) -> Result<Option<Value>>;
+    fn idle_disposal_owner(&self, id: &str, identity: &ProcessIdentity) -> Result<Option<Value>>;
+    fn record_idle_owner(&self, id: &str);
+}
+impl PreparedDisposal for crate::browser_chrome::ChromeConnection {
+    async fn defer_copy_retirement(&mut self, timeout: Duration) -> Result<()> {
+        self.defer_copy_retirement(timeout).await
+    }
+    fn fresh_disposal_owner(&self, id: &str, identity: &ProcessIdentity) -> Result<Option<Value>> {
+        self.fresh_disposal_owner(id, identity)
+    }
+    fn idle_disposal_owner(&self, id: &str, identity: &ProcessIdentity) -> Result<Option<Value>> {
+        self.idle_disposal_owner(id, identity)
+    }
+    fn record_idle_owner(&self, id: &str) {
+        self.record_idle_owner(id);
+    }
+}
+#[allow(clippy::too_many_arguments)]
+async fn prepare_connection_disposal<C: PreparedDisposal>(
+    store: &SessionStore,
+    id: &str,
+    witness: &ExecutionWitness,
+    identity: &ProcessIdentity,
+    capture: &CaptureBoundary,
+    timeout: Duration,
+    connection: &mut C,
+) -> Result<()> {
+    if capture.deferred() {
+        connection.defer_copy_retirement(timeout).await?;
+    }
+    if let Some(owner) = connection.fresh_disposal_owner(id, identity)? {
+        runtime_patch(store, id, witness, json!({"freshProfileOwner":owner}))?;
+    }
+    if let Some(owner) = connection.idle_disposal_owner(id, identity)? {
+        runtime_patch(store, id, witness, json!({"persistentBrowserOwner":owner}))?;
+        connection.record_idle_owner(id);
+    }
+    Ok(())
+}
+#[allow(clippy::too_many_arguments)]
+async fn finish_fresh_disposal(
+    store: &SessionStore,
+    id: &str,
+    witness: &ExecutionWitness,
+    config: &Value,
+    fresh_settled: Option<Result<Value>>,
+    durable_fresh: bool,
+    fresh: Result<()>,
+) {
+    if let Some(settled) = fresh_settled.filter(|_| !durable_fresh) {
+        let disposal = match &fresh {
+            Ok(()) if config["keepBrowser"] == true => json!({"version":1,"disposition":"kept"}),
+            Ok(()) => json!({"version":1,"disposition":"removed"}),
+            Err(error) => {
+                json!({"version":1,"disposition":"retained","reason":error.to_string()})
+            }
+        };
+        // A cleanup receipt never changes the run's own result.
+        if let Err(error) = settled
+            .and_then(|settled| fresh_profile_receipt(store, id, witness, &settled, disposal))
+        {
+            eprintln!("Fresh Chrome disposal receipt was not recorded: {error:#}");
+        }
+    }
+    if let Err(error) = &fresh {
+        eprintln!("Fresh Chrome retained with its profile: {error:#}");
+        settle_saved_fresh(store, id).await;
+    }
+}
+fn record_copied_disposal_and_warnings(
+    store: &SessionStore,
+    id: &str,
+    witness: &ExecutionWitness,
+    settled: Option<Result<Value>>,
+    disconnected: Result<()>,
+    disposed: Result<bool>,
+) {
+    if let Some(settled) = settled
+        && let Err(error) = settled.and_then(|settled| {
+            copied_cleanup_receipt(store, id, witness, &settled, matches!(disposed, Ok(true)))
+        })
+    {
+        eprintln!("Copied Chrome disposal receipt was not recorded: {error:#}");
+    }
+    // Connection/profile cleanup records its own failure; it never replaces the run's result.
+    if let Err(error) = disconnected {
+        eprintln!("Chrome connection cleanup remains pending: {error:#}");
+    }
+    if let Err(error) = disposed {
+        eprintln!("Copied Chrome disposal remains pending: {error:#}");
+    }
+}
+#[allow(clippy::too_many_arguments)]
+async fn settle_prepared_connection(
+    store: &SessionStore,
+    id: &str,
+    witness: &ExecutionWitness,
+    config: &Value,
+    capture: &CaptureBoundary,
+    mut connection: crate::browser_chrome::ChromeConnection,
+    fresh_or_idle: bool,
+    result: Result<Value>,
+) -> Result<Value> {
+    if capture.deferred() && result.is_ok() && fresh_or_idle && config["keepBrowser"] != true {
+        // A remote answer tab is retired only after client acknowledgement; dispose then.
+        crate::browser_chrome::defer_fresh(id, connection);
+        return result;
+    }
+    let fresh_settled = connection.is_fresh().then(|| store.stored_for_update(id));
+    let borrowed_browser = !connection.is_fresh();
+    let durable_fresh = settle_completed_fresh(store, id, &mut connection).await;
+    let fresh = if durable_fresh {
+        Ok(())
+    } else {
+        connection.settle_fresh(Duration::from_secs(5)).await
+    };
+    finish_fresh_disposal(
+        store,
+        id,
+        witness,
+        config,
+        fresh_settled,
+        durable_fresh,
+        fresh,
+    )
+    .await;
+    settle_borrowed_run(store, id, &mut connection, borrowed_browser, result.is_ok()).await;
+    settle_completed_idle(store, id, &mut connection, true).await;
+    // Reconciliation can update this run's retirement record. Capture that
+    // outcome before disposal so its cleanup receipt is not already stale.
+    let settled = connection.is_copied().then(|| store.stored_for_update(id));
+    let disconnected = connection
+        .browser
+        .disconnect_and_wait(Duration::from_secs(1))
+        .await;
+    let disposed = connection.dispose_copy().await;
+    record_copied_disposal_and_warnings(store, id, witness, settled, disconnected, disposed);
     result
 }
 async fn run_native_prepared(
@@ -1964,10 +2186,7 @@ async fn run_native_prepared(
                 config["manualLogin"] == true,
                 copying,
                 connection.signal_target(),
-                Box::new(move |line| {
-                    eprintln!("{line}");
-                    progress(&store, &session, line);
-                }),
+                Box::new(move |line| log_signal_line(&store, &session, line)),
             ))
         };
         for line in &configured.notes {
@@ -1979,104 +2198,55 @@ async fn run_native_prepared(
         // Connections and persistent processes are separate lifetimes. No borrowed process or
         // unretired target is killed on worker exit, cancellation or result publication failure.
         let result = async {
-        if capture.deferred() {
-            connection.defer_copy_retirement(limits.command.min(Duration::from_secs(2))).await?;
+            let defer_timeout = limits.command.min(Duration::from_secs(2));
+            prepare_connection_disposal(
+                store,
+                id,
+                &witness,
+                identity,
+                &capture,
+                defer_timeout,
+                &mut connection,
+            )
+            .await?;
+            execute_with_boundary(
+                store,
+                id,
+                profile,
+                connection.browser.clone(),
+                connection.endpoint.clone(),
+                identity,
+                &limits,
+                cancel,
+                &capture,
+                bootstrap,
+                connection.take_bootstrap_lock(),
+                connection.take_bootstrap_admission(),
+            )
+            .await
         }
-        if let Some(owner) = connection.fresh_disposal_owner(id, identity)? {
-            runtime_patch(store, id, &witness, json!({"freshProfileOwner":owner}))?;
-        }
-        if let Some(owner) = connection.idle_disposal_owner(id, identity)? {
-            runtime_patch(store, id, &witness, json!({"persistentBrowserOwner":owner}))?;
-            connection.record_idle_owner(id);
-        }
-        execute_with_boundary(
-            store,
-            id,
-            profile,
-            connection.browser.clone(),
-            connection.endpoint.clone(),
-            identity,
-            &limits,
-            cancel,
-            &capture,
-            bootstrap,
-            connection.take_bootstrap_lock(),
-            connection.take_bootstrap_admission(),
-        )
-        .await
-        }.await;
+        .await;
         if result.is_ok() {
             termination.complete();
         }
-        if capture.deferred()
-            && result.is_ok()
-            && (connection.is_fresh() || connection.has_idle_startup())
-            && config["keepBrowser"] != true
-        {
-            // A remote answer tab is retired only after client acknowledgement; dispose then.
-            crate::browser_chrome::defer_fresh(id, connection);
-            return result;
-        }
-        let fresh_settled = connection
-            .is_fresh()
-            .then(|| store.stored_for_update(id));
-        let borrowed_browser = !connection.is_fresh();
-        let durable_fresh = settle_completed_fresh(store, id, &mut connection).await;
-        let fresh = if durable_fresh { Ok(()) } else { connection.settle_fresh(Duration::from_secs(5)).await };
-        if let Some(settled) = fresh_settled.filter(|_| !durable_fresh) {
-            let disposal = match &fresh {
-                Ok(()) if config["keepBrowser"] == true => json!({"version":1,"disposition":"kept"}),
-                Ok(()) => json!({"version":1,"disposition":"removed"}),
-                Err(error) => {
-                    json!({"version":1,"disposition":"retained","reason":error.to_string()})
-                }
-            };
-            // A cleanup receipt never changes the run's own result.
-            if let Err(error) = settled
-                .and_then(|settled| fresh_profile_receipt(store, id, &witness, &settled, disposal))
-            {
-                eprintln!("Fresh Chrome disposal receipt was not recorded: {error:#}");
-            }
-        }
-        if let Err(error) = &fresh {
-            eprintln!("Fresh Chrome retained with its profile: {error:#}");
-            settle_saved_fresh(store, id).await;
-        }
-        settle_borrowed_run(store, id, &mut connection, borrowed_browser, result.is_ok()).await;
-        settle_completed_idle(store,id,&mut connection,true).await;
-        // Reconciliation can update this run's retirement record. Capture that
-        // outcome before disposal so its cleanup receipt is not already stale.
-        let settled = connection.is_copied().then(|| store.stored_for_update(id));
-        let disconnected = connection
-            .browser
-            .disconnect_and_wait(Duration::from_secs(1))
-            .await;
-        let disposed = connection.dispose_copy().await;
-        if let Some(settled) = settled
-            && let Err(error) = settled.and_then(|settled| {
-                copied_cleanup_receipt(store, id, &witness, &settled, matches!(disposed, Ok(true)))
-            })
-        {
-            eprintln!("Copied Chrome disposal receipt was not recorded: {error:#}");
-        }
-        // Connection/profile cleanup records its own failure; it never replaces the run's result.
-        if let Err(error) = disconnected {
-            eprintln!("Chrome connection cleanup remains pending: {error:#}");
-        }
-        if let Err(error) = disposed {
-            eprintln!("Copied Chrome disposal remains pending: {error:#}");
-        }
-        result
+        let fresh_or_idle = connection.is_fresh() || connection.has_idle_startup();
+        settle_prepared_connection(
+            store,
+            id,
+            &witness,
+            config,
+            &capture,
+            connection,
+            fresh_or_idle,
+            result,
+        )
+        .await
     }
     .await;
     crate::perf::phase_end(u8::from(result.is_ok()));
     if let Err(error) = &result {
-        fail_owned(
-            store,
-            id,
-            &witness,
-            |meta| json!({"status":if cancel.is_cancelled(){"cancelled"}else{"error"},"completedAt":timestamp(),"errorMessage":error.to_string(),"recoveryRequired":meta["recoveryRequired"]==true||meta.get("dispatch").is_some()||meta["browser"]["runtime"].get("chromeTargetId").is_some()}),
-        )?;
+        let decide = |meta: &Value| json!({"status":if cancel.is_cancelled(){"cancelled"}else{"error"},"completedAt":timestamp(),"errorMessage":error.to_string(),"recoveryRequired":meta["recoveryRequired"]==true||meta.get("dispatch").is_some()||meta["browser"]["runtime"].get("chromeTargetId").is_some()});
+        fail_owned(store, id, &witness, decide)?;
     }
     result
 }
@@ -2223,12 +2393,9 @@ async fn execute_with_boundary(
         progress(store, id, &line);
     }
     if cancel.is_cancelled() {
-        patch(
-            store,
-            id,
-            &witness,
-            json!({"status":"cancelled","completedAt":timestamp(),"recoveryRequired":false}),
-        )?;
+        let cancelled =
+            json!({"status":"cancelled","completedAt":timestamp(),"recoveryRequired":false});
+        patch(store, id, &witness, cancelled)?;
         bail!("Browser cancelled before allocation");
     }
     if startup.is_none() {
@@ -2280,15 +2447,21 @@ async fn execute_with_boundary(
             let cleanup = lease
                 .release_unissued(std::time::Instant::now() + Duration::from_secs(1))
                 .await;
-            fail_owned(store,id,&witness,|current| {
-                let mut runtime=current["browser"]["runtime"].clone();
-                if let Err(cleanup)=&cleanup {
-                    runtime["admissionCleanupWarning"]=json!(cleanup.to_string());
-                    runtime["tabLeaseId"]=json!(lease.id());
-                    runtime["profileDir"]=json!(profile.path());
-                }
-                json!({"status":if cancel.is_cancelled(){"cancelled"}else{"error"},"completedAt":timestamp(),"errorMessage":error.to_string(),"errorPhase":"browser-pre-allocation","recoveryRequired":current["recoveryRequired"]==true||cleanup.is_err(),"browser":merge_object(&current["browser"],&json!({"runtime":runtime}))})
-            }).map_err(|persistence|anyhow::anyhow!("{error:#}; pre-allocation failure persistence failed: {persistence:#}"))?;
+            fail_owned(store, id, &witness, |current| {
+                pre_allocation_failure_patch(
+                    current,
+                    lease.id(),
+                    profile.path(),
+                    cancel.is_cancelled(),
+                    &error,
+                    &cleanup,
+                )
+            })
+            .map_err(|persistence| {
+                anyhow::anyhow!(
+                    "{error:#}; pre-allocation failure persistence failed: {persistence:#}"
+                )
+            })?;
             return Err(error);
         }
     };
@@ -2369,28 +2542,7 @@ async fn execute_with_boundary(
         )
         .await;
         let result = classify_connection_loss(store, id, &target, &endpoint, cancel, result).await;
-        if let Err(error) = &result {
-            let saved = fail_owned(store, id, &witness, |current| {
-                let dispatch = current
-                    .get("dispatch")
-                    .map(|v| merge_object(v, &json!({"state":"uncertain"})))
-                    .unwrap_or_else(
-                        || json!({"state":"not-started","reservationId":committed.reservation_id}),
-                    );
-                // A borrowed renderer may need manual cleanup even when no send started.
-                let mut failed = json!({"status":if cancel.is_cancelled(){"cancelled"}else{"error"},"completedAt":timestamp(),"errorMessage":error.to_string(),"recoveryRequired":current["recoveryRequired"]==true||current.get("dispatch").is_some(),"dispatch":dispatch});
-                if let Some(lost) = ConnectionLost::record(error) {
-                    failed["error"] = lost;
-                }
-                failed
-            });
-            if let Err(persistence) = saved {
-                return result.map_err(|original| {
-                    anyhow::anyhow!("{original:#}; error state persistence failed: {persistence:#}")
-                });
-            }
-        }
-        return result;
+        return persist_run_failure(store, id, &witness, &committed, None, cancel, result);
     }
     let acquisition = TargetAcquisition::for_browser(store.home(), &endpoint.host, endpoint.port);
     let mut target = match acquisition
@@ -2424,18 +2576,73 @@ async fn execute_with_boundary(
     )
     .await;
     let result = classify_connection_loss(store, id, &target, &endpoint, cancel, result).await;
+    persist_run_failure(
+        store,
+        id,
+        &witness,
+        &committed,
+        Some(target.id()),
+        cancel,
+        result,
+    )
+}
+fn pre_allocation_failure_patch(
+    current: &Value,
+    lease_id: &str,
+    profile_path: &Path,
+    cancelled: bool,
+    error: &anyhow::Error,
+    cleanup: &Result<()>,
+) -> Value {
+    let mut runtime = current["browser"]["runtime"].clone();
+    if let Err(cleanup) = cleanup {
+        runtime["admissionCleanupWarning"] = json!(cleanup.to_string());
+        runtime["tabLeaseId"] = json!(lease_id);
+        runtime["profileDir"] = json!(profile_path);
+    }
+    json!({
+        "status": if cancelled { "cancelled" } else { "error" },
+        "completedAt": timestamp(),
+        "errorMessage": error.to_string(),
+        "errorPhase": "browser-pre-allocation",
+        "recoveryRequired": current["recoveryRequired"] == true || cleanup.is_err(),
+        "browser": merge_object(&current["browser"], &json!({"runtime": runtime})),
+    })
+}
+fn persist_run_failure(
+    store: &SessionStore,
+    id: &str,
+    witness: &ExecutionWitness,
+    committed: &BrowserRequest,
+    owned_target_id: Option<&str>,
+    cancel: &CancellationToken,
+    result: Result<Value>,
+) -> Result<Value> {
     if let Err(error) = &result {
-        let saved = fail_owned(store, id, &witness, |current| {
+        let saved = fail_owned(store, id, witness, |current| {
             let dispatch = current
                 .get("dispatch")
                 .map(|v| merge_object(v, &json!({"state":"uncertain"})))
                 .unwrap_or_else(
                     || json!({"state":"not-started","reservationId":committed.reservation_id}),
                 );
-            let retired = current["browser"]["runtime"]["targetDispositionPending"] == false
-                && current["browser"]["runtime"]["chromeTargetId"] == target.id()
-                && current["browser"]["runtime"]["targetRetiredAt"].is_string();
-            let mut failed = json!({"status":if cancel.is_cancelled(){"cancelled"}else{"error"},"completedAt":timestamp(),"errorMessage":error.to_string(),"recoveryRequired":!retired,"dispatch":dispatch});
+            let recovery_required = match owned_target_id {
+                Some(target_id) => {
+                    let retired = current["browser"]["runtime"]["targetDispositionPending"]
+                        == false
+                        && current["browser"]["runtime"]["chromeTargetId"] == target_id
+                        && current["browser"]["runtime"]["targetRetiredAt"].is_string();
+                    !retired
+                }
+                None => current["recoveryRequired"] == true || current.get("dispatch").is_some(),
+            };
+            let mut failed = json!({
+                "status": if cancel.is_cancelled() { "cancelled" } else { "error" },
+                "completedAt": timestamp(),
+                "errorMessage": error.to_string(),
+                "recoveryRequired": recovery_required,
+                "dispatch": dispatch,
+            });
             if let Some(lost) = ConnectionLost::record(error) {
                 failed["error"] = lost;
             }
@@ -2597,12 +2804,8 @@ async fn send_owned_turn_inner(
             cancel,
         )
         .await?;
-        runtime_patch(
-            store,
-            id,
-            witness,
-            json!({"researchTargetBaseline":{"version":1,"pageTargetId":target.id(),"submissionOwner":reservation.owner(),"targetIds":baseline.target_keys}}),
-        )?;
+        let fields = json!({"researchTargetBaseline":{"version":1,"pageTargetId":target.id(),"submissionOwner":reservation.owner(),"targetIds":baseline.target_keys}});
+        runtime_patch(store, id, witness, fields)?;
         prepared.check(reservation, limits.command, cancel).await?;
     }
     let mut snapshot = browser_commit::capture_snapshot(
@@ -2684,12 +2887,8 @@ async fn send_owned_turn_inner(
         cancel,
         |conversation| {
             let url = format!("https://chatgpt.com/c/{conversation}");
-            runtime_patch(
-                store,
-                id,
-                witness,
-                json!({"tabUrl":url,"conversationId":conversation}),
-            )?;
+            let fields = json!({"tabUrl":url,"conversationId":conversation});
+            runtime_patch(store, id, witness, fields)?;
             target.lease().update(&json!({"tabUrl":url}))
         },
     )
@@ -2711,12 +2910,8 @@ async fn send_owned_turn_inner(
                     cancel,
                     |conversation| {
                         let url = format!("https://chatgpt.com/c/{conversation}");
-                        runtime_patch(
-                            store,
-                            id,
-                            witness,
-                            json!({"tabUrl":url,"conversationId":conversation}),
-                        )?;
+                        let fields = json!({"tabUrl":url,"conversationId":conversation});
+                        runtime_patch(store, id, witness, fields)?;
                         target.lease().update(&json!({"tabUrl":url}))
                     },
                 )
@@ -2761,14 +2956,8 @@ async fn send_owned_turn_inner(
         metadata["dispatch"] == acknowledged,
         "Acknowledged dispatch changed before outcome observation"
     );
-    let outcome = OutcomeWitness::capture(
-        &metadata,
-        target,
-        endpoint,
-        &receipt,
-        &committed.options_sha256,
-        authority,
-    )?;
+    let opts = &committed.options_sha256;
+    let outcome = OutcomeWitness::capture(&metadata, target, endpoint, &receipt, opts, authority)?;
     Ok((receipt, outcome))
 }
 #[allow(clippy::too_many_arguments)] // Keep the durable request, session and target witnesses explicit.
@@ -2790,12 +2979,8 @@ async fn run_owned(
     let deferred_reconciliation = startup.is_some();
     // Persist the exact allocation before navigating. A crash never loses its ownership anchor.
     let claim_id = Uuid::new_v4().to_string();
-    runtime_patch(
-        store,
-        id,
-        witness,
-        json!({"tabLeaseId":target.lease().id(),"profileDir":target.lease().profile().path(),"chromeHost":endpoint.host,"chromePort":endpoint.port,"chromeTargetId":target.id(),"browserWSEndpoint":endpoint.browser_ws_endpoint,"chromeBrowserWSEndpoint":endpoint.browser_ws_endpoint,"targetClaimId":claim_id,"allocationUncertain":false,"targetDispositionPending":true,"creatorPersistenceIncomplete":true}),
-    )?;
+    let fields = json!({"tabLeaseId":target.lease().id(),"profileDir":target.lease().profile().path(),"chromeHost":endpoint.host,"chromePort":endpoint.port,"chromeTargetId":target.id(),"browserWSEndpoint":endpoint.browser_ws_endpoint,"chromeBrowserWSEndpoint":endpoint.browser_ws_endpoint,"targetClaimId":claim_id,"allocationUncertain":false,"targetDispositionPending":true,"creatorPersistenceIncomplete":true});
+    runtime_patch(store, id, witness, fields)?;
     let creation = target
         .creation()
         .context("New browser run has no actual target creation evidence")?;
@@ -2805,12 +2990,8 @@ async fn run_owned(
     let journal = TargetJournal::open(store)?;
     let owned = json!({"host":endpoint.host,"port":endpoint.port,"targetId":target.id(),"browserWSEndpoint":endpoint.browser_ws_endpoint,"claimId":claim_id});
     let creator=journal.record_creation(creation,&owned,&ProcessIdentity::current()?,Some(id),Some(json!({"profileDir":crate::native_fs::canonical_wire_path(target.lease().profile().path())?,"id":target.lease().id()})))?;
-    runtime_patch(
-        store,
-        id,
-        witness,
-        json!({"ownedRecoveryTarget":merge_object(&owned,&json!({"creator":creator})),"creatorPersistenceIncomplete":false}),
-    )?;
+    let fields = json!({"ownedRecoveryTarget":merge_object(&owned,&json!({"creator":creator})),"creatorPersistenceIncomplete":false});
+    runtime_patch(store, id, witness, fields)?;
     target.require(limits.command, cancel).await?;
     let config = store.require(id)?["browser"]["config"].clone();
     if config["attachRunning"] != true
@@ -2875,12 +3056,8 @@ async fn run_owned(
                 return Err(error);
             }
         };
-        runtime_patch(
-            store,
-            id,
-            witness,
-            json!({"cookieBootstrap":{"applied":applied,"completedAt":timestamp()}}),
-        )?;
+        let fields = json!({"cookieBootstrap":{"applied":applied,"completedAt":timestamp()}});
+        runtime_patch(store, id, witness, fields)?;
         progress(store, id, &batch.applied_line(applied, &config));
         applied_cookies = applied as u64;
     }
@@ -2920,16 +3097,13 @@ async fn run_owned(
                 .await?;
         // Reference captureRuntimeSnapshot once the composer page is ready.
         automation_log(store, id, &format!("[browser] url = {url}"))?;
-        automation_log(
-            store,
-            id,
-            &format!(
-                "[reattach] chrome port={} host={} url={url} target={}",
-                endpoint.port,
-                endpoint.host,
-                target.id()
-            ),
-        )?;
+        let msg = format!(
+            "[reattach] chrome port={} host={} url={url} target={}",
+            endpoint.port,
+            endpoint.host,
+            target.id()
+        );
+        automation_log(store, id, &msg)?;
         reservation
     };
     let mut answer = String::new();
@@ -3102,11 +3276,7 @@ async fn retire_pre_navigation(
             "Pre-navigation creator or session changed"
         );
         runtime_patch(store, id, witness, json!({"preNavigationCleanupPending":true}))?;
-        journal.record_disposition(
-            creator,
-            "unknown",
-            "settled-pre-dispatch-close-pending",
-        )?;
+        journal.record_disposition(creator, "unknown", "settled-pre-dispatch-close-pending")?;
         let retiring = &mut *target;
         let expected_creator = creator;
         let disposed = journal.retire_settled_before_dispatch(creator, |deadline| async move {
@@ -3120,12 +3290,8 @@ async fn retire_pre_navigation(
         }).await?;
         anyhow::ensure!(disposed["decision"] == "retired" && disposed["absence"] == "confirmed-absent",
             "Pre-navigation target absence remains unconfirmed");
-        runtime_patch(
-            store,
-            id,
-            witness,
-            json!({"preNavigationCleanupPending":false,"targetDispositionPending":false,"targetRetiredAt":timestamp()}),
-        )?;
+        let fields = json!({"preNavigationCleanupPending":false,"targetDispositionPending":false,"targetRetiredAt":timestamp()});
+        runtime_patch(store, id, witness, fields)?;
         Ok::<_, anyhow::Error>(())
     }
     .await;
@@ -3186,12 +3352,8 @@ async fn settle_failed_owned_run(
                     .await
                     .with_context(|| format!("Pre-dispatch cleanup retry failed after {first}"))?;
             }
-            runtime_patch(
-                store,
-                id,
-                witness,
-                json!({"targetDispositionPending":false,"targetRetiredAt":timestamp()}),
-            )?;
+            let fields = json!({"targetDispositionPending":false,"targetRetiredAt":timestamp()});
+            runtime_patch(store, id, witness, fields)?;
             retire_inputs(store, id, committed)?;
             Ok::<_, anyhow::Error>(())
         }
@@ -3347,12 +3509,8 @@ async fn deliver(
         matches!(authority, TargetAuthority::Created(Some(_)))
             && crate::browser_turns::prompts(&store.require(id)?["options"])?.is_empty(),
     );
-    runtime_patch(
-        store,
-        id,
-        witness,
-        json!({"submissionOwner":reservation.owner()}),
-    )?;
+    let fields = json!({"submissionOwner":reservation.owner()});
+    runtime_patch(store, id, witness, fields)?;
     crate::perf::detail("composer-readiness", Some(crate::perf::current_turn()));
     let (_, nav) = if matches!(selection, Selection::Choose) {
         let (_, expected) = navigation_destination(config)?;
@@ -3371,35 +3529,20 @@ async fn deliver(
     } else {
         browser_dom::capture_navigation(reservation, limits.command, cancel).await?
     };
-    runtime_patch(
-        store,
-        id,
-        witness,
-        json!({"temporaryChat":{"verified":true,"source":"chatgpt-live-ui","capturedAt":timestamp()}}),
-    )?;
+    let fields = json!({"temporaryChat":{"verified":true,"source":"chatgpt-live-ui","capturedAt":timestamp()}});
+    runtime_patch(store, id, witness, fields)?;
     crate::perf::phase("mode-selection", None);
     let (model, thinking, effective) =
         choose_pair(store, id, reservation, selection, config, limits, cancel).await?;
-    let selected_level = match thinking.requested_level {
-        policy::ThinkingTime::Pro => "pro",
-        policy::ThinkingTime::ExtraHigh => "extra-high",
-        _ => bail!("Browser selection did not verify a permitted thinking effort"),
-    };
+    let selected_level = selected_thinking_label(thinking.requested_level)?;
     // Save the positively verified pair for later continuations. The original
     // options remain the immutable intent bound to browser-request.json.
     let current = store.require(id)?;
-    patch(
-        store,
-        id,
-        witness,
-        json!({"browser":merge_object(&current["browser"],&json!({"config":merge_object(&current["browser"]["config"],&json!({"thinkingTime":thinking.requested_level}))}))}),
-    )?;
-    runtime_patch(
-        store,
-        id,
-        witness,
-        json!({"modelSelection":model,"thinkingSelection":thinking,"effectiveModel":effective}),
-    )?;
+    let fields = json!({"browser":merge_object(&current["browser"],&json!({"config":merge_object(&current["browser"]["config"],&json!({"thinkingTime":thinking.requested_level}))}))});
+    patch(store, id, witness, fields)?;
+    let fields =
+        json!({"modelSelection":model,"thinkingSelection":thinking,"effectiveModel":effective});
+    runtime_patch(store, id, witness, fields)?;
     bringup.release()?;
     if deferred_reconciliation {
         crate::browser_retirement::reconcile(store, target.browser(), endpoint).await?;
@@ -3461,11 +3604,12 @@ async fn deliver(
     crate::perf::phase("capture", None);
     let initial_markdown =
         capture_markdown(store, id, witness, reservation, &observed, limits, cancel).await?;
+    let ow = &mut outcome_witness;
     remember_turn(
         store,
         id,
         witness,
-        &mut outcome_witness,
+        ow,
         &receipt,
         &observed,
         &initial_markdown,
@@ -3475,11 +3619,8 @@ async fn deliver(
     let sequential = !followups.is_empty();
     let total = followups.len();
     for (turn, prompt) in (1u64..).zip(followups) {
-        automation_log(
-            store,
-            id,
-            &format!("[browser] Sending follow-up {turn}/{total}"),
-        )?;
+        let msg = format!("[browser] Sending follow-up {turn}/{total}");
+        automation_log(store, id, &msg)?;
         let previous = CompletedTurn {
             dispatch: outcome_witness.dispatch.clone(),
             outcome: outcome_witness,
@@ -3563,15 +3704,9 @@ async fn deliver(
         let markdown =
             capture_markdown(store, id, witness, reservation, &observed, limits, cancel).await?;
         outcome_witness.require(&store.require(id)?, witness, None, cancel)?;
+        let ow = &mut outcome_witness;
         remember_turn(
-            store,
-            id,
-            witness,
-            &mut outcome_witness,
-            &receipt,
-            &observed,
-            &markdown,
-            cancel,
+            store, id, witness, ow, &receipt, &observed, &markdown, cancel,
         )?;
     }
     let markdown = if sequential {
@@ -3582,15 +3717,8 @@ async fn deliver(
     outcome_witness.require(&store.require(id)?, witness, None, cancel)?;
     let text = markdown.as_str();
     crate::perf::detail("output-metadata-persistence", None);
-    let mut receipt = capture_outcome(
-        store,
-        id,
-        witness,
-        &outcome_witness,
-        text,
-        Some(&observed),
-        cancel,
-    )?;
+    let (ow, obs) = (&outcome_witness, Some(&observed));
+    let mut receipt = capture_outcome(store, id, witness, ow, text, obs, cancel)?;
     collect_deliveries(
         store,
         id,
@@ -3720,11 +3848,8 @@ async fn prepare_first_turn(
                 "Fallback refused after cancellation or dispatch"
             );
             reservation.assert_active(limits.command, cancel).await?;
-            automation_log(
-                store,
-                id,
-                "[browser] Inline prompt too large; retrying with file uploads.",
-            )?;
+            let msg = "[browser] Inline prompt too large; retrying with file uploads.";
+            automation_log(store, id, msg)?;
             if !committed.upload_paths.is_empty() {
                 let uploads = store.require(id)?["browser"]["runtime"]["uploads"]
                     .as_array()
@@ -3736,12 +3861,9 @@ async fn prepare_first_turn(
                 );
                 browser_dom::reset_uploads(reservation, &uploads, nav, limits.command, cancel)
                     .await?;
-                runtime_patch(
-                    store,
-                    id,
-                    witness,
-                    json!({"uploads":[],"priorUploads":uploads,"fallbackUploadsCleared":true}),
-                )?;
+                let fields =
+                    json!({"uploads":[],"priorUploads":uploads,"fallbackUploadsCleared":true});
+                runtime_patch(store, id, witness, fields)?;
             }
             materialize_fallback(store, id, witness, committed, observed, cancel)?;
             let expectations = upload_inputs(
@@ -3805,12 +3927,8 @@ async fn resume_turn(
         cancel,
     )
     .await?;
-    runtime_patch(
-        store,
-        id,
-        witness,
-        json!({"submissionOwner":reservation.owner()}),
-    )?;
+    let fields = json!({"submissionOwner":reservation.owner()});
+    runtime_patch(store, id, witness, fields)?;
     crate::perf::phase("mode-selection", Some(turn));
     // The previous answer's view can still be remounting. Wait read-only for the live
     // predicate before the turn's first guarded step; only `true` lets the turn continue.
@@ -3885,6 +4003,13 @@ async fn profile_lock(
         })
 }
 /// The send already happened, so a failed release is reported, never the run's result.
+fn selected_thinking_label(level: policy::ThinkingTime) -> Result<&'static str> {
+    match level {
+        policy::ThinkingTime::Pro => Ok("pro"),
+        policy::ThinkingTime::ExtraHigh => Ok("extra-high"),
+        _ => bail!("Browser selection did not verify a permitted thinking effort"),
+    }
+}
 fn release_automation(lock: Option<DirectoryLock>) {
     if let Some(Err(error)) = lock.map(DirectoryLock::release) {
         eprintln!("[browser] Profile automation lock release failed: {error:#}");
@@ -4091,12 +4216,8 @@ async fn run_borrowed(
     let mut committed = committed.clone();
     let deferred_reconciliation = startup.is_some();
     let claim_id = Uuid::new_v4().to_string();
-    runtime_patch(
-        store,
-        id,
-        witness,
-        json!({"tabLeaseId":target.lease().id(),"profileDir":target.lease().profile().path(),"chromeHost":endpoint.host,"chromePort":endpoint.port,"chromeTargetId":target.id(),"browserWSEndpoint":endpoint.browser_ws_endpoint,"chromeBrowserWSEndpoint":endpoint.browser_ws_endpoint,"targetClaimId":claim_id,"allocationUncertain":false,"targetDispositionPending":false,"creatorPersistenceIncomplete":false,"borrowedTarget":{"host":endpoint.host,"port":endpoint.port,"targetId":target.id(),"browserWSEndpoint":endpoint.browser_ws_endpoint,"claimId":claim_id}}),
-    )?;
+    let fields = json!({"tabLeaseId":target.lease().id(),"profileDir":target.lease().profile().path(),"chromeHost":endpoint.host,"chromePort":endpoint.port,"chromeTargetId":target.id(),"browserWSEndpoint":endpoint.browser_ws_endpoint,"chromeBrowserWSEndpoint":endpoint.browser_ws_endpoint,"targetClaimId":claim_id,"allocationUncertain":false,"targetDispositionPending":false,"creatorPersistenceIncomplete":false,"borrowedTarget":{"host":endpoint.host,"port":endpoint.port,"targetId":target.id(),"browserWSEndpoint":endpoint.browser_ws_endpoint,"claimId":claim_id}});
+    runtime_patch(store, id, witness, fields)?;
     target.require(limits.command, cancel).await?;
     if let Some(startup) = startup {
         startup.release()?;
@@ -4134,12 +4255,8 @@ async fn run_borrowed(
                 "This Alcuin tab has active or uncertain ownership; choose another browser tab.",
             )?;
     patch(store, id, witness, json!({"recoveryRequired":true}))?;
-    runtime_patch(
-        store,
-        id,
-        witness,
-        json!({"borrowedCleanup":{"state":"pending","action":"Close or reload this exact borrowed tab if cleanup cannot be acknowledged."}}),
-    )?;
+    let fields = json!({"borrowedCleanup":{"state":"pending","action":"Close or reload this exact borrowed tab if cleanup cannot be acknowledged."}});
+    runtime_patch(store, id, witness, fields)?;
     let mut answer = String::new();
     let outcome = async {
         let Delivered { model, thinking, receipt, text, outcome: outcome_witness } = Box::pin(deliver(store, id, witness, &mut committed, target, endpoint, TargetAuthority::Borrowed, Selection::Verify, &config, &mut reservation, bringup, deferred_reconciliation, limits, cancel)).await?;
@@ -4292,11 +4409,10 @@ async fn retire_pre_dispatch(
         info["targetInfo"]["targetId"] == target.id() && info["targetInfo"]["type"] == "page",
         "Pre-dispatch target attachment changed"
     );
-    let navigation = browser_dom::navigation(
-        info["targetInfo"]["url"]
-            .as_str()
-            .context("Pre-dispatch target URL is missing")?,
-    )?;
+    let target_url = info["targetInfo"]["url"]
+        .as_str()
+        .context("Pre-dispatch target URL is missing")?;
+    let navigation = browser_dom::navigation(target_url)?;
     let intent = json!({"submissionOwner":reservation.owner(),"executionReservationId":request(store, creator["sessionId"].as_str().context("Missing pre-dispatch session")?)?.reservation_id,
         "navigation":navigation});
     let marker = journal.begin_pre_dispatch_retirement(creator, &intent)?;
@@ -4433,11 +4549,8 @@ fn capture_image_summary(
     let image = if crate::browser_turns::prompts(&metadata["options"])?.is_empty() {
         metadata["browser"]["runtime"]["imageDelivery"].clone()
     } else {
-        let deliveries = turn_image_deliveries(
-            store,
-            &metadata,
-            crate::browser_turns::saved(&metadata)?.len(),
-        )?;
+        let turns = crate::browser_turns::saved(&metadata)?.len();
+        let deliveries = turn_image_deliveries(store, &metadata, turns)?;
         let summary = ImageDelivery::combined_summary(&deliveries, &source);
         anyhow::ensure!(
             crate::browser_images::requested_destination(&metadata["options"])?.is_none()
@@ -4536,28 +4649,20 @@ async fn upload_inputs(
         };
         file.data_transfer = data_transfer;
         if data_transfer {
-            automation_log(
-                store,
-                id,
-                &format!("Transferring {} to remote browser...", file.name),
-            )?;
+            let msg = format!("Transferring {} to remote browser...", file.name);
+            automation_log(store, id, &msg)?;
         }
         let manifest = browser_dom::upload(reservation, &mut file, nav, timeout, cancel).await?;
         if data_transfer {
-            automation_log(
-                store,
-                id,
-                &format!(
-                    "File transferred: {} ({} bytes)",
-                    file.name, manifest["bytes"]
-                ),
-            )?;
+            let msg = format!(
+                "File transferred: {} ({} bytes)",
+                file.name, manifest["bytes"]
+            );
+            automation_log(store, id, &msg)?;
             automation_log(store, id, "Attachment queued")?;
         }
-        expectations.push(browser_dom::receipt_expectation(
-            &manifest,
-            file.generated_bundle,
-        )?);
+        let expectation = browser_dom::receipt_expectation(&manifest, file.generated_bundle)?;
+        expectations.push(expectation);
         store.update(id, |current| { witness.require(current)?; let mut uploads=current["browser"]["runtime"]["uploads"].as_array().cloned().unwrap_or_default(); uploads.push(manifest.clone()); Ok(Some(json!({"browser":merge_object(&current["browser"], &json!({"runtime":merge_object(&current["browser"]["runtime"], &json!({"uploads":uploads}))}))}))) })?;
     }
     if !request.upload_paths.is_empty() {
@@ -4603,12 +4708,12 @@ fn materialize_fallback(
                 })
             })
             .collect::<Result<Vec<_>>>()?;
-        let plan = BrowserPrompt::remote_fallback(
-            &files,
+        let (text, pending, tmp) = (
             &fallback.composer_text,
             fallback.pending_bundle,
-            &std::env::temp_dir(),
-        )?;
+            std::env::temp_dir(),
+        );
+        let plan = BrowserPrompt::remote_fallback(&files, text, pending, &tmp)?;
         return commit_fallback(store, id, witness, request, observed, plan, cancel);
     }
     let mut files = Vec::new();
@@ -4657,15 +4762,12 @@ fn materialize_fallback(
     let options = store.require(id)?["options"].clone();
     let mut upload_options = options.clone();
     upload_options["browserAttachments"] = json!("always");
-    let plan = BrowserPrompt::assemble(
-        &files,
-        options["prompt"]
-            .as_str()
-            .context("Fallback request lacks prompt")?,
-        options["system"].as_str(),
-        &upload_options,
-        &std::env::temp_dir(),
-    )?;
+    let prompt_text = options["prompt"]
+        .as_str()
+        .context("Fallback request lacks prompt")?;
+    let system_text = options["system"].as_str();
+    let tmp = std::env::temp_dir();
+    let plan = BrowserPrompt::assemble(&files, prompt_text, system_text, &upload_options, &tmp)?;
     if let Some(pending) = fallback.pending_bundle {
         anyhow::ensure!(
             plan.bundled
@@ -4933,13 +5035,10 @@ async fn capture_markdown(
         } else {
             "was missing"
         };
-        automation_log(
-            store,
-            id,
-            &format!(
-                "[browser] Markdown capture fallback: ChatGPT's Copy button {copy}; saved the answer's page text, which can lose Markdown formatting."
-            ),
-        )?;
+        let msg = format!(
+            "[browser] Markdown capture fallback: ChatGPT's Copy button {copy}; saved the answer's page text, which can lose Markdown formatting."
+        );
+        automation_log(store, id, &msg)?;
         Ok(text.into())
     }
 }
@@ -4960,11 +5059,8 @@ async fn wait_original_answer(
     cancel: &CancellationToken,
 ) -> Result<Value> {
     if crate::browser_images::requested_destination(&store.require(id)?["options"])?.is_some() {
-        automation_log(
-            store,
-            id,
-            "[browser] Waiting for ChatGPT generated image response.",
-        )?;
+        let msg = "[browser] Waiting for ChatGPT generated image response.";
+        automation_log(store, id, msg)?;
     }
     let context = read_recovery::Context::capture(
         store,
@@ -5211,14 +5307,11 @@ async fn wait_answer(
     let narrate = deep && !recovery;
     let mut progress_logged = started;
     if narrate {
-        automation_log(
-            store,
-            id,
-            &format!(
-                "Monitoring Deep Research (timeout: {}min)...",
-                (limits.answer.as_secs_f64() / 60.0).round()
-            ),
-        )?;
+        let msg = format!(
+            "Monitoring Deep Research (timeout: {}min)...",
+            (limits.answer.as_secs_f64() / 60.0).round()
+        );
+        automation_log(store, id, &msg)?;
     }
     loop {
         // A notice counts only across polls that reach the notice check, never across a stall:
@@ -5259,11 +5352,9 @@ async fn wait_answer(
             .await?;
             let activity = crate::browser_research::activity_receipt(&metadata);
             if narrate && read.research_observed && !research_observed {
-                automation_log(
-                    store,
-                    id,
-                    "[browser] Deep Research activity detected; waiting for plan auto-confirm...",
-                )?;
+                let msg =
+                    "[browser] Deep Research activity detected; waiting for plan auto-confirm...";
+                automation_log(store, id, msg)?;
             }
             research_observed |= read.research_observed
                 || metadata["browser"]["runtime"]["researchActivityReceipt"] == activity;
@@ -5289,11 +5380,9 @@ async fn wait_answer(
                     store.append_log(&progress, log["model"].as_str(), &format!("{line}\n"))?;
                 }
                 if next["phase"] == "researching" && previous["phase"] != "researching" {
-                    store.append_log(
-                        &progress,
-                        log["model"].as_str(),
-                        "[browser] Deep Research execution started; plan countdown is complete.\n",
-                    )?;
+                    let msg =
+                        "[browser] Deep Research execution started; plan countdown is complete.\n";
+                    store.append_log(&progress, log["model"].as_str(), msg)?;
                 }
                 if let Some(witness) = witness {
                     store.update(id, |current| {
@@ -5305,37 +5394,17 @@ async fn wait_answer(
             }
             // shortcut: the phase and character count come from the report frames only; the
             // reference also reads the main page's stop control and text length.
-            if narrate && progress_logged.elapsed() >= Duration::from_secs(60) {
-                progress_logged = Instant::now();
-                automation_log(
-                    store,
-                    id,
-                    &format!(
-                        "Deep Research {}... {}s elapsed, ~{} chars",
-                        if read.pending_research {
-                            "researching"
-                        } else {
-                            "waiting"
-                        },
-                        started.elapsed().as_secs_f64().round(),
-                        read.report.as_ref().map_or(0, |report| report["text"]
-                            .as_str()
-                            .map_or(0, |text| text.encode_utf16().count()))
-                    ),
-                )?;
-            }
+            let (p, r) = (read.pending_research, read.report.as_ref());
+            log_research_progress(store, id, narrate, &mut progress_logged, started, p, r)?;
             if read.pending_research {
                 Some(json!({"pending":true}))
             } else {
                 if narrate && read.report.is_some() {
-                    automation_log(
-                        store,
-                        id,
-                        &format!(
-                            "Deep Research completed ({}s elapsed)",
-                            started.elapsed().as_secs_f64().round()
-                        ),
-                    )?;
+                    let msg = format!(
+                        "Deep Research completed ({}s elapsed)",
+                        started.elapsed().as_secs_f64().round()
+                    );
+                    automation_log(store, id, &msg)?;
                 }
                 read.report
             }
@@ -5415,11 +5484,10 @@ async fn wait_answer(
         }
         if observed["pending"] != true {
             observed["providerText"] = observed["text"].clone();
-            observed["images"] = json!(crate::browser_images::normalise_inventory(
-                observed["images"]
-                    .as_array()
-                    .context("Owned image inventory is unavailable")?
-            )?);
+            let raw_images = observed["images"]
+                .as_array()
+                .context("Owned image inventory is unavailable")?;
+            observed["images"] = json!(crate::browser_images::normalise_inventory(raw_images)?);
             if let Some(text) = observed["text"].as_str() {
                 observed["text"] = json!(browser::normalise_image_answer(
                     text,
@@ -5885,12 +5953,8 @@ async fn retire_cancelled_send(
         .context("Cancelled target disposition was not recorded")?;
     close.context("Cancelled target close is unconfirmed")?;
     target.release_retired_lease()?;
-    runtime_patch(
-        store,
-        id,
-        witness,
-        json!({"targetDispositionPending":false,"targetRetiredAt":timestamp(),"cancelledTargetDisposition":reason}),
-    )?;
+    let fields = json!({"targetDispositionPending":false,"targetRetiredAt":timestamp(),"cancelledTargetDisposition":reason});
+    runtime_patch(store, id, witness, fields)?;
     eprintln!(
         "[browser] Cancelled run {} {}; closed its tab without resubmitting and released its browser slot.",
         if sent { "(sent)" } else { "(send unconfirmed)" },
@@ -6036,10 +6100,8 @@ async fn recover_existing_inner(
         "Provider attempts recover through their original public parent session"
     );
     let directory = store.directory(id)?;
-    let recovery_lock = DirectoryLock::acquire(
-        &directory.join("native-browser-recovery.lock"),
-        Duration::from_secs(10),
-    )?;
+    let lock_path = directory.join("native-browser-recovery.lock");
+    let recovery_lock = DirectoryLock::acquire(&lock_path, Duration::from_secs(10))?;
     let saved = store.require(id)?;
     // require() reconciles the model-file view. Compare the actual metadata record inside
     // the write transaction so read reconciliation cannot masquerade as an owner change.
@@ -6216,11 +6278,8 @@ async fn recover_existing_inner(
     let selection = json!({"modelSelection":runtime["modelSelection"],"thinkingSelection":runtime["thinkingSelection"],"effectiveModel":runtime["effectiveModel"]});
     let model = serde_json::from_value(selection["modelSelection"].clone())?;
     let thinking = serde_json::from_value(selection["thinkingSelection"].clone())?;
-    policy::assert_browser_completion(
-        Some(&model),
-        Some(&thinking),
-        selection["effectiveModel"].as_str(),
-    )?;
+    let eff = selection["effectiveModel"].as_str();
+    policy::assert_browser_completion(Some(&model), Some(&thinking), eff)?;
     if saved["status"] == "completed" {
         let cleanup=async {
             anyhow::ensure!(saved["dispatch"]["state"]=="completed","Completed recovery has no durable dispatch outcome");
@@ -6265,14 +6324,11 @@ async fn recover_existing_inner(
         Ok(Some((json!({"status":"running","startedAt":timestamp(),"lifecycle":merge_object(&meta["lifecycle"],&json!({"engine":"browser","workerPid":current.pid,"workerProcessStartedAtMs":current.started_at_ms,"processIdentity":current,"execution":"recovery"})),"browser":merge_object(&meta["browser"],&json!({"runtime":merge_object(&meta["browser"]["runtime"],&json!({"controllerPid":controller_pid,"controllerProcessStartedAtMs":controller_start,"userCommitReceipt":receipt,"conversationId":conversation,"tabUrl":info["url"],"submittedPromptHash":receipt.message_fingerprint,"submittedPromptHashFormat":"original-source-v1","ownedRecoveryTarget":owned}))}))}),None)))
     })?;
     let witness = ExecutionWitness::capture(store, id, &current)?;
-    let mut outcome_witness = OutcomeWitness::capture(
-        &store.require(id)?,
-        &target,
-        &endpoint,
-        &receipt,
-        &committed.options_sha256,
-        TargetAuthority::Created(runtime["ownedRecoveryTarget"].get("creator")),
-    )?;
+    let now = store.require(id)?;
+    let opts = &committed.options_sha256;
+    let auth = TargetAuthority::Created(runtime["ownedRecoveryTarget"].get("creator"));
+    let mut outcome_witness =
+        OutcomeWitness::capture(&now, &target, &endpoint, &receipt, opts, auth)?;
     let recovered=async {
         let (capture, text) = recovery_capture::capture_recovered_answer(
             store, id, &witness, &mut outcome_witness, &saved, &target, &endpoint,
@@ -6380,9 +6436,56 @@ async fn retire_absent_target(
     let result=store.update(id,|meta|{anyhow::ensure!(meta==saved_raw,"Recovery owner changed during absence inspection");Ok(Some(json!({"recoveryRequired":false,"cleanupWarning":null,"browser":merge_object(&meta["browser"],&json!({"runtime":merge_object(&meta["browser"]["runtime"],&json!({"targetDispositionPending":false,"targetRetiredAt":timestamp()}))}))})))})?;
     Ok(result)
 }
+#[allow(clippy::too_many_arguments)]
+fn log_research_progress(
+    store: &SessionStore,
+    id: &str,
+    narrate: bool,
+    progress_logged: &mut Instant,
+    started: Instant,
+    pending: bool,
+    report: Option<&Value>,
+) -> Result<()> {
+    log_research_progress_with(
+        store,
+        id,
+        narrate,
+        progress_logged,
+        Duration::from_secs(60),
+        started,
+        pending,
+        report,
+    )
+}
+#[allow(clippy::too_many_arguments)]
+fn log_research_progress_with(
+    store: &SessionStore,
+    id: &str,
+    narrate: bool,
+    progress_logged: &mut Instant,
+    interval: Duration,
+    started: Instant,
+    pending: bool,
+    report: Option<&Value>,
+) -> Result<()> {
+    if narrate && progress_logged.elapsed() >= interval {
+        *progress_logged = Instant::now();
+        let phase = if pending { "researching" } else { "waiting" };
+        let chars = report
+            .and_then(|report| report["text"].as_str())
+            .map_or(0, |text| text.encode_utf16().count());
+        let line = format!(
+            "Deep Research {phase}... {}s elapsed, ~{chars} chars",
+            started.elapsed().as_secs_f64().round()
+        );
+        automation_log(store, id, &line)?;
+    }
+    Ok(())
+}
 #[cfg(test)]
 #[path = "browser_runner_a1_tests.rs"]
 mod a1_tests;
+
 #[cfg(test)]
 #[path = "browser_runner_blocker_tests.rs"]
 mod blocker_tests;
@@ -6392,6 +6495,9 @@ mod coverage2_tests;
 #[cfg(test)]
 #[path = "browser_runner_coverage_tests.rs"]
 mod coverage_tests;
+#[cfg(test)]
+#[path = "browser_runner/runner_cov_tests.rs"]
+mod runner_cov_tests;
 
 #[cfg(test)]
 #[path = "browser_runner_cov3_tests.rs"]

@@ -17,6 +17,7 @@ enum FailAt {
     AfterWitnessInstall,
     BeforeCommitPoll,
     AfterAck,
+    AfterAckOriginal,
     DuringAnswerPoll,
     StopWitnessWarning,
     DeferredReconcile,
@@ -33,6 +34,7 @@ impl FailAt {
             Self::AfterWitnessInstall => "AfterWitnessInstall",
             Self::BeforeCommitPoll => "BeforeCommitPoll",
             Self::AfterAck => "AfterAck",
+            Self::AfterAckOriginal => "AfterAckOriginal",
             Self::DuringAnswerPoll => "DuringAnswerPoll",
             Self::StopWitnessWarning => "StopWitnessWarning",
             Self::DeferredReconcile => "DeferredReconcile",
@@ -87,6 +89,8 @@ async fn run_deliver_case(case: FailAt) -> Result<Delivered> {
 
     let store_cb = setup.prepared.store.clone();
     let id_cb = id.clone();
+    let store_cb2 = setup.prepared.store.clone();
+    let id_cb2 = id.clone();
     let fault_injected = Arc::new(AtomicBool::new(false));
     let fault_cb = fault_injected.clone();
     let stop_attempted = Arc::new(AtomicBool::new(false));
@@ -159,6 +163,15 @@ async fn run_deliver_case(case: FailAt) -> Result<Delivered> {
                     ack_cb.store(true, Ordering::SeqCst);
                     if matches!(case, FailAt::AfterAck) {
                         corrupt();
+                    } else if matches!(case, FailAt::AfterAckOriginal) {
+                        fault_cb2.store(true, Ordering::SeqCst);
+                        store_cb2
+                            .update(&id_cb2, |current| {
+                                let mut browser = current["browser"].clone();
+                                browser["runtime"]["chromeTargetId"] = json!("PUBLIC-wrong-target");
+                                Ok(Some(json!({"browser": browser})))
+                            })
+                            .unwrap();
                     }
                 }
                 Reply::value(json!(true))
@@ -339,6 +352,7 @@ async fn grok_deliver_covers_error_cleanup_and_deferred_reconciliation() {
         FailAt::AfterWitnessInstall,
         FailAt::BeforeCommitPoll,
         FailAt::AfterAck,
+        FailAt::AfterAckOriginal,
         FailAt::DuringAnswerPoll,
         FailAt::StopWitnessWarning,
         FailAt::DeferredReconcile,
@@ -353,6 +367,11 @@ async fn grok_deliver_covers_error_cleanup_and_deferred_reconciliation() {
                 res,
                 case.name(),
                 "CDP command Runtime.evaluate was refused by the endpoint.",
+            ),
+            FailAt::AfterAckOriginal => assert_err_contains(
+                res,
+                case.name(),
+                "Grok attempt, source or original allocation changed",
             ),
             FailAt::DeferredReconcile => assert_err_contains(
                 res,
