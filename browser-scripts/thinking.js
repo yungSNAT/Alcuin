@@ -890,7 +890,8 @@ return (async () => {
         if (!isActiveSimple(currentSimple)) return null;
         const slider = currentSimple.querySelector('[data-model-reasoning-effort-slider]') ??
           currentSimple.querySelector('[data-model-picker-power-slider]') ?? (currentSimple.getAttribute('data-reasoning-slider') != null ? currentSimple : null);
-        const control = slider?.closest?.('[role="menuitem"]');
+        const control = slider?.closest?.('[role="menuitem"]') ??
+          slider?.querySelector?.('[role="menuitem"][data-reasoning-slider], [role="menuitem"]');
         const thumb = slider?.querySelector?.('[role="slider"]');
         if (INSPECTION_ONLY && (!control || !thumb)) return 'pending';
         if (!control || !thumb || !isVisible(control)) return null;
@@ -957,8 +958,10 @@ return (async () => {
           invalid = true; return null;
         }
         retained ??= observation;
+        const nested = (observation.control.contains(observation.slider) && observation.slider.contains(observation.thumb)) ||
+          (observation.slider.contains(observation.control) && observation.control.contains(observation.thumb));
         if (!menu.contains(observation.simple) || !observation.simple.contains(observation.control) ||
-            !observation.control.contains(observation.slider) || !observation.slider.contains(observation.thumb)) {
+            !observation.simple.contains(observation.slider) || !nested) {
           invalid = true; return null;
         }
         return observation;
