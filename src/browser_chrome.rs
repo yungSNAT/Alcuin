@@ -1386,6 +1386,15 @@ impl ChromeConnection {
         self.bootstrap_lock = Some(lock);
         self
     }
+    /// A fixture connection marked as a disposable fresh profile without spawning Chrome.
+    #[cfg(test)]
+    pub(crate) fn with_fresh_profile(mut self, profile: TemporaryProfile) -> Self {
+        self.fresh = Some(Box::new(FreshProfile {
+            profile,
+            startup_targets: Default::default(),
+        }));
+        self
+    }
     pub(crate) fn is_copied(&self) -> bool {
         self.temporary_profile.is_some()
     }
