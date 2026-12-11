@@ -935,8 +935,9 @@ impl ChromeConnection {
             "This profile lifecycle is qualified only for Chrome/Chromium executables; use the separate CDP attachment boundary for other browsers"
         );
         let executable_entry = NativeEntry::open(&executable, false)?;
-        #[cfg(target_os = "macos")]
-        maybe_prepare_hidden_launch(true, options.hide_window, options.headless, &profile)?;
+        if cfg!(target_os = "macos") && options.hide_window && !options.headless {
+            crate::browser_window::prepare_hidden_launch(&profile)?;
+        }
         let mut command = Command::new(&executable);
         command.args(chrome_flags(
             options.debug_port,
@@ -3131,17 +3132,6 @@ fn record_requires_attach(liveness: Liveness) -> Result<bool> {
         // The stale record alone cannot rule out a separately launched profile owner.
         Liveness::Dead => Ok(false),
     }
-}
-fn maybe_prepare_hidden_launch(
-    is_macos: bool,
-    hide_window: bool,
-    headless: bool,
-    profile: &ProfileRegistry,
-) -> Result<()> {
-    if is_macos && hide_window && !headless {
-        crate::browser_window::prepare_hidden_launch(profile)?;
-    }
-    Ok(())
 }
 fn log_clear_idle_owner(result: Result<()>) {
     if let Err(error) = result {
@@ -6295,8 +6285,7 @@ exit 3
         assert!(record_requires_attach(Liveness::Unknown).is_err());
 
         let profile = ProfileRegistry::open(home.path()).unwrap();
-        maybe_prepare_hidden_launch(false, true, false, &profile).unwrap();
-        maybe_prepare_hidden_launch(true, true, false, &profile).unwrap();
+        crate::browser_window::prepare_hidden_launch(&profile).unwrap();
         let pending =
             settle_idle_startup_observation(Err(anyhow::anyhow!("timeout")), "about:blank");
         assert!(pending.target.is_none());
@@ -6407,14 +6396,10 @@ exit 3
         );
 
         let mut child = Command::new("sleep").arg("5").spawn().unwrap();
-        let identity = ProcessIdentity::read(child.id()).unwrap().unwrap();
-        let pins = crate::browser_profile_copy::ProfilePins::capture(&profile_dir).unwrap();
-        let target = SignalTarget {
-            identity: Some(identity),
-            profile: Some(pins),
-        };
+        let temp_profile = TemporaryProfile::create(dir.path()).unwrap();
+        let target = SignalTarget::new(Some(&child), Some(&temp_profile));
         target.terminate_with_deadline(std::time::Instant::now() - Duration::from_secs(1));
-        assert!(profile_dir.is_dir());
+        assert!(temp_profile.path().is_dir());
         let _ = child.kill();
         let _ = child.wait();
     }
