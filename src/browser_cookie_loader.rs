@@ -379,14 +379,24 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn apply_linux_password_sets_current_key_only_on_ok() {
+        let fallback: Vec<u8> = b"peanuts"
+            .iter()
+            .copied()
+            .map(std::hint::black_box)
+            .collect();
+        let updated: Vec<u8> = b"secret"
+            .iter()
+            .copied()
+            .map(std::hint::black_box)
+            .collect();
         let mut keys = Keys {
-            primary: CookieKey::linux(b"peanuts"),
+            primary: CookieKey::linux(&fallback),
             current: None,
             empty: None,
         };
         apply_linux_password(&mut keys, Err(anyhow::anyhow!("unavailable")));
         assert!(keys.current.is_none());
-        apply_linux_password(&mut keys, Ok(Zeroizing::new(b"secret".to_vec())));
+        apply_linux_password(&mut keys, Ok(Zeroizing::new(updated)));
         assert!(keys.current.is_some());
     }
 }
