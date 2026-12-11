@@ -1065,6 +1065,16 @@ pub(crate) async fn mount_completed_page(
     Ok(())
 }
 
+fn require_known_fresh_liveness(liveness: Liveness) -> Result<bool> {
+    match liveness {
+        Liveness::Alive => Ok(true),
+        Liveness::Dead => Ok(false),
+        Liveness::Unknown => {
+            bail!("Fresh Chrome native identity is unknown; preserving its process and profile")
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1387,15 +1397,6 @@ mod tests {
         assert!(require_known_fresh_liveness(Liveness::Alive).unwrap());
         assert!(!require_known_fresh_liveness(Liveness::Dead).unwrap());
         assert!(require_known_fresh_liveness(Liveness::Unknown).is_err());
-    }
-}
-fn require_known_fresh_liveness(liveness: Liveness) -> Result<bool> {
-    match liveness {
-        Liveness::Alive => Ok(true),
-        Liveness::Dead => Ok(false),
-        Liveness::Unknown => {
-            bail!("Fresh Chrome native identity is unknown; preserving its process and profile")
-        }
     }
 }
 #[cfg(test)]
