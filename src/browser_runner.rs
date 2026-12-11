@@ -2050,10 +2050,11 @@ async fn settle_prepared_connection(
     let fresh_settled = connection.is_fresh().then(|| store.stored_for_update(id));
     let borrowed_browser = !connection.is_fresh();
     let durable_fresh = settle_completed_fresh(store, id, &mut connection).await;
-    let mut fresh = Ok(());
-    if !durable_fresh {
-        fresh = connection.settle_fresh(Duration::from_secs(5)).await;
-    }
+    let fresh = if durable_fresh {
+        Ok(())
+    } else {
+        connection.settle_fresh(Duration::from_secs(5)).await
+    };
     finish_fresh_disposal(
         store,
         id,

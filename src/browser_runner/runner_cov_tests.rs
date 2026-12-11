@@ -518,6 +518,23 @@ async fn prepared_connection_helpers_cover_disposal_deferral_and_warnings() {
     assert_eq!(deferred_res["ok"], true);
     assert_eq!(take_deferred_fresh(Some(&id)).len(), 1);
 
+    // 3b. settle_prepared_connection when settle_completed_fresh returns true (durable_fresh=true)
+    let fresh_profile = crate::browser_profile_copy::TemporaryProfile::create(temp.path()).unwrap();
+    let (conn_fresh, _task_fresh) = borrowed_fixture().await;
+    let durable_res = settle_prepared_connection(
+        &store,
+        "PUBLIC-missing-fresh-settle",
+        &witness,
+        &json!({}),
+        &CaptureBoundary::Direct,
+        conn_fresh.with_fresh_profile(fresh_profile),
+        false,
+        Ok(json!({"ok": true})),
+    )
+    .await
+    .unwrap();
+    assert_eq!(durable_res["ok"], true);
+
     // 4. finish_fresh_disposal: kept, removed, retained, and receipt error
     let settled = store.stored_for_update(&id).unwrap();
     finish_fresh_disposal(
