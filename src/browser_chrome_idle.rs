@@ -514,9 +514,7 @@ mod tests {
             }.await;
             // Only this fixture's synthetic launch may be stopped after a failed
             // assertion. Production settle_idle never invokes this cleanup path.
-            if checked.is_err() {
-                stop_synthetic_child(&mut connection.child);
-            }
+            stop_synthetic_child(&mut connection.child);
             let _ = connection
                 .browser
                 .disconnect_and_wait(Duration::from_secs(1))

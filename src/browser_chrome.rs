@@ -935,12 +935,8 @@ impl ChromeConnection {
             "This profile lifecycle is qualified only for Chrome/Chromium executables; use the separate CDP attachment boundary for other browsers"
         );
         let executable_entry = NativeEntry::open(&executable, false)?;
-        maybe_prepare_hidden_launch(
-            cfg!(target_os = "macos"),
-            options.hide_window,
-            options.headless,
-            &profile,
-        )?;
+        #[cfg(target_os = "macos")]
+        maybe_prepare_hidden_launch(true, options.hide_window, options.headless, &profile)?;
         let mut command = Command::new(&executable);
         command.args(chrome_flags(
             options.debug_port,
@@ -1646,7 +1642,9 @@ impl SignalTarget {
         }
     }
     pub(crate) fn terminate(&self) {
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        self.terminate_with_deadline(std::time::Instant::now() + Duration::from_secs(5));
+    }
+    fn terminate_with_deadline(&self, deadline: std::time::Instant) {
         if let Some(identity) = &self.identity
             && identity.liveness() == Liveness::Alive
         {
@@ -6391,6 +6389,34 @@ exit 3
         .unwrap();
         assert_eq!(tries, 2);
         assert_eq!(retried["disposition"], "removed");
+    }
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn signal_target_expired_terminate_and_missing_proc_cmdline_are_covered() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile_dir = dir.path().join("profile");
+        fs::create_dir(&profile_dir).unwrap();
+        let fake_proc = dir.path().join("proc");
+        let entry = fake_proc.join("123456");
+        fs::create_dir_all(&entry).unwrap();
+        std::os::unix::fs::symlink("/usr/bin/chromium", entry.join("exe")).unwrap();
+        assert!(
+            profile_processes_at(&profile_dir, &fake_proc)
+                .unwrap()
+                .is_empty()
+        );
+
+        let mut child = Command::new("sleep").arg("5").spawn().unwrap();
+        let identity = ProcessIdentity::read(child.id()).unwrap().unwrap();
+        let pins = crate::browser_profile_copy::ProfilePins::capture(&profile_dir).unwrap();
+        let target = SignalTarget {
+            identity: Some(identity),
+            profile: Some(pins),
+        };
+        target.terminate_with_deadline(std::time::Instant::now() - Duration::from_secs(1));
+        assert!(profile_dir.is_dir());
+        let _ = child.kill();
+        let _ = child.wait();
     }
     fn is_transient_occupancy_error(error: &anyhow::Error) -> bool {
         error

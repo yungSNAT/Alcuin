@@ -182,6 +182,11 @@ jobs:
             fresh_ordinary_profile_is_seeded_privately_and_disposed_only_when_untouched \
             real_chromium_on_prefixed_profiles_owns_only_its_own \
             grok_borrows_only_the_verified_browser_left_on_its_profile
+          command -v gnome-keyring-daemon >/dev/null || (sudo apt-get update -qq && sudo apt-get install -y -qq gnome-keyring)
+          KEYRING_HOME="$(mktemp -d)"
+          dbus-run-session -- env HOME="$KEYRING_HOME" XDG_DATA_HOME="$KEYRING_HOME/data" XDG_CONFIG_HOME="$KEYRING_HOME/config" XDG_RUNTIME_DIR="$KEYRING_HOME/run" \
+            bash -c 'mkdir -p "$XDG_DATA_HOME" "$XDG_CONFIG_HOME" "$XDG_RUNTIME_DIR" && chmod 700 "$XDG_RUNTIME_DIR" && printf "\n" | gnome-keyring-daemon --unlock --components=secrets --daemonize >/dev/null && cargo llvm-cov --no-report --locked --lib -- --ignored --exact --test-threads=1 browser_cookie_keys::linux_tests::linux_password_reads_secret_from_isolated_keyring'
+          rm -rf "$KEYRING_HOME"
           cargo llvm-cov report --lcov --output-path coverage-rust.lcov
         env:
           TEMP: ${{ runner.temp }}

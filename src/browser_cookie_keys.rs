@@ -218,6 +218,44 @@ mod linux_tests {
             .contains("deadline")
         );
     }
+    #[tokio::test]
+    #[ignore = "requires isolated dbus-run-session and gnome-keyring-daemon"]
+    async fn linux_password_reads_secret_from_isolated_keyring() {
+        use secret_service::{EncryptionType, SecretService};
+        use std::collections::HashMap;
+        let service = SecretService::connect(EncryptionType::Dh)
+            .await
+            .expect("connect to isolated SecretService");
+        let collection = match service.get_default_collection().await {
+            Ok(c) => c,
+            Err(_) => service
+                .create_collection("default", "default")
+                .await
+                .expect("create isolated default collection"),
+        };
+        if collection.is_locked().await.unwrap_or(false) {
+            collection.unlock().await.expect("unlock collection");
+        }
+        let item = collection
+            .create_item(
+                "Chrome Safe Storage",
+                HashMap::from([("service", "Chrome Safe Storage"), ("account", "Chrome")]),
+                b"PUBLIC-test-keyring-pw",
+                true,
+                "text/plain",
+            )
+            .await
+            .expect("create synthetic secret item");
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let got = linux_password(
+            std::time::Instant::now() + std::time::Duration::from_secs(5),
+            &cancel,
+        )
+        .await
+        .expect("linux_password reads isolated keyring item");
+        assert_eq!(&*got, b"PUBLIC-test-keyring-pw");
+        let _ = item.delete().await;
+    }
 }
 
 #[cfg(all(test, windows))]
