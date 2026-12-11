@@ -592,7 +592,7 @@ mod tests {
         let _guard = KillPidFile(pid_file.clone());
         let wrapper = home.path().join("chromium");
         let script = format!(
-            "#!/bin/sh\necho $$ > '{}'\nCHROME=/usr/lib/chromium/chromium\n[ -x \"$CHROME\" ] || CHROME=$(command -v chromium chromium-browser google-chrome | head -n 1)\nexec \"$CHROME\" --headless=new '--host-resolver-rules=MAP * ~NOTFOUND' --password-store=basic --disable-component-update --renderer-process-limit=2 \"$@\"\n",
+            "#!/bin/sh\necho $$ > '{}'\nCHROME=/usr/lib/chromium/chromium\n[ -x \"$CHROME\" ] || CHROME=$(command -v chromium chromium-browser google-chrome | head -n 1)\nexec \"$CHROME\" --headless=new --no-sandbox --disable-gpu '--host-resolver-rules=MAP * ~NOTFOUND' --password-store=basic --disable-component-update --renderer-process-limit=2 \"$@\"\n",
             pid_file.display()
         );
         std::fs::write(&wrapper, script).unwrap();
