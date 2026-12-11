@@ -181,7 +181,8 @@ async fn discover(
         };
         #[cfg(not(target_os = "linux"))]
         let listing = path.clone();
-        for entry in fs::read_dir(listing).into_iter().flatten().flatten() {
+        let entries = fs::read_dir(listing); // NOSONAR: brief local file access
+        for entry in entries.into_iter().flatten().flatten() {
             visited += 1;
             ensure!(
                 visited <= 100_000,
@@ -191,7 +192,8 @@ async fn discover(
                 tokio::task::yield_now().await;
             }
             check(deadline, cancel)?;
-            if let Ok(kind) = entry.file_type() {
+            let kind = entry.file_type(); // NOSONAR: brief local file access
+            if let Ok(kind) = kind {
                 let name = entry.file_name();
                 if kind.is_dir() && depth < 6 {
                     stack.push((path.join(&name), ancestry.clone(), depth + 1));

@@ -448,10 +448,7 @@ fn commit_observed(
             let mut files=source_files(current);
             for file in &mut files {
                 let path = file["path"].as_str().context("Historical artifact has no path")?;
-                let cwd = current["cwd"]
-                    .as_str()
-                    .context("Historical artifact has no working directory")?;
-                file["path"] = json!(resolve_artifact_path(cwd, path));
+                file["path"] = json!(resolve_artifact_path(current["cwd"].as_str(), path)?);
             }
             let exports=browser_output::export_files(browser["requiredTextOutput"]["file"].as_str().map(Path::new),&files,cancel)?;
             additions.extend(exports);
@@ -843,13 +840,14 @@ fn settle_creatorless_retirement_until(
     Ok(())
 }
 
-fn resolve_artifact_path(cwd: &str, path: &str) -> String {
+fn resolve_artifact_path(cwd: Option<&str>, path: &str) -> Result<String> {
     if Path::new(path).is_absolute() {
-        path.to_owned()
+        Ok(path.to_owned())
     } else {
-        crate::prompts::absolute(Path::new(cwd), path)
+        let cwd = cwd.context("Historical artifact has no working directory")?;
+        Ok(crate::prompts::absolute(Path::new(cwd), path)
             .to_string_lossy()
-            .into_owned()
+            .into_owned())
     }
 }
 fn select_active_target(saved: Value, active: Option<Value>) -> Result<Value> {
@@ -885,8 +883,18 @@ mod historical_helper_tests {
         let cwd = dir.path().to_str().unwrap();
         let abs = dir.path().join("report.txt");
         let abs_str = abs.to_str().unwrap();
-        assert_eq!(resolve_artifact_path(cwd, abs_str), abs_str);
-        assert!(resolve_artifact_path(cwd, "rel.txt").ends_with("rel.txt"));
+        assert_eq!(resolve_artifact_path(None, abs_str).unwrap(), abs_str);
+        assert!(
+            resolve_artifact_path(Some(cwd), "rel.txt")
+                .unwrap()
+                .ends_with("rel.txt")
+        );
+        assert_eq!(
+            resolve_artifact_path(None, "rel.txt")
+                .unwrap_err()
+                .to_string(),
+            "Historical artifact has no working directory"
+        );
 
         let saved = json!({"id": "parent"});
         assert_eq!(select_active_target(saved.clone(), None).unwrap(), saved);
