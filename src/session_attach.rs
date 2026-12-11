@@ -188,11 +188,7 @@ async fn recover_native(
     cancel: &CancellationToken,
 ) -> Result<()> {
     let restored = crate::browser_attempt::settle_unsent_switch(store, id, cancel).await?;
-    let current = if restored {
-        Some(store.stored_for_update(id)?)
-    } else {
-        None
-    };
+    let current = reload_if_restored(store, id, restored)?;
     let meta = current.as_ref().unwrap_or(meta);
     let active = crate::browser_attempt::active_target(store, meta)?;
     let target_meta = active.as_ref().unwrap_or(meta);
@@ -288,19 +284,36 @@ async fn recover_legacy(
             }
         })
         .await;
-    let snapshot = match (write_error, snapshot) {
-        (Some(write), Err(error)) => {
-            return Err(error.context(format!("Recovery status output failed: {write}")));
-        }
-        (Some(write), Ok(_)) => return Err(write.into()),
-        (None, result) => result?,
-    };
+    let snapshot = finish_reattach_snapshot(write_error, snapshot)?;
     let mut completion=browser_historical::complete_recovered(store,id,saved,&snapshot,cancel).await?
         .context("Recovered metadata was preserved because session ownership, source or terminal state changed")?;
     if let Some(error) = snapshot.cleanup_error {
         completion.add_cleanup_error(error);
     }
-    if let Some(line) = recovered_cleanup_line(&completion) {
+    write_optional_line(recovered_cleanup_line(&completion), output)?;
+    Ok(())
+}
+fn reload_if_restored(store: &SessionStore, id: &str, restored: bool) -> Result<Option<Value>> {
+    if restored {
+        Ok(Some(store.stored_for_update(id)?))
+    } else {
+        Ok(None)
+    }
+}
+fn finish_reattach_snapshot<T>(
+    write_error: Option<std::io::Error>,
+    snapshot: Result<T>,
+) -> Result<T> {
+    match (write_error, snapshot) {
+        (Some(write), Err(error)) => {
+            Err(error.context(format!("Recovery status output failed: {write}")))
+        }
+        (Some(write), Ok(_)) => Err(write.into()),
+        (None, result) => result,
+    }
+}
+fn write_optional_line(line: Option<String>, output: &mut impl Write) -> Result<()> {
+    if let Some(line) = line {
         writeln!(output, "{line}")?;
     }
     Ok(())
@@ -1617,6 +1630,79 @@ mod test_helpers {
             "workerPid": worker.pid,
             "workerProcessStartedAtMs": worker.started_at_ms
         })
+    }
+
+    #[tokio::test]
+    async fn settle_dead_and_recovery_helpers_cover_recycled_pid_and_error_paths() {
+        let (_home, store, id) = fixture();
+        let worker = dead_worker();
+        let live_pid = std::process::id();
+        let saved = store
+            .update(&id, |_| {
+                Ok(Some(json!({
+                    "status": "running",
+                    "mode": "browser",
+                    "model": "PUBLIC-a",
+                    "lifecycle": lifecycle(&worker),
+                    "browser": {
+                        "runtime": {
+                            "controllerPid": live_pid,
+                            "controllerProcessStartedAtMs": 1.0
+                        }
+                    }
+                })))
+            })
+            .unwrap();
+        assert!(settle_dead(&store, &id, &saved, &CancellationToken::new()).unwrap());
+        assert!(reload_if_restored(&store, &id, false).unwrap().is_none());
+        assert!(reload_if_restored(&store, &id, true).unwrap().is_some());
+
+        let io_err = || std::io::Error::other("write failed");
+        assert!(finish_reattach_snapshot(Some(io_err()), Ok(1u8)).is_err());
+        assert!(
+            finish_reattach_snapshot::<u8>(Some(io_err()), Err(anyhow::anyhow!("reattach failed")))
+                .is_err()
+        );
+        assert_eq!(finish_reattach_snapshot(None, Ok(2u8)).unwrap(), 2);
+
+        let mut buf = Vec::new();
+        write_optional_line(None, &mut buf).unwrap();
+        assert!(buf.is_empty());
+        write_optional_line(Some("cleanup".into()), &mut buf).unwrap();
+        assert_eq!(String::from_utf8(buf).unwrap(), "cleanup\n");
+
+        // Dead native browser session with missing runtime endpoint hits non-cancelled error path.
+        let (_home2, store2, id2) = fixture();
+        store2
+            .update(&id2, |_| {
+                Ok(Some(json!({
+                    "status": "running",
+                    "mode": "browser",
+                    "model": "PUBLIC-a",
+                    "lifecycle": lifecycle(&worker),
+                    "browser": { "runtime": {} }
+                })))
+            })
+            .unwrap();
+        let mut out = Vec::new();
+        let view = AttachView {
+            model: None,
+            hide_prompt: true,
+            render: false,
+        };
+        let exit = attach_inner(
+            &store2,
+            &id2,
+            &view,
+            &Environment::new(),
+            &CancellationToken::new(),
+            &mut out,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(exit, 0);
+        assert_eq!(store2.require(&id2).unwrap()["status"], "error");
     }
 }
 #[cfg(test)]

@@ -1163,17 +1163,29 @@ fn harden_entry(entry: &NativeEntry, path: &Path, directory: bool) -> Result<()>
         if !kind.is_dir() && !kind.is_file() {
             continue;
         }
-        match entry.open_child(path, &child.file_name(), kind.is_dir()) {
-            Ok(opened) => harden_entry(&opened, &child.path(), kind.is_dir())?,
-            Err(error)
-                if error.downcast_ref::<std::io::Error>().is_some_and(|error| {
-                    error.kind() == std::io::ErrorKind::NotFound
-                        || matches!(error.raw_os_error(), Some(libc::ELOOP | libc::ENOTDIR))
-                }) => {}
-            Err(error) => return Err(error),
-        }
+        let opened = entry.open_child(path, &child.file_name(), kind.is_dir());
+        handle_harden_child_open(opened, &child.path(), kind.is_dir())?;
     }
     Ok(())
+}
+#[cfg(unix)]
+fn ignorable_harden_error(error: &anyhow::Error) -> bool {
+    error.downcast_ref::<std::io::Error>().is_some_and(|error| {
+        error.kind() == std::io::ErrorKind::NotFound
+            || matches!(error.raw_os_error(), Some(libc::ELOOP | libc::ENOTDIR))
+    })
+}
+#[cfg(unix)]
+fn handle_harden_child_open(
+    opened: Result<crate::native_fs::NativeEntry>,
+    child_path: &Path,
+    is_dir: bool,
+) -> Result<()> {
+    match opened {
+        Ok(opened) => harden_entry(&opened, child_path, is_dir),
+        Err(error) if ignorable_harden_error(&error) => Ok(()),
+        Err(error) => Err(error),
+    }
 }
 #[cfg(test)]
 thread_local! {
@@ -1223,13 +1235,19 @@ fn lone_terminal_run(meta: &Value, runs: &[Value]) -> bool {
 /// A recorded browser controller counts as gone only without a process at its PID or with
 /// positive evidence that the process there is a different incarnation.
 fn controller_may_live(runtime: &Value) -> bool {
+    controller_may_live_with(runtime, ProcessIdentity::read)
+}
+fn controller_may_live_with(
+    runtime: &Value,
+    read_identity: impl FnOnce(u32) -> Result<Option<ProcessIdentity>>,
+) -> bool {
     let Some(pid) = runtime.get("controllerPid") else {
         return false;
     };
     let Some(pid) = pid.as_u64().and_then(|pid| u32::try_from(pid).ok()) else {
         return true;
     };
-    match ProcessIdentity::read(pid) {
+    match read_identity(pid) {
         Ok(None) => false,
         Ok(Some(actual)) => !runtime["controllerProcessStartedAtMs"]
             .as_f64()
@@ -1750,6 +1768,57 @@ mod window_tests {
         let listed = store.list_created_since(true, Some(24.0)).unwrap();
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0]["id"], id);
+    }
+    #[tokio::test]
+    async fn wait_handles_session_removed_during_poll() {
+        let home = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(home.path());
+        let id = store
+            .create(
+                json!({"prompt": "PUBLIC wait"}),
+                home.path(),
+                Some("wait-del"),
+            )
+            .unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let dir = store.directory(&id).unwrap();
+        let remove = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            let _ = fs::remove_file(dir.join("meta.json"));
+        });
+        let (_, timed_out) = store
+            .wait(
+                &id,
+                Some(Duration::from_millis(30)),
+                &CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        remove.await.unwrap();
+        assert!(timed_out);
+    }
+    #[test]
+    fn controller_may_live_treats_probe_error_as_live() {
+        assert!(controller_may_live_with(
+            &json!({"controllerPid": 42}),
+            |_| Err(anyhow::anyhow!("probe failed")),
+        ));
+    }
+    #[cfg(unix)]
+    #[test]
+    fn harden_child_open_ignores_race_errors_and_propagates_others() {
+        let dir = tempfile::tempdir().unwrap();
+        for err in [
+            std::io::Error::from(std::io::ErrorKind::NotFound),
+            std::io::Error::from_raw_os_error(libc::ELOOP),
+            std::io::Error::from_raw_os_error(libc::ENOTDIR),
+        ] {
+            handle_harden_child_open(Err(err.into()), dir.path(), false).unwrap();
+        }
+        let denied = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+        assert!(handle_harden_child_open(Err(denied.into()), dir.path(), false).is_err());
     }
 }
 #[cfg(test)]

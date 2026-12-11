@@ -392,13 +392,10 @@ fn complete_metadata(store: &SessionStore, record: &Value) -> Result<(Value, boo
             .filter(|text| !text.is_empty())
             .or_else(|| captured["answerText"].as_str())
             .context("Remote capture answer is missing")?;
-        Some(serde_json::to_value(artifacts::capture(
-            store,
-            &id,
-            &format!("captured-answer-{}.md", Uuid::new_v4()),
-            text.as_bytes(),
-            &CancellationToken::new(),
-        )?)?)
+        let name = format!("captured-answer-{}.md", Uuid::new_v4());
+        let token = CancellationToken::new();
+        let receipt = artifacts::capture(store, &id, &name, text.as_bytes(), &token)?;
+        Some(serde_json::to_value(receipt)?)
     } else {
         None
     };
@@ -754,13 +751,9 @@ async fn finish_owned(
             disposed["decision"] == "retired" && disposed["absence"] == "confirmed-absent",
             "Remote target retirement remains unconfirmed"
         );
-        crate::browser_runner::settle_completed_retirement(
-            store,
-            &journal,
-            creator,
-            &disposed,
-            std::time::Instant::now() + std::time::Duration::from_secs(2),
-        )?;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let settle = crate::browser_runner::settle_completed_retirement;
+        settle(store, &journal, creator, &disposed, deadline)?;
         Ok::<_, anyhow::Error>(())
     }
     .await;

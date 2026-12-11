@@ -681,93 +681,138 @@ async fn route(
     } else {
         state.shutdown.child_token()
     };
+    let state_ref = Arc::clone(&state);
+    let cancel_ref = run_cancel.clone();
+    with_reservation(
+        reservation,
+        &state_ref.slots,
+        &cancel_ref,
+        |reservation| async move {
+        let (sender, receiver) = mpsc::channel(32);
+        if position > 0 && reservation.waiting() {
+            let _ = sender.try_send(Bytes::from(format!(
+                "{}\n",
+                json!({"type":"log","message":format!(
+                    "[serve] Waiting for a browser slot (position {position}; {} active).",
+                    state.slots.snapshot().active
+                )})
+            )));
+        }
+        let run_id = Uuid::new_v4().to_string();
+        let context = RunContext {
+            run_id: run_id.clone(),
+            payload,
+            store: state.store.clone(),
+            cancel: run_cancel,
+            events: sender.clone(),
+            captured: Arc::new(AtomicBool::new(false)),
+        };
+        let driver = state.driver.clone();
+        spawn(&state, async move {
+            let _busy = busy;
+            let outcome = async {
+                let _slot = reservation.wait().await?;
+                let _ = sender
+                    .send(Bytes::from(format!(
+                        "{}\n",
+                        json!({"type":"run-started","runId":run_id})
+                    )))
+                    .await;
+                let result = driver(context.clone()).await?;
+                if !context.captured.load(Ordering::Acquire) {
+                    context.capture(&result)?;
+                }
+                let (store, cancel) = (&context.store, &context.cancel);
+                let (cap, res, arts) = (&result.captured, &result.result, &result.artifacts);
+                remote_result::save(store, &run_id, cap, res, arts, Phase::Result, cancel)?;
+                let record = remote_result::read(&context.store, &run_id)?;
+                let count = record.native()["artifacts"].as_array().map_or(0, Vec::len);
+                if count > 0 {
+                    let _ = sender
+                        .send(Bytes::from(format!(
+                            "{}\n",
+                            json!({"type":"log","message":format!("[browser] {count} artifact(s) ready for bridge transfer. If no cloud-local artifact path appears, upgrade both Alcuin bridge endpoints or copy the file manually from the Windows browser host.")})
+                        )))
+                        .await;
+                }
+                for event in events(&context.store, &record, &context.cancel)? {
+                    let _ = sender.send(event).await;
+                }
+                Ok::<_, anyhow::Error>(())
+            }
+            .await;
+            if let Err(error) = outcome {
+                let _ = sender
+                    .send(Bytes::from(format!(
+                        "{}\n",
+                        json!({"type":"error","message":error.to_string()})
+                    )))
+                    .await;
+            }
+        })
+        .await;
+        // The response body owns disconnect cancellation after the request has been parsed.
+        guard.0.take();
+        let mut result = Response::new(RemoteBody {
+            receiver,
+            disconnect: Some(gone),
+        });
+        result.headers_mut().insert(
+            "Content-Type",
+            hyper::header::HeaderValue::from_static("application/x-ndjson"),
+        );
+        Ok(result)
+    })
+    .await
+}
+async fn with_reservation<F, Fut>(
+    reservation: Option<Reservation>,
+    slots: &RunSlots,
+    cancel: &CancellationToken,
+    start: F,
+) -> std::result::Result<Response<RemoteBody>, std::convert::Infallible>
+where
+    F: FnOnce(Reservation) -> Fut,
+    Fut: std::future::Future<
+            Output = std::result::Result<Response<RemoteBody>, std::convert::Infallible>,
+        >,
+{
     let reservation = match reservation {
         Some(reservation) => reservation,
-        None => match state.slots.reserve(&run_cancel) {
+        None => match slots.reserve(cancel) {
             Ok(reservation) => reservation,
             Err(_) => return Ok(json_response(409, json!({"error":"busy"}))),
         },
     };
-    let (sender, receiver) = mpsc::channel(32);
-    if position > 0 && reservation.waiting() {
-        let _ = sender.try_send(Bytes::from(format!(
-            "{}\n",
-            json!({"type":"log","message":format!(
-                "[serve] Waiting for a browser slot (position {position}; {} active).",
-                state.slots.snapshot().active
-            )})
-        )));
+    start(reservation).await
+}
+async fn run_ack_task<T, F, Fut>(
+    sender: tokio::sync::oneshot::Sender<Result<()>>,
+    committed: Result<T>,
+    run: &str,
+    finish: F,
+) where
+    F: FnOnce(T) -> Fut,
+    Fut: std::future::Future<Output = Result<Option<String>>>,
+{
+    match committed {
+        Ok(committed) => {
+            let _ = sender.send(Ok(()));
+            log_ack_finish(run, finish(committed).await);
+        }
+        Err(error) => {
+            let _ = sender.send(Err(error));
+        }
     }
-    let run_id = Uuid::new_v4().to_string();
-    let context = RunContext {
-        run_id: run_id.clone(),
-        payload,
-        store: state.store.clone(),
-        cancel: run_cancel,
-        events: sender.clone(),
-        captured: Arc::new(AtomicBool::new(false)),
-    };
-    let driver = state.driver.clone();
-    spawn(&state, async move {
-        let _busy = busy;
-        let outcome = async {
-            let _slot = reservation.wait().await?;
-            let _ = sender
-                .send(Bytes::from(format!(
-                    "{}\n",
-                    json!({"type":"run-started","runId":run_id})
-                )))
-                .await;
-            let result = driver(context.clone()).await?;
-            if !context.captured.load(Ordering::Acquire) {
-                context.capture(&result)?;
-            }
-            remote_result::save(
-                &context.store,
-                &run_id,
-                &result.captured,
-                &result.result,
-                &result.artifacts,
-                Phase::Result,
-                &context.cancel,
-            )?;
-            let record = remote_result::read(&context.store, &run_id)?;
-            let count = record.native()["artifacts"].as_array().map_or(0, Vec::len);
-            if count > 0 {
-                let _ = sender
-                    .send(Bytes::from(format!(
-                        "{}\n",
-                        json!({"type":"log","message":format!("[browser] {count} artifact(s) ready for bridge transfer. If no cloud-local artifact path appears, upgrade both Alcuin bridge endpoints or copy the file manually from the Windows browser host.")})
-                    )))
-                    .await;
-            }
-            for event in events(&context.store, &record, &context.cancel)? {
-                let _ = sender.send(event).await;
-            }
-            Ok::<_, anyhow::Error>(())
+}
+fn log_ack_finish(run: &str, outcome: Result<Option<String>>) {
+    match outcome {
+        Ok(None) => {}
+        Ok(Some(warning)) => eprintln!("Remote run {run}: {warning}"),
+        Err(error) => {
+            eprintln!("Remote run {run}: delivery is saved; cleanup failed: {error:#}")
         }
-        .await;
-        if let Err(error) = outcome {
-            let _ = sender
-                .send(Bytes::from(format!(
-                    "{}\n",
-                    json!({"type":"error","message":error.to_string()})
-                )))
-                .await;
-        }
-    })
-    .await;
-    // The response body owns disconnect cancellation after the request has been parsed.
-    guard.0.take();
-    let mut result = Response::new(RemoteBody {
-        receiver,
-        disconnect: Some(gone),
-    });
-    result.headers_mut().insert(
-        "Content-Type",
-        hyper::header::HeaderValue::from_static("application/x-ndjson"),
-    );
-    Ok(result)
+    }
 }
 /// `GET /runs/<id>/result` and `POST /runs/<id>/ack` for an authorised client.
 async fn result_response(
@@ -806,25 +851,9 @@ async fn result_response(
                 // Reply once the acknowledgement is durable. Target retirement and
                 // browser cleanup can outlast the client's acknowledgement timeout, so
                 // they run afterwards in this tracked worker.
-                let committed = match remote_result::commit_acknowledgement(&store, &record) {
-                    Ok(committed) => committed,
-                    Err(error) => {
-                        let _ = sender.send(Err(error));
-                        return;
-                    }
-                };
-                let _ = sender.send(Ok(()));
-                let run = record.native()["runId"]
-                    .as_str()
-                    .unwrap_or_default()
-                    .to_owned();
-                match committed.finish(&store, &record).await {
-                    Ok(None) => {}
-                    Ok(Some(warning)) => eprintln!("Remote run {run}: {warning}"),
-                    Err(error) => {
-                        eprintln!("Remote run {run}: delivery is saved; cleanup failed: {error:#}")
-                    }
-                }
+                let run = record.native()["runId"].as_str().unwrap_or_default();
+                let committed = remote_result::commit_acknowledgement(&store, &record);
+                run_ack_task(sender, committed, run, |c| c.finish(&store, &record)).await;
             })
             .await;
             receiver.await??;
@@ -2024,6 +2053,35 @@ mod tests {
             );
         }
         host.shutdown().await.unwrap();
+    }
+    #[tokio::test]
+    async fn with_reservation_and_ack_helpers_cover_busy_and_error_paths() {
+        let slots = RunSlots::new(1, 0).unwrap();
+        let cancel = CancellationToken::new();
+        let first = slots.reserve(&cancel).unwrap();
+        let ok_handler = |_| async { Ok(json_response(200, json!({}))) };
+        let busy = with_reservation(None, &slots, &cancel, ok_handler)
+            .await
+            .unwrap();
+        assert_eq!(busy.status(), 409);
+        drop(first);
+        let ready = with_reservation(None, &slots, &cancel, ok_handler)
+            .await
+            .unwrap();
+        assert_eq!(ready.status(), 200);
+
+        let ack = |_| async { Ok(Some("cleanup warning".into())) };
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        run_ack_task(tx, Ok(7u8), "run-1", ack).await;
+        assert!(rx.await.unwrap().is_ok());
+
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        run_ack_task::<u8, _, _>(tx, Err(anyhow::anyhow!("commit failed")), "run-1", ack).await;
+        assert!(rx.await.unwrap().is_err());
+
+        log_ack_finish("run-1", Ok(None));
+        log_ack_finish("run-1", Ok(Some("cleanup warning".into())));
+        log_ack_finish("run-1", Err(anyhow::anyhow!("cleanup failed")));
     }
 }
 #[cfg(test)]

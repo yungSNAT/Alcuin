@@ -209,14 +209,25 @@ pub(crate) async fn transfer(
     } else {
         artifact["filename"] = json!(filename);
     }
-    let warning = published.cleanup_error.map(|_| {
-        crate::remote_protocol::cleanup_warning(
-            descriptor_value["kind"].as_str().unwrap_or("file"),
-            "receiver",
-            &published.path,
-        )
-    });
+    let warning = transfer_cleanup_warning(
+        descriptor_value,
+        &published.path,
+        published.cleanup_error.is_some(),
+    );
     Ok(Transferred { artifact, warning })
+}
+fn transfer_cleanup_warning(
+    descriptor: &Value,
+    published_path: &Path,
+    has_cleanup_error: bool,
+) -> Option<Value> {
+    has_cleanup_error.then(|| {
+        crate::remote_protocol::cleanup_warning(
+            descriptor["kind"].as_str().unwrap_or("file"),
+            "receiver",
+            published_path,
+        )
+    })
 }
 pub(crate) fn destination(
     directory: &Path,
@@ -248,6 +259,20 @@ pub(crate) fn destination(
                 .context("Artifact directory must be a path string")?,
         )
         .join(name))
+    }
+}
+#[cfg(test)]
+mod p3_tests {
+    use super::*;
+    #[test]
+    fn transfer_cleanup_warning_formats_receiver_warning_when_cleanup_failed() {
+        let descriptor = json!({"kind": "image"});
+        let path = Path::new("artifact.png");
+        assert_eq!(transfer_cleanup_warning(&descriptor, path, false), None);
+        let warning = transfer_cleanup_warning(&descriptor, path, true).unwrap();
+        let text = warning.to_string();
+        assert!(text.contains("receiver"), "{text}");
+        assert!(text.contains("artifact.png"), "{text}");
     }
 }
 #[cfg(test)]

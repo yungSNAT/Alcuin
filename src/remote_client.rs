@@ -475,12 +475,9 @@ impl RemoteClient {
                 } else {
                     None
                 };
-                let destination = remote_transfer::destination(
-                    &directory,
-                    &transfer.descriptor,
-                    preferred,
-                    transfer.image_index,
-                )?;
+                let desc = &transfer.descriptor;
+                let idx = transfer.image_index;
+                let destination = remote_transfer::destination(&directory, desc, preferred, idx)?;
                 if let Some(log) = &hooks.log {
                     let _ = log(&format!(
                         "[browser] Transferring artifact {} from bridge host...",
@@ -512,9 +509,7 @@ impl RemoteClient {
                         cancel.cancel();
                         return Err(error.context("Browser artifact receipt persistence failed; published output is retained"));
                     }
-                    if let Some(warning) = transferred.warning {
-                        output.warnings.push(warning);
-                    }
+                    output.warnings.extend(transferred.warning);
                     if let Some(log) = &hooks.log {
                         let _ = log(&format!(
                             "[browser] Transferred artifact to {}",
@@ -662,6 +657,49 @@ fn test_request(run: &str, recovery: bool) -> Request {
         cancel: CancellationToken::new(),
         require_cancellation: false,
         verbose: false,
+    }
+}
+#[cfg(test)]
+mod p3_tests {
+    use super::*;
+    #[tokio::test]
+    async fn run_accepts_absent_session_id_and_log_event_without_log_hook() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = tokio::time::timeout(Duration::from_secs(5), listener.accept())
+                .await
+                .expect("accept timeout")
+                .expect("accept failed");
+            let mut buf = [0u8; 4096];
+            let _ = stream.read(&mut buf).await;
+            let result = json!({
+                "answerText": "ok",
+                "answerMarkdown": "ok",
+                "effectiveModel": "gpt-6-pro",
+                "modelSelection": {"verified": true, "source": "chatgpt-model-picker", "requestedModel": "Latest", "resolvedLabel": "GPT-6"},
+                "thinkingSelection": {"verified": true, "strictFailClosed": true, "source": "chatgpt-thinking-picker", "requestedLevel": "pro", "resolvedLabel": "Pro"}
+            });
+            let body = format!(
+                "{{\"type\":\"log\",\"message\":\"ignored without hook\"}}\n{}\n",
+                json!({"type": "result", "result": result})
+            );
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(response.as_bytes()).await;
+            let _ = stream.shutdown().await;
+        });
+        let home = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(home.path());
+        let client = RemoteClient::new(&addr.to_string(), Some("tok".into()), store).unwrap();
+        let mut req = test_request("unused", false);
+        req.session_id = None;
+        let out = client.run(req, Hooks::default()).await.unwrap();
+        assert_eq!(out["answerText"], "ok");
+        server.await.unwrap();
     }
 }
 #[cfg(test)]

@@ -574,6 +574,71 @@ mod tests {
         assert!(output.status.success(), "{}\n{stdout}", output.status);
         assert!(stdout.contains("1 passed"), "{stdout}");
     }
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn manual_login_bootstrap_launches_and_leaves_chrome_open() {
+        use std::os::unix::fs::PermissionsExt;
+        struct KillPidFile(PathBuf);
+        impl Drop for KillPidFile {
+            fn drop(&mut self) {
+                let pid = std::fs::read_to_string(&self.0).unwrap_or_default();
+                let _ = std::process::Command::new("kill")
+                    .args(["-9", pid.trim()])
+                    .status();
+            }
+        }
+        let home = tempfile::tempdir().unwrap();
+        let pid_file = home.path().join("chrome.pid");
+        let _guard = KillPidFile(pid_file.clone());
+        let profile_dir = home.path().join("manual-profile");
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+        let server = tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let (mut http_socket, _) = listener.accept().await.unwrap();
+            let mut request = [0u8; 1024];
+            let _ = http_socket.read(&mut request).await;
+            let body = format!(
+                r#"{{"webSocketDebuggerUrl":"ws://127.0.0.1:{port}/devtools/browser/test-manual-login"}}"#
+            );
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = http_socket.write_all(reply.as_bytes()).await;
+            let (ws_socket, _) = listener.accept().await.unwrap();
+            let _ws = tokio_tungstenite::accept_async(ws_socket).await.unwrap();
+            let _ = done_rx.await;
+        });
+        let wrapper = home.path().join("chromium");
+        let script = format!(
+            "#!/bin/sh\necho $$ > '{}'\nprintf '{}\\n/devtools/browser/test-manual-login\\n' > '{}/DevToolsActivePort'\nexec sleep 30\n",
+            pid_file.display(),
+            port,
+            profile_dir.display()
+        );
+        std::fs::write(&wrapper, script).unwrap();
+        std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let env = Environment::from([
+            ("CHROME_PATH".into(), wrapper.display().to_string()),
+            ("ORACLE_HOME_DIR".into(), home.path().display().to_string()),
+        ]);
+        let browser = json!({
+            "manualLogin": true,
+            "cookieSync": false,
+            "manualLoginProfileDir": profile_dir.display().to_string(),
+            "approvalWaitMs": 10_000,
+        });
+        let started = bootstrap(&browser, &env, home.path(), &CancellationToken::new())
+            .await
+            .unwrap();
+        let _ = done_tx.send(());
+        server.await.unwrap();
+        assert!(started);
+    }
 }
 #[cfg(test)]
 #[path = "remote_service_coverage2_tests.rs"]

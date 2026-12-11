@@ -661,14 +661,7 @@ pub(crate) async fn run(
         {
             target.retire_unclaimed_blank(Duration::from_secs(1)).await
         } else if target.is_none() && acquisition.state().await == AllocationState::Idle {
-            match lease.as_ref() {
-                Some(lease) => {
-                    lease
-                        .release_unissued(std::time::Instant::now() + Duration::from_secs(1))
-                        .await
-                }
-                None => Ok(()),
-            }
+            release_idle_lease(lease.as_ref()).await
         } else {
             Ok(())
         };
@@ -677,15 +670,12 @@ pub(crate) async fn run(
     let target_id = target.as_ref().map(|t| t.id().to_owned());
     // Release profile handles before a fresh profile can be removed.
     drop((dialogs, heartbeat, reservation, target, lease, registry));
+    let fresh = connection.is_fresh();
     if let Ok(value) = &mut operation
         && cleanup.is_ok()
         && terminate
         && !connection.is_copied()
-        && let Err(error) = if connection.is_fresh() {
-            connection.settle_fresh(Duration::from_secs(5)).await
-        } else {
-            connection.terminate_owned(Duration::from_secs(1)).await
-        }
+        && let Err(error) = settle_owned_chrome(&mut connection, fresh).await
     {
         value["warnings"]
             .as_array_mut()
@@ -2283,6 +2273,58 @@ mod tests {
         );
         // Every refusal precedes any progress line.
         assert!(lines.lock().unwrap().is_empty());
+    }
+    #[tokio::test]
+    async fn release_idle_lease_and_settle_owned_chrome_cover_idle_and_fresh_paths() {
+        let home = tempfile::tempdir().unwrap();
+        let registry =
+            crate::browser_profile::ProfileRegistry::open(&home.path().join("profile")).unwrap();
+        let cancel = CancellationToken::new();
+        let lease = Arc::new(
+            registry
+                .acquire("project-sources-test", Duration::from_secs(5), &cancel)
+                .await
+                .unwrap(),
+        );
+        release_idle_lease(None).await.unwrap();
+        release_idle_lease(Some(&lease)).await.unwrap();
+
+        let (browser, _, peer) = fake_devtools(sources_browser("")).await;
+        let mut connection = ChromeConnection::fixture(
+            crate::browser_chrome::AttachmentEndpoint {
+                host: "127.0.0.1".into(),
+                port: 9,
+                browser_ws_endpoint: "ws://127.0.0.1:9/devtools/browser/PUBLIC".into(),
+            },
+            browser,
+            None,
+            None,
+        );
+        settle_owned_chrome(&mut connection, true).await.unwrap();
+        assert!(settle_owned_chrome(&mut connection, false).await.is_err());
+        connection
+            .browser
+            .disconnect_and_wait(Duration::from_secs(1))
+            .await
+            .unwrap();
+        peer.await.unwrap();
+    }
+}
+async fn release_idle_lease(lease: Option<&Arc<crate::browser_profile::TabLease>>) -> Result<()> {
+    match lease {
+        Some(lease) => {
+            lease
+                .release_unissued(std::time::Instant::now() + Duration::from_secs(1))
+                .await
+        }
+        None => Ok(()),
+    }
+}
+async fn settle_owned_chrome(connection: &mut ChromeConnection, fresh: bool) -> Result<()> {
+    if fresh {
+        connection.settle_fresh(Duration::from_secs(5)).await
+    } else {
+        connection.terminate_owned(Duration::from_secs(1)).await
     }
 }
 #[cfg(test)]

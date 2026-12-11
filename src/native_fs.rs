@@ -50,18 +50,19 @@ impl NativeIdentity {
             bail!("Legacy native stat receipts are unqualified on this platform")
         }
     }
+    #[cfg(unix)]
+    fn from_unix_ids(device: u64, inode: u64) -> Result<Self> {
+        if inode == 0 {
+            bail!("Native filesystem identity is unavailable");
+        }
+        Ok(Self { device, inode })
+    }
     pub fn of(handle: &File) -> Result<Self> {
         #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt;
             let metadata = handle.metadata()?;
-            if metadata.ino() == 0 {
-                bail!("Native filesystem identity is unavailable");
-            }
-            Ok(Self {
-                device: metadata.dev(),
-                inode: metadata.ino(),
-            })
+            Self::from_unix_ids(metadata.dev(), metadata.ino())
         }
         #[cfg(windows)]
         {
@@ -583,15 +584,8 @@ fn remove_owned_directory_with(
                 expected.require_matches(&file)?;
                 // A private name permits verification after the rename, before unlinking.
                 let detached = quarantine.join(format!(".alcuin-remove-{}", uuid::Uuid::new_v4()));
-                rename_no_replace(&file, &detached)?;
-                if let Err(error) = expected.require_matches(&detached) {
-                    let _ = rename_no_replace(&detached, &file);
-                    return Err(error);
-                }
-                if let Err(error) = remove_exact(&detached, expected) {
-                    let _ = rename_no_replace(&detached, &file);
-                    return Err(error);
-                }
+                let verify = |p: &Path| expected.require_matches(p);
+                detach_and_remove_file(&file, &detached, expected, verify, remove_exact)?;
             }
             directory.require_matches(&quarantine)?;
             // rmdir fails on any newly introduced contents. It never follows a symlink.
@@ -603,6 +597,22 @@ fn remove_owned_directory_with(
         }
         removal
     }
+}
+
+#[cfg(not(windows))]
+fn detach_and_remove_file(
+    file: &Path,
+    detached: &Path,
+    expected: &NativeEntry,
+    verify: impl FnOnce(&Path) -> Result<()>,
+    remove: impl FnOnce(&Path, &NativeEntry) -> Result<()>,
+) -> Result<()> {
+    rename_no_replace(file, detached)?;
+    if let Err(error) = verify(detached).and_then(|()| remove(detached, expected)) {
+        let _ = rename_no_replace(detached, file);
+        return Err(error);
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -672,6 +682,46 @@ mod tests {
         result.unwrap();
         assert!(!path.exists());
         assert!(!moved.exists());
+    }
+    #[cfg(unix)]
+    #[test]
+    fn unix_identity_rejects_zero_inode_and_accepts_nonzero() {
+        assert!(NativeIdentity::from_unix_ids(7, 0).is_err());
+        assert_eq!(
+            NativeIdentity::from_unix_ids(7, 42).unwrap(),
+            NativeIdentity {
+                device: 7,
+                inode: 42
+            }
+        );
+    }
+    #[cfg(not(windows))]
+    #[test]
+    fn detach_and_remove_file_rolls_back_on_verify_or_remove_failure() {
+        let root = tempfile::tempdir().unwrap();
+        let file = root.path().join("owner.json");
+        let detached = root.path().join(".detached");
+        fs::write(&file, b"keep").unwrap();
+        let expected = NativeEntry::open(&file, false).unwrap();
+
+        let remove = |_: &Path, _: &NativeEntry| bail!("remove failed");
+        let err = detach_and_remove_file(
+            &file,
+            &detached,
+            &expected,
+            |_| bail!("verify failed"),
+            remove,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("verify failed"));
+        assert!(file.exists());
+        assert!(!detached.exists());
+
+        let err =
+            detach_and_remove_file(&file, &detached, &expected, |_| Ok(()), remove).unwrap_err();
+        assert!(err.to_string().contains("remove failed"));
+        assert!(file.exists());
+        assert!(!detached.exists());
     }
 }
 #[cfg(test)]
