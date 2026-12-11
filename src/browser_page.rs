@@ -344,6 +344,7 @@ pub(crate) fn classify_ui_warning(text: &str) -> Option<&'static str> {
     let normalized = warning_words(text);
     [
         (&*RATE_LIMIT, "rate_limit"),
+        (&*TOO_LONG, "message_too_long"),
         (&*UNAVAILABLE, "temporary_unavailable"),
         (&*CONNECTION, "temporary_unavailable"),
         (&*CHALLENGE, "auth_or_challenge"),
@@ -391,6 +392,7 @@ fn holds_retry_back(raw: &Value) -> bool {
         let words = warning_words(&text);
         words.contains("limit")
             || RATE_LIMIT.is_match(&words)
+            || TOO_LONG.is_match(&words)
             || CHALLENGE.is_match(&words)
             || CONNECTION.is_match(&words)
     })
@@ -450,6 +452,12 @@ fn blocker(text: String) -> Option<(bool, String)> {
 }
 static LIMIT: LazyLock<regex::Regex> =
     LazyLock::new(|| regex::Regex::new(r"(?-u:\b)limits?(?-u:\b)").expect("limit pattern"));
+static TOO_LONG: LazyLock<regex::Regex> = LazyLock::new(|| {
+    regex::Regex::new(
+        r"(?-u:\b)(message (you submitted )?(is |was )?too long|too long please|exceeds? (the )?maximum (message )?length|prompt is too long|reduce (the )?length of (your )?message)(?-u:\b)",
+    )
+    .expect("too long pattern")
+});
 static NOT_REFUSED: LazyLock<regex::Regex> = LazyLock::new(|| {
     regex::Regex::new(r"(?-u:\b)(nearing|approaching|will use another model)(?-u:\b)")
         .expect("not refused pattern")
@@ -484,6 +492,14 @@ pub(crate) async fn answer_stop(
             anyhow::Error::from(crate::browser_provider::Failure::GenerationFailed)
                 .context(warning),
         );
+    }
+    if let Some(message) =
+        ui_warning_texts(&raw).find(|text| TOO_LONG.is_match(&warning_words(text)))
+    {
+        let warning = warning_error("message_too_long", &message, "the assistant", log);
+        return Some(anyhow::anyhow!(
+            "ChatGPT rejected the prompt as too long before any answer; stopped without waiting for the answer deadline. Shorten the prompt or attach fewer files before retrying. {warning}"
+        ));
     }
     let watch = watch?;
     let idle = observed["stopExists"] == false && observed["strongThinkingActive"] == false;
@@ -669,6 +685,60 @@ mod dialog_close_tests {
         assert_eq!(next_dialog_event(&mut rx).await, Some(json!({"n": 2})));
         drop(tx);
         assert_eq!(next_dialog_event(&mut rx).await, None);
+    }
+}
+
+#[cfg(test)]
+mod too_long_tests {
+    use super::*;
+
+    #[test]
+    fn message_too_long_warnings_classify_and_hold_retry_back() {
+        let samples = [
+            "The message you submitted was too long, please reload the conversation and submit something shorter.",
+            "The message you submitted is too long for this model.",
+            "Your prompt is too long for this model.",
+            "Input exceeds the maximum length.",
+        ];
+        for sample in samples {
+            assert_eq!(
+                classify_ui_warning(sample),
+                Some("message_too_long"),
+                "{sample}"
+            );
+            let raw = json!([{"text": sample}]);
+            assert!(holds_retry_back(&raw), "{sample}");
+        }
+        assert_eq!(classify_ui_warning("Everything is ready"), None);
+    }
+
+    #[tokio::test]
+    async fn message_too_long_notice_stops_answer_wait_immediately() {
+        let notices = json!([{
+            "text": "The message you submitted was too long, please reload the conversation and submit something shorter.",
+            "source": "selector",
+            "role": "alert"
+        }]);
+        let (cdp, _peer) = crate::cdp::fake::peer(Duration::from_secs(1), move |_| {
+            crate::cdp::fake::Reply::value(notices.clone())
+        })
+        .await;
+        let observed = json!({"pending": true, "stopExists": true, "strongThinkingActive": true});
+        let err = answer_stop(
+            &cdp,
+            &observed,
+            None,
+            Duration::from_secs(1),
+            &CancellationToken::new(),
+            &|_| {},
+        )
+        .await
+        .expect("message_too_long notice must stop the answer wait");
+        assert!(
+            err.to_string()
+                .contains("ChatGPT rejected the prompt as too long"),
+            "{err}"
+        );
     }
 }
 

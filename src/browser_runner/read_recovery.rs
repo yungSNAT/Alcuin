@@ -397,4 +397,98 @@ mod tests {
             .unwrap();
         assert_eq!(unbounded.answer, full.answer);
     }
+    #[tokio::test]
+    async fn observe_zero_budget_record_io_error_and_borrowed_authority_fail_closed() {
+        use crate::browser_runner::cov_support_tests::{
+            CONV_ID, ChatgptSetup, assert_err_contains, assert_io_err, block_store_writes,
+            unblock_store_writes,
+        };
+        use crate::cdp::fake::{Reply, peer};
+
+        let target_id = "PUBLIC-target-rr";
+        let url = format!("https://chatgpt.com/c/{CONV_ID}?temporary-chat=true");
+        let (browser, _task) = peer(Duration::from_secs(2), move |req| match req.method.as_str() {
+            "Target.attachToTarget" => Reply::Result(json!({"sessionId": "PUBLIC-sess"})),
+            "Target.getTargetInfo" => Reply::Result(json!({
+                "targetInfo": {"targetId": target_id, "type": "page", "url": url, "attached": true}
+            })),
+            _ => Reply::value(json!(true)),
+        })
+        .await;
+        let options = json!({
+            "prompt": "PUBLIC rr prompt", "model": "gpt-6-pro", "mode": "browser",
+        });
+        let setup = ChatgptSetup::new("127.0.0.1", target_id, options, browser, |_, _, _, _| {
+            json!({})
+        })
+        .await;
+        let ctx = Context::capture(
+            &setup.store,
+            &setup.id,
+            &setup.witness,
+            &setup.committed,
+            &setup.target,
+            &setup.endpoint,
+            TargetAuthority::Created(Some(&setup.creator)),
+            &setup.reservation,
+        )
+        .unwrap();
+        let zero = RunnerLimits {
+            commit: Duration::ZERO,
+            ..setup.limits.clone()
+        };
+        let noop = |_limits: RunnerLimits| async { Ok(()) };
+        noop(zero.clone()).await.unwrap();
+        let err = Budget::new(true)
+            .observe(
+                Err::<(), _>(crate::browser_provider::Failure::CommitDeadline.into()),
+                &ctx,
+                &zero,
+                &setup.cancel,
+                noop,
+            )
+            .await
+            .unwrap_err();
+        use crate::browser_provider::Failure;
+        let ok = matches!(err.downcast_ref::<Failure>(), Some(Failure::CommitDeadline));
+        assert!(ok, "{err:#}");
+        let locks = block_store_writes(&setup.store);
+        let record_res = ctx.record("observing", &setup.cancel);
+        unblock_store_writes(&locks);
+        assert_io_err(record_res, "read-recovery-record-write-error");
+
+        setup
+            .store
+            .update(&setup.id, |current| {
+                let mut browser = current["browser"].clone();
+                let runtime = browser["runtime"].as_object_mut().unwrap();
+                runtime.remove("ownedRecoveryTarget");
+                runtime.insert(
+                    "borrowedTarget".into(),
+                    json!({
+                        "host": setup.endpoint.host,
+                        "port": setup.endpoint.port,
+                        "targetId": target_id,
+                    }),
+                );
+                Ok(Some(json!({"browser": browser})))
+            })
+            .unwrap();
+        let borrowed_ctx = Context::capture(
+            &setup.store,
+            &setup.id,
+            &setup.witness,
+            &setup.committed,
+            &setup.target,
+            &setup.endpoint,
+            TargetAuthority::Borrowed,
+            &setup.reservation,
+        )
+        .unwrap();
+        assert_err_contains(
+            borrowed_ctx.require(&setup.cancel),
+            "read-recovery-borrowed-authority",
+            "Original-target observation needs its original allocated target creator",
+        );
+    }
 }

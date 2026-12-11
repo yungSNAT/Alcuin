@@ -311,3 +311,201 @@ async fn collect_deliveries_covers_missing_button_file_and_download_setup_errors
     );
     assert_io_err(e515, "download-stage-write-failure");
 }
+
+#[tokio::test]
+async fn deliveries_cover_saved_image_write_error_automatic_image_warning_and_settle_outcome() {
+    let target_id = "PUBLIC-target-del-settle";
+    let url = format!("https://chatgpt.com/c/{CONV_ID}?temporary-chat=true");
+    let (browser, _task) = peer(Duration::from_secs(2), move |req| {
+        match req.method.as_str() {
+            "Target.attachToTarget" => Reply::Result(json!({"sessionId": "PUBLIC-sess"})),
+            "Target.getTargetInfo" => Reply::Result(json!({
+                "targetInfo": {"targetId": target_id, "type": "page", "url": url, "attached": true}
+            })),
+            "Runtime.evaluate" => {
+                let expr = req.params["expression"].as_str().unwrap_or("");
+                if expr.contains("alcuin-dom:temporary-chat") {
+                    Reply::value(json!({"state": true}))
+                } else {
+                    Reply::value(json!(true))
+                }
+            }
+            _ => Reply::ok(),
+        }
+    })
+    .await;
+    let png = [0x89u8, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0];
+    let options = json!({
+        "prompt": "PUBLIC auto image prompt",
+        "model": "gpt-6-pro",
+        "mode": "browser",
+    });
+    let setup = ChatgptSetup::new(
+        "127.0.0.1",
+        target_id,
+        options,
+        browser,
+        move |store, id, _, cancel| {
+            let artifacts_dir = store.directory(id).unwrap().join("artifacts");
+            fs::create_dir_all(&artifacts_dir).unwrap();
+            let img_path = artifacts_dir.join("file_saved_1.png");
+            let publication = artifacts::publish(&png, &img_path, true, cancel).unwrap();
+            json!({
+                "artifacts": [{
+                    "kind": "image",
+                    "fileId": "file_saved_1",
+                    "url": "https://chatgpt.com/backend-api/estuary/content?id=file_saved_1",
+                    "path": publication.path,
+                    "sha256": publication.sha256,
+                    "sizeBytes": publication.size_bytes,
+                    "mimeType": "image/png",
+                    "publicationReceipt": publication,
+                    "origin": {
+                        "mode": "local",
+                        "targetId": target_id,
+                        "assistantMessageId": "m1",
+                        "assistantTurnId": "t1",
+                    },
+                }]
+            })
+        },
+    )
+    .await;
+    let saved = setup.store.require(&setup.id).unwrap();
+    let outcome = OutcomeWitness::capture(
+        &saved,
+        &setup.target,
+        &setup.endpoint,
+        &setup.receipt,
+        &setup.committed.options_sha256,
+        TargetAuthority::Created(Some(&setup.creator)),
+    )
+    .unwrap();
+
+    // 1. candidates.is_empty() with saved images -> save_image_delivery fails on store write error.
+    let saved_obs = json!({
+        "text": "PUBLIC image answer",
+        "images": [{
+            "fileId": "file_saved_1",
+            "url": "https://chatgpt.com/backend-api/estuary/content?id=file_saved_1",
+        }],
+        "files": [],
+        "lastAssistantMessageId": "m1",
+        "lastAssistantTurnId": "t1",
+    });
+    let locks = block_store_writes(&setup.store);
+    let err = run_inventory(&setup, &outcome, &saved_obs).await;
+    unblock_store_writes(&locks);
+    assert_io_err(err, "save-image-delivery-write-error");
+
+    // 2. publish_downloaded_candidate: automatic image save error records warning and stops loop.
+    let mut image_delivery = ImageDelivery::after_previous(
+        &saved["options"],
+        &setup.temp_path,
+        &setup.temp_path,
+        &[],
+        0,
+    )
+    .unwrap();
+    let mut artifacts_out = Vec::new();
+    let candidate = json!({
+        "fileId": "file_auto_fail",
+        "url": "https://chatgpt.com/backend-api/estuary/content?id=file_auto_fail",
+        "filename": "auto.png",
+    });
+    let origin = json!({"mode": "local", "targetId": target_id});
+    let cont = publish_downloaded_candidate(
+        &setup.store,
+        &setup.id,
+        &setup.witness,
+        &outcome,
+        &saved,
+        &mut image_delivery,
+        &setup.temp_path,
+        "image",
+        false,
+        &candidate,
+        "auto.png",
+        origin,
+        b"not-a-valid-image",
+        |_| Ok(()),
+        &mut artifacts_out,
+        &setup.cancel,
+    )
+    .unwrap();
+    assert!(!cont, "automatic image publish failure should stop loop");
+    assert_eq!(artifacts_out.len(), 1);
+    assert_eq!(artifacts_out[0]["code"], "image-download-failed");
+    assert_eq!(artifacts_out[0]["fallbackAllowed"], false);
+
+    // 3. settle_download_outcome: warning, ok-without-warning, saved-err, finished-err.
+    let warned = settle_download_outcome(
+        &setup.store,
+        &setup.id,
+        &setup.witness,
+        &outcome,
+        &saved,
+        Ok(vec![]),
+        Ok(Some("PUBLIC cleanup warning".into())),
+        &setup.cancel,
+    )
+    .unwrap();
+    assert_eq!(warned.len(), 1);
+    assert_eq!(warned[0]["code"], "artifact-staging-cleanup-failed");
+
+    let locks = block_store_writes(&setup.store);
+    let warn_write_err = settle_download_outcome(
+        &setup.store,
+        &setup.id,
+        &setup.witness,
+        &outcome,
+        &saved,
+        Ok(vec![]),
+        Ok(Some("PUBLIC cleanup warning".into())),
+        &setup.cancel,
+    );
+    unblock_store_writes(&locks);
+    assert_io_err(warn_write_err, "settle-warning-write-err");
+
+    let clean = settle_download_outcome(
+        &setup.store,
+        &setup.id,
+        &setup.witness,
+        &outcome,
+        &saved,
+        Ok(vec![]),
+        Ok(None),
+        &setup.cancel,
+    )
+    .unwrap();
+    assert!(clean.is_empty());
+
+    assert_err_contains(
+        settle_download_outcome(
+            &setup.store,
+            &setup.id,
+            &setup.witness,
+            &outcome,
+            &saved,
+            Err(anyhow::anyhow!("PUBLIC saved err")),
+            Ok(None),
+            &setup.cancel,
+        ),
+        "settle-saved-err",
+        "PUBLIC saved err",
+    );
+    assert_err_contains(
+        settle_download_outcome(
+            &setup.store,
+            &setup.id,
+            &setup.witness,
+            &outcome,
+            &saved,
+            Ok(vec![]),
+            Err(anyhow::anyhow!("PUBLIC finish err")),
+            &setup.cancel,
+        ),
+        "settle-finish-err",
+        "PUBLIC finish err",
+    );
+}
