@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- ChatGPT model and effort picker inspection and selection now support the inverted power-slider wrapper layout where `[data-model-picker-power-slider]` wraps `[role="menuitem"][data-reasoning-slider="true"]`, preventing false `controls_broken` and `selection-unverified` failures whilst preserving strict menu containment.
 - Clarified in `docs/browser.md`, `docs/cli-reference.md` and `docs/configuration.md` that new browser dispatches refuse `--browser-model-strategy current` and `ignore` before any picker change; conditionally logged `observedLabel` and `observedLevel` in session logs and MCP summaries when present; added fast `message_too_long` rejection detection in browser UI warning handling; and added blind first-verdict prompt guidance to `skills/alcuin/SKILL.md`.
 - Added unit tests covering missed error, retry, recovery-capture, delivery-inventory and Grok branches in `browser_runner`.
 - Updated lockfile dependencies (`json5`, `regex`, `ryu-js`, `sha2`, `zeroize`, plus `fuzz/Cargo.lock` `serde` 1.0.230 and `serde_json` >= 1.0.157) and bumped the attribution-policy workflow to v0.7.0.
