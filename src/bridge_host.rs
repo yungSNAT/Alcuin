@@ -546,6 +546,32 @@ async fn background(
     browser: &Value,
     cancel: &CancellationToken,
 ) -> Result<()> {
+    background_with_exe(
+        &std::env::current_exe()?,
+        options,
+        store,
+        cwd,
+        env,
+        path,
+        connection,
+        browser,
+        cancel,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn background_with_exe(
+    exe: &Path,
+    options: &Value,
+    store: &SessionStore,
+    cwd: &Path,
+    env: &Environment,
+    path: &Path,
+    connection: &Value,
+    browser: &Value,
+    cancel: &CancellationToken,
+) -> Result<()> {
     use std::fs::OpenOptions;
     use std::io::Write;
     let bind = policy::nonempty(options["bind"].as_str()).unwrap_or("127.0.0.1:9473");
@@ -561,7 +587,7 @@ async fn background(
         log.mode(0o600);
     }
     let log = log.open(&log_path)?; // NOSONAR: brief local file access
-    let mut command = std::process::Command::new(std::env::current_exe()?);
+    let mut command = std::process::Command::new(exe);
     command
         .args([
             "bridge",
@@ -1759,6 +1785,40 @@ mod tests {
         )
         .await
         .unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let (bg_home, bg_store, bg_env, bg_bind) = bridge_home();
+            let sleeper = bg_home.path().join("slow-bridge");
+            std::fs::write(&sleeper, "#!/bin/sh\nexec sleep 5\n").unwrap();
+            std::fs::set_permissions(&sleeper, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let bg_cancel = CancellationToken::new();
+            let trigger = bg_cancel.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                trigger.cancel();
+            });
+            let conn_path = bg_home.path().join("connection.json");
+            let err = background_with_exe(
+                &sleeper,
+                &json!({"bind": bg_bind}),
+                &bg_store,
+                bg_home.path(),
+                &bg_env,
+                &conn_path,
+                &json!({}),
+                &json!({}),
+                &bg_cancel,
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains("Background bridge startup cancelled"),
+                "{err:#}"
+            );
+        }
 
         let home = tempfile::tempdir().unwrap();
         let store = SessionStore::new(home.path());

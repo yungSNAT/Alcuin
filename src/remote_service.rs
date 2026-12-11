@@ -595,46 +595,23 @@ mod tests {
             .await
             .unwrap();
         let port = listener.local_addr().unwrap().port();
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
         let server = tokio::spawn(async move {
-            use futures_util::{SinkExt, StreamExt};
             use tokio::io::{AsyncReadExt, AsyncWriteExt};
-            use tokio_tungstenite::tungstenite::Message;
-            loop {
-                let Ok((mut socket, _)) = listener.accept().await else {
-                    break;
-                };
-                let mut peek = [0u8; 64];
-                let n = socket.peek(&mut peek).await.unwrap_or(0);
-                if peek[..n].windows(13).any(|w| w == b"/json/version") {
-                    let mut request = [0u8; 1024];
-                    let _ = socket.read(&mut request).await;
-                    let body = format!(
-                        r#"{{"webSocketDebuggerUrl":"ws://127.0.0.1:{port}/devtools/browser/test-manual-login"}}"#
-                    );
-                    let reply = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                        body.len()
-                    );
-                    let _ = socket.write_all(reply.as_bytes()).await;
-                } else {
-                    tokio::spawn(async move {
-                        if let Ok(mut ws) = tokio_tungstenite::accept_async(socket).await {
-                            while let Some(Ok(frame)) = ws.next().await {
-                                if let Message::Text(text) = frame
-                                    && let Ok(val) = serde_json::from_str::<Value>(&text)
-                                    && let Some(id) = val.get("id")
-                                {
-                                    let _ = ws
-                                        .send(Message::Text(
-                                            json!({"id": id, "result": {}}).to_string().into(),
-                                        ))
-                                        .await;
-                                }
-                            }
-                        }
-                    });
-                }
-            }
+            let (mut http_socket, _) = listener.accept().await.unwrap();
+            let mut request = [0u8; 1024];
+            let _ = http_socket.read(&mut request).await;
+            let body = format!(
+                r#"{{"webSocketDebuggerUrl":"ws://127.0.0.1:{port}/devtools/browser/test-manual-login"}}"#
+            );
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = http_socket.write_all(reply.as_bytes()).await;
+            let (ws_socket, _) = listener.accept().await.unwrap();
+            let _ws = tokio_tungstenite::accept_async(ws_socket).await.unwrap();
+            let _ = done_rx.await;
         });
         let wrapper = home.path().join("chromium");
         let script = format!(
@@ -658,7 +635,8 @@ mod tests {
         let started = bootstrap(&browser, &env, home.path(), &CancellationToken::new())
             .await
             .unwrap();
-        server.abort();
+        let _ = done_tx.send(());
+        server.await.unwrap();
         assert!(started);
     }
 }
