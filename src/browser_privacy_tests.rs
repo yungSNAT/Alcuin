@@ -1317,7 +1317,10 @@ const PRO_PICKER_SETUP: &str = r#"(cfg)=>{
   const open=()=>{
     wrapper=document.createElement('div');
     wrapper.setAttribute('data-radix-popper-content-wrapper','');
-    wrapper.innerHTML=`<style>[role=menu] [role=menuitem],[role=menu] [role=menuitemradio],[role=slider]{display:block;min-width:40px;min-height:10px}</style><div data-side="bottom" data-align="center" role="menu" aria-orientation="vertical" data-state="open" data-radix-menu-content="" dir="ltr" id="PUBLIC-menu" aria-labelledby="PUBLIC-trigger" tabindex="-1" data-orientation="vertical"><div data-reduced-motion="false" data-transitions-ready="true" data-model-picker-view="simple"><div id="PUBLIC-simple" aria-hidden="false" data-active="true"><div><div data-active="true"><div data-explicit-model="false" data-inline-model="false" data-effort-header="true" data-ultra-warning-visible="false"><div role="menuitem" aria-label="Select model" data-interactive="true" data-model-picker-view-toggle="true" tabindex="0" data-orientation="vertical" data-radix-collection-item=""><div data-menu-row-content="true"><span><span><span data-power-disabled="false" data-accent="false" data-effort-only="true" data-maximum="false"></span></span></span></div></div></div></div><div data-active="true"><div><span aria-live="polite" id="PUBLIC-status" role="status"></span><span id="PUBLIC-hint">Use Left and Right arrow keys to adjust power</span><div role="menuitem" aria-describedby="PUBLIC-status PUBLIC-hint" aria-keyshortcuts="ArrowLeft ArrowRight" aria-label="Power" data-reasoning-slider="true" tabindex="-1" data-orientation="vertical" data-radix-collection-item=""><div data-menu-row-content="true"><span><div data-keyboard-focused="false" data-model-picker-power-slider=""><span dir="ltr" data-orientation="horizontal" aria-disabled="false" data-locked="false"><span><span role="slider" aria-valuemin="0" aria-valuemax="${state.max}" aria-orientation="horizontal" data-orientation="horizontal" tabindex="-1" aria-hidden="true" data-radix-collection-item="" aria-valuenow="0"></span></span></span></div></span></div></div></div></div></div></div><div id="PUBLIC-models" aria-hidden="true" data-active="false" inert=""><div><div data-active="false"><div>${radio('GPT-6')}${radio('GPT-5.6 Sol')}${radio('GPT-6.2 Sol')}${radio('Pro')}</div></div></div></div></div></div>`;
+    const powerMarkup=cfg.wrappedSlider
+      ? `<div data-keyboard-focused="false" data-model-picker-power-slider=""><span dir="ltr" data-orientation="horizontal" aria-disabled="false" data-locked="false"><div data-passed=""><div role="menuitem" aria-describedby="PUBLIC-status PUBLIC-hint" aria-keyshortcuts="ArrowLeft ArrowRight" aria-label="Power" data-reasoning-slider="true" tabindex="-1" data-orientation="vertical" data-radix-collection-item=""><span role="slider" aria-valuemin="0" aria-valuemax="${state.max}" aria-orientation="horizontal" data-orientation="horizontal" tabindex="-1" aria-hidden="true" data-radix-collection-item="" aria-valuenow="0"></span></div></div></span></div>`
+      : `<div role="menuitem" aria-describedby="PUBLIC-status PUBLIC-hint" aria-keyshortcuts="ArrowLeft ArrowRight" aria-label="Power" data-reasoning-slider="true" tabindex="-1" data-orientation="vertical" data-radix-collection-item=""><div data-menu-row-content="true"><span><div data-keyboard-focused="false" data-model-picker-power-slider=""><span dir="ltr" data-orientation="horizontal" aria-disabled="false" data-locked="false"><span><span role="slider" aria-valuemin="0" aria-valuemax="${state.max}" aria-orientation="horizontal" data-orientation="horizontal" tabindex="-1" aria-hidden="true" data-radix-collection-item="" aria-valuenow="0"></span></span></span></div></span></div></div>`;
+    wrapper.innerHTML=`<style>[role=menu] [role=menuitem],[role=menu] [role=menuitemradio],[role=slider]{display:block;min-width:40px;min-height:10px}</style><div data-side="bottom" data-align="center" role="menu" aria-orientation="vertical" data-state="open" data-radix-menu-content="" dir="ltr" id="PUBLIC-menu" aria-labelledby="PUBLIC-trigger" tabindex="-1" data-orientation="vertical"><div data-reduced-motion="false" data-transitions-ready="true" data-model-picker-view="simple"><div id="PUBLIC-simple" aria-hidden="false" data-active="true"><div><div data-active="true"><div data-explicit-model="false" data-inline-model="false" data-effort-header="true" data-ultra-warning-visible="false"><div role="menuitem" aria-label="Select model" data-interactive="true" data-model-picker-view-toggle="true" tabindex="0" data-orientation="vertical" data-radix-collection-item=""><div data-menu-row-content="true"><span><span><span data-power-disabled="false" data-accent="false" data-effort-only="true" data-maximum="false"></span></span></span></div></div></div></div><div data-active="true"><div><span aria-live="polite" id="PUBLIC-status" role="status"></span><span id="PUBLIC-hint">Use Left and Right arrow keys to adjust power</span>${powerMarkup}</div></div></div></div><div id="PUBLIC-models" aria-hidden="true" data-active="false" inert=""><div><div data-active="false"><div>${radio('GPT-6')}${radio('GPT-5.6 Sol')}${radio('GPT-6.2 Sol')}${radio('Pro')}</div></div></div></div></div></div>`;
     document.body.append(wrapper);
     trigger.setAttribute('aria-expanded','true');
     trigger.setAttribute('data-state','open');
@@ -1416,6 +1419,22 @@ async fn pro_model_picker_cases(page: &Cdp) -> Result<()> {
         );
         reservation.release_clean(SHORT).await?;
     }
+    // 11 December 2026 DOM wrap: [data-model-picker-power-slider] wraps [role=menuitem][data-reasoning-slider].
+    let mut wrapped = picker(json!({"model":"Pro","level":4,"max":4,"wrappedSlider":true})).await?;
+    let observed = wrapped
+        .inspect_current_effort("pro", SHORT, &cancel)
+        .await?;
+    anyhow::ensure!(observed["status"] == "ready", "wrapped inspect: {observed}");
+    let (_, _, chosen) = wrapped
+        .select_pair("select", "GPT-6", "extra-high", SHORT, &cancel)
+        .await
+        .context("Select extra-high on wrapped power slider")?;
+    anyhow::ensure!(chosen == "gpt-6-astra", "wrapped select: {chosen}");
+    anyhow::ensure!(
+        state().await? == json!({"model":"GPT-6","level":3,"open":false}),
+        "wrapped state after extra-high"
+    );
+    wrapped.release_clean(SHORT).await?;
     // The Pro radio counts only whilst the slider reads Pro, and only for a Pro target.
     for (model, level, target, status) in [
         ("Pro", 4, "pro", "ready"),
