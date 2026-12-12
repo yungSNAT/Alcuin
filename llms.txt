@@ -5,7 +5,7 @@
 > Windows, Linux and macOS on Apple silicon; model labels in ChatGPT do not prove which backend
 > model answered.
 
-Version 0.3.0. Release archives carry both binaries for Linux (x86_64 and aarch64, glibc 2.39 or
+The [latest release](https://github.com/yungSNAT/Alcuin/releases/latest) includes both binaries for Linux (x86_64 and aarch64, glibc 2.39 or
 later), macOS (Apple silicon) and Windows (x86_64), and `alcuin.mcpb` installs the MCP server in
 Claude Desktop on Windows, Linux and macOS (Apple silicon). On macOS no browser run has been checked against live
 ChatGPT. To build instead, use Rust 1.99 or later: `cargo install --locked --path .` in a
@@ -16,6 +16,8 @@ macOS; to use another, such as Brave on Windows, set `CHROME_PATH` to its execut
 ## Start
 
 - [README](https://github.com/yungSNAT/Alcuin#readme): install, use, settings and known limitations.
+- [Homebrew](https://github.com/yungSNAT/Alcuin#how-do-i-install-alcuin-with-homebrew) covers installation and verification on Apple silicon Macs and Linux.
+- [Blind first review](https://github.com/yungSNAT/Alcuin/blob/main/docs/agents.md#how-do-i-ask-for-a-blind-first-review) explains how to ask a neutral question and check the evidence.
 - [SECURITY.md](https://github.com/yungSNAT/Alcuin/blob/main/SECURITY.md): what Alcuin can reach and how to report a vulnerability.
 
 ## Docs
