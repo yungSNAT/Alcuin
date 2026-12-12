@@ -7,11 +7,11 @@
     "url": "https://github.com/yungSNAT/Alcuin",
     "source": "github"
   },
-  "version": "0.3.0",
+  "version": "0.3.1",
   "packages": [
     {
       "registryType": "mcpb",
-      "identifier": "https://github.com/yungSNAT/Alcuin/releases/download/v0.3.0/alcuin.mcpb",
+      "identifier": "https://github.com/yungSNAT/Alcuin/releases/download/v0.3.1/alcuin.mcpb",
       "fileSha256": "33b1f011345068571fd618d5accf41ae6a18f40e7092df078e43e804eb6516cf",
       "transport": {
         "type": "stdio"
