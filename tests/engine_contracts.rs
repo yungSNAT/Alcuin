@@ -109,7 +109,10 @@ fn legacy_browser_and_explicit_provider_flags_keep_their_cli_priority() {
             assert!(
                 String::from_utf8(output.stdout)
                     .unwrap()
-                    .starts_with("[dry-run] Alcuin (0.3.0) would call gpt-6-astra")
+                    .starts_with(&format!(
+                        "[dry-run] Alcuin ({}) would call gpt-6-astra",
+                        env!("CARGO_PKG_VERSION")
+                    ))
             );
         } else {
             let output = String::from_utf8(output.stdout).unwrap();
