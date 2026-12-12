@@ -40,11 +40,19 @@ irm https://raw.githubusercontent.com/yungSNAT/Alcuin/main/install.ps1 | iex
 
 ### How do I install Alcuin with Homebrew?
 
-On an Apple silicon Mac or Linux (x86-64 or Arm64), install both binaries from the [Alcuin tap](https://github.com/yungSNAT/homebrew-alcuin). Check the CLI version and run the formula's test.
+Homebrew installs both binaries on Apple silicon Macs and on Linux (x86-64 or Arm64 with glibc 2.39 or later). If you have never tapped `yungSNAT/alcuin`, Homebrew uses the [dedicated tap](https://github.com/yungSNAT/homebrew-alcuin).
 
 ```sh
 brew install yungSNAT/alcuin/alcuin
 alcuin --version
+brew test yungSNAT/alcuin/alcuin
+```
+
+If you followed the earlier instructions, `brew tap-info yungSNAT/alcuin` may show `https://github.com/yungSNAT/Alcuin` as the source. Homebrew keeps that choice. To upgrade an existing installation from that source, refresh the tap and upgrade the formula.
+
+```sh
+brew update
+brew upgrade yungSNAT/alcuin/alcuin
 brew test yungSNAT/alcuin/alcuin
 ```
 
