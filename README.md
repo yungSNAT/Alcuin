@@ -38,12 +38,25 @@ Windows, in PowerShell, into `%LOCALAPPDATA%\Programs\Alcuin`, which it adds to 
 irm https://raw.githubusercontent.com/yungSNAT/Alcuin/main/install.ps1 | iex
 ```
 
-With Homebrew, on macOS (Apple silicon) or Linux, this repository is also a tap:
+### How do I install Alcuin with Homebrew?
+
+Homebrew installs both binaries on Apple silicon Macs and on Linux (x86-64 or Arm64 with glibc 2.39 or later). If you have never tapped `yungSNAT/alcuin`, Homebrew uses the [dedicated tap](https://github.com/yungSNAT/homebrew-alcuin).
 
 ```sh
-brew tap yungsnat/alcuin https://github.com/yungSNAT/Alcuin
-brew install yungsnat/alcuin/alcuin
+brew install yungSNAT/alcuin/alcuin
+alcuin --version
+brew test yungSNAT/alcuin/alcuin
 ```
+
+If you followed the earlier instructions, `brew tap-info yungSNAT/alcuin` may show `https://github.com/yungSNAT/Alcuin` as the source. Homebrew keeps that choice. To upgrade an existing installation from that source, refresh the tap and upgrade the formula.
+
+```sh
+brew update
+brew upgrade yungSNAT/alcuin/alcuin
+brew test yungSNAT/alcuin/alcuin
+```
+
+### Other installation options
 
 With Node.js 20 or later, from v0.3.0, the release's `alcuin-<version>.tgz` is an npm launcher: `npm install -g https://github.com/yungSNAT/Alcuin/releases/download/v<version>/alcuin-<version>.tgz` installs `alcuin` and `alcuin-mcp` commands that download that release's binaries on first run and check them against checksums shipped inside the package ([npm/alcuin](npm/alcuin/README.md)). npm 12 and later refuse a tarball URL by default, so with them run `npm install -g --allow-remote=all <that URL>`.
 
@@ -87,10 +100,10 @@ npx skills add yungSNAT/Alcuin --skill alcuin --global --agent "*" --yes
 
 ## Use
 
-Preview the prompt and files without contacting a model:
+For a [blind first review](docs/agents.md#how-do-i-ask-for-a-blind-first-review), ask a neutral question and request evidence. Run this preview from an Alcuin checkout or substitute your own files. It shows what would go to the model without sending anything.
 
 ```sh
-alcuin --dry-run summary --files-report -p "Review this module" --file src/lib.rs
+alcuin --dry-run summary --files-report -p "How does aligned_timestamp handle invalid dates? Cite the code and tests." --file src/session_display.rs --file src/session_display_coverage_tests.rs
 ```
 
 **ChatGPT in the browser.** Alcuin uses its own Chrome profile, separate from your normal one. Sign in once:
