@@ -20,6 +20,14 @@ For the review skill described below, run either command with `alcuin-review` in
 
 The [Claude Code plugin](mcp.md#claude-code-plugin) adds the same skill together with the MCP server, and an `alcuin-review` skill. That one reviews uncommitted changes, a commit or a pull request: it previews and asks before sending, runs `ground` on the answer, opens every cited line, and reports the findings that hold from P0 to P3 without changing code until you approve. For Codex, one `codex mcp add` command adds the server ([Codex in one command](mcp.md#codex-in-one-command)).
 
+## How do I ask for a blind first review?
+
+Give the reviewer the expected behaviour, the relevant files and any constraints. Keep your diagnosis and preferred fix for the second pass. That lets you compare independent conclusions.
+
+Suppose a parser must reject an empty file and accept a file with a header and no rows. Ask 'How does the parser handle each case? Cite the code and tests for each answer. What remains unverified?' Include the parser and its tests in the preview.
+
+Check the cited lines yourself. If you disagree, share the failing input or test result and ask which conclusion it supports.
+
 ## What the skill asks of the agent
 
 - **Approval before sending.** Everything attached goes to the provider, so the agent shows you the provider and the files and waits for your approval. Alcuin refuses a file or prompt that matches a credential pattern ([Files and limits](files.md#checks-before-sending)).
@@ -49,6 +57,7 @@ To make the rules part of a project, add a few lines to its `AGENTS.md` or `CLAU
 ## Second opinions
 - Ask before sending any file to Alcuin, and say which provider it goes to.
 - Preview with `--dry-run summary --files-report` first.
+- Ask for the first verdict before sharing your diagnosis. Ask for evidence and gaps.
 - Never rerun a prompt that may have been sent; attach to its session.
 - Run `alcuin ground` on an answer before acting on its citations.
 ```
