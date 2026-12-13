@@ -136,6 +136,58 @@ async fn attachment_menu_checks_navigation_before_declining_to_press_plus() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn attachment_menu_rechecks_navigation_after_enter_without_retrying() {
+    use crate::browser_search::{NAVIGATION, PROBE};
+
+    for changed in [true, false] {
+        let cancel = CancellationToken::new();
+        let (mut reservation, peer) = owned_peer(&cancel, move |request| {
+            if request.arg()["plusGuardId"] != "PUBLIC-attachment" {
+                return None;
+            }
+            let expression = request.expression();
+            Some(Reply::value(if expression.contains(PROBE) {
+                json!({"status":"focused"})
+            } else if expression.contains(NAVIGATION) {
+                json!({"contextMatches":!changed,"workSelected":changed})
+            } else if expression.contains(include_str!("../browser-scripts/composer-plus-clean.js"))
+            {
+                json!({"cleaned":true,"sawKeyDown":true,"clicked":true})
+            } else {
+                json!({"focused":true,"contextMatches":true})
+            }))
+        })
+        .await;
+        let cfg =
+            json!({"plusGuardId":"PUBLIC-attachment","navigation":navigation(PAGE_URL).unwrap()});
+        let result = open_attachment_menu(&mut reservation, &cfg, IO_TIMEOUT, &cancel).await;
+        let trace = stop_peer(&reservation, peer).await;
+        if changed {
+            assert!(
+                result
+                    .unwrap_err()
+                    .to_string()
+                    .contains("navigated to Work")
+            );
+        } else {
+            assert!(result.unwrap());
+        }
+        let keys: Vec<_> = trace
+            .iter()
+            .filter(|r| r["method"] == "Input.dispatchKeyEvent")
+            .map(|r| {
+                (
+                    r["params"]["type"].as_str().unwrap(),
+                    r["params"]["key"].as_str().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(keys, [("keyDown", "Enter"), ("keyUp", "Enter")]);
+        assert_eq!(script_args(&trace, NAVIGATION).len(), 1);
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn research_checks_the_staged_prompt_and_propagates_activation_failure() {
     for check_ready in [false, true] {
         let cancel = CancellationToken::new();

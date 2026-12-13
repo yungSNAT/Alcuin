@@ -150,14 +150,9 @@ async fn reverse_tunnel(
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
+        // Each attempt owns its process group, including OpenSSH proxy helpers.
         #[cfg(unix)]
-        {
-            use std::os::unix::process::CommandExt;
-            // Each attempt owns its process group, including OpenSSH proxy helpers.
-            unsafe {
-                command.pre_exec(|| check_setsid(libc::setsid()));
-            }
-        }
+        crate::process::detach_session(&mut command);
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
@@ -613,13 +608,7 @@ async fn background_with_exe(
         .stdout(log.try_clone()?)
         .stderr(log);
     #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        // SAFETY: setsid is async-signal-safe and touches no parent memory.
-        unsafe {
-            command.pre_exec(|| check_setsid(libc::setsid()));
-        }
-    }
+    crate::process::detach_session(&mut command);
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -1721,11 +1710,9 @@ mod tests {
         assert_eq!(identity.liveness(), crate::process::Liveness::Dead);
     }
     #[tokio::test]
-    async fn bridge_host_helpers_cover_setsid_cleanup_polling_and_gated_driver() {
+    async fn bridge_host_helpers_cover_group_cleanup_polling_and_gated_driver() {
         #[cfg(unix)]
         {
-            check_setsid(0).unwrap();
-            assert!(check_setsid(-1).is_err());
             check_kill_group_error(std::io::Error::from_raw_os_error(libc::ESRCH), false).unwrap();
             check_kill_group_error(std::io::Error::from_raw_os_error(libc::EPERM), true).unwrap();
             assert!(
@@ -1875,14 +1862,6 @@ mod tests {
         .await
         .unwrap_err();
         assert!(err.to_string().contains("Background bridge"), "{err:#}");
-    }
-}
-#[cfg(unix)]
-fn check_setsid(result: libc::c_int) -> std::io::Result<()> {
-    if result < 0 {
-        Err(std::io::Error::last_os_error())
-    } else {
-        Ok(())
     }
 }
 #[cfg(unix)]

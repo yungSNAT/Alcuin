@@ -211,7 +211,7 @@ pub(crate) fn exit_on_ctrl_c() {
     });
 }
 #[cfg(unix)]
-fn default_disposition(number: i32) {
+fn default_disposition(number: i32) -> ! {
     // SAFETY: restoring SIG_DFL and re-raising only reproduces the uninstalled behaviour.
     unsafe {
         libc::signal(number, libc::SIG_DFL);

@@ -1032,14 +1032,15 @@ pub(crate) async fn mount_completed_page(
         .session_id()
         .context("Missing fixture page attachment")?
         .to_owned();
+    let stop = cancel.clone();
     let interceptor = tokio::spawn(async move {
         let body = r#"<!doctype html><meta http-equiv='Content-Security-Policy' content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'none'; form-action 'none'"><style>textarea,button{min-width:40px;min-height:24px}</style><main><form><textarea id='prompt-textarea'></textarea></form><div id='view'>PUBLIC view</div><article data-turn-key='PUBLIC-user-turn'><div id='source-host'><div data-message-author-role='user' data-message-id='PUBLIC-user'>PUBLIC source</div></div></article><article data-turn-key='PUBLIC-assistant-turn'><div data-message-author-role='assistant' data-message-id='PUBLIC-assistant'><div class='markdown'>PUBLIC answer</div><button data-testid='copy-turn-action-button'>Copy</button></div></article></main>"#;
-        while let Ok(event) = events.recv().await {
+        while let Some(Ok(event)) = stop.run_until_cancelled(events.recv()).await {
             if event["method"] != "Fetch.requestPaused" || event["sessionId"] != session {
                 continue;
             }
             let _ = browser.with_session(session.clone()).call("Fetch.fulfillRequest",json!({"requestId":event["params"]["requestId"],"responseCode":200,
-                "responseHeaders":[{"name":"Content-Type","value":"text/html"}],"body":STANDARD.encode(body)}),timeout,&CancellationToken::new()).await;
+                "responseHeaders":[{"name":"Content-Type","value":"text/html"}],"body":STANDARD.encode(body)}),timeout,&stop).await;
         }
     });
     let mounted = async {
@@ -1058,10 +1059,11 @@ pub(crate) async fn mount_completed_page(
     let disabled = page
         .call("Fetch.disable", json!({}), timeout, &cancel)
         .await;
-    interceptor.abort();
-    let _ = interceptor.await;
+    cancel.cancel();
+    let stopped = interceptor.await;
     mounted?;
     disabled?;
+    stopped?;
     Ok(())
 }
 

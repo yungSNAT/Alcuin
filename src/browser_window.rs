@@ -127,6 +127,7 @@ fn save(profile: &ProfileRegistry, bounds: &Bounds) -> Result<()> {
     )?;
     profile.check()
 }
+#[cfg(any(target_os = "macos", test))]
 pub(crate) fn prepare_hidden_launch(profile: &ProfileRegistry) -> Result<()> {
     if saved(profile).is_some() {
         return Ok(());
@@ -141,6 +142,7 @@ pub(crate) fn prepare_hidden_launch(profile: &ProfileRegistry) -> Result<()> {
     });
     save(profile, &bounds)
 }
+#[cfg(any(target_os = "macos", test))]
 fn persisted(value: &Value) -> Option<Bounds> {
     if value["maximized"] == true {
         return Some(Bounds {
