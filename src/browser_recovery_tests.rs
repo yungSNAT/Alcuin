@@ -18,6 +18,7 @@ async fn reopening_preserves_original_session_and_cleans_early_failures_with_one
 async fn verify_reopening_deadlines() {
     const URL: &str = "https://chatgpt.com/c/public-reopened";
     for case in [
+        "disconnected",
         "open",
         "close",
         "navigation-pending",
@@ -46,6 +47,34 @@ async fn verify_reopening_deadlines() {
             port,
             browser_ws_endpoint: format!("ws://127.0.0.1:{port}/devtools/browser/PUBLIC-reopen"),
         };
+        if case == "disconnected" {
+            let peer = tokio::spawn(async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                drop(stream);
+            });
+            let error = reopen(
+                &store,
+                id,
+                Some(&endpoint),
+                &Environment::new(),
+                &CancellationToken::new(),
+            )
+            .await
+            .err()
+            .expect("no manual-login profile may be inferred");
+            tokio::time::timeout(Duration::from_secs(2), peer)
+                .await
+                .expect("reopen did not contact the supplied endpoint")
+                .unwrap();
+            assert!(
+                error
+                    .to_string()
+                    .contains("not run with a manual-login browser profile"),
+                "{error:#}"
+            );
+            assert_eq!(store.stored_for_update(id).unwrap(), before);
+            continue;
+        }
         let peer = tokio::spawn(async move {
             let (stream, _) = listener.accept().await.unwrap();
             let mut socket = accept_async(stream).await.unwrap();

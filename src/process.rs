@@ -2,6 +2,26 @@
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
+/// Give detached children their own session so cleanup can address the whole group.
+#[cfg(unix)]
+pub(crate) fn detach_session(command: &mut std::process::Command) {
+    use std::os::unix::process::CommandExt;
+    // SAFETY: the child only calls the async-signal-safe setsid and reads errno.
+    unsafe {
+        command.pre_exec(start_session);
+    }
+}
+
+#[cfg(unix)]
+fn start_session() -> std::io::Result<()> {
+    // SAFETY: setsid takes no pointers and changes only the calling process.
+    if unsafe { libc::setsid() } < 0 {
+        Err(std::io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
 /// Keeps this process's own standard handles out of every child it starts. Windows children
 /// inherit all inheritable handles, so a detached worker or retained Chrome would otherwise hold
 /// the caller's pipes open after this process exits; std duplicates inherited stdio per child.
@@ -261,6 +281,46 @@ mod w5a6_tests;
 mod tests {
     use super::cli_sibling;
     use std::path::{Path, PathBuf};
+
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "changes the session of the subprocess"]
+    fn session_leader_fixture() {
+        if std::env::var_os("PUBLIC_DETACH_BEFORE_EXEC").is_none() {
+            super::start_session().unwrap();
+        }
+        // SAFETY: a zero argument queries the caller's own session.
+        assert_eq!(unsafe { libc::getsid(0) }, std::process::id() as i32);
+        assert_eq!(
+            super::start_session().unwrap_err().raw_os_error(),
+            Some(libc::EPERM)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn detached_child_leads_its_own_session_and_cannot_detach_twice() {
+        for before_exec in [false, true] {
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child.args([
+                "--exact",
+                "process::tests::session_leader_fixture",
+                "--ignored",
+            ]);
+            if before_exec {
+                super::detach_session(&mut child);
+                child.env("PUBLIC_DETACH_BEFORE_EXEC", "1");
+            } else {
+                child.env_remove("PUBLIC_DETACH_BEFORE_EXEC");
+            }
+            let result = child.output().unwrap();
+            let stdout = String::from_utf8_lossy(&result.stdout);
+            assert!(
+                result.status.success() && stdout.contains("1 passed"),
+                "before_exec={before_exec}: {result:?}"
+            );
+        }
+    }
 
     #[test]
     fn cli_sibling_strips_a_trailing_mcp_and_keeps_the_folder_and_extension() {

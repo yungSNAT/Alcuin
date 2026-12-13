@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Browser event listeners now finish when Chrome disconnects, even if a page handle is still in use.
+
 ## 0.3.1 (2026-12-12)
 
 - ChatGPT model and effort picker inspection and selection now support the inverted power-slider wrapper layout where `[data-model-picker-power-slider]` wraps `[role="menuitem"][data-reasoning-slider="true"]`, preventing false `controls_broken` and `selection-unverified` failures whilst preserving strict menu containment.

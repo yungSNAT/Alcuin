@@ -19,6 +19,8 @@ fn ctrl_c_listener_reports_false_when_the_signal_driver_is_gone() {
     drop(runtime);
     let _guard = handle.enter();
 
+    // Registration of SIGTERM and SIGQUIT must tolerate the same shutdown.
+    termination_handlers();
     let mut interrupt = pin!(ctrl_c());
     let mut context = Context::from_waker(Waker::noop());
     assert_eq!(

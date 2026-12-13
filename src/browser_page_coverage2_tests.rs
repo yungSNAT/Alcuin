@@ -93,16 +93,18 @@ async fn dialog_handler_recovers_from_lag_and_answers_after_a_rejected_reply() {
         assert_eq!(trace[2]["params"], json!({"accept": true}));
         assert_eq!(trace[3]["params"], json!({"accept": false}));
 
-        // If the transport closes the event stream on disconnect, the handler must
-        // finish on its own rather than waiting for the dismissal guard to abort it.
-        if let Ok(Err(broadcast::error::RecvError::Closed)) =
-            tokio::time::timeout(Duration::from_millis(100), observer.recv()).await
-        {
-            tokio::time::timeout(IO_TIMEOUT, &mut guard.0)
-                .await
-                .expect("dialog handler kept running after the event stream closed")
-                .expect("dialog handler did not exit cleanly");
-        }
+        // Keeping the page and guard alive must not keep a disconnected subscription alive.
+        assert_eq!(
+            observer.recv().await,
+            Err(broadcast::error::RecvError::Closed)
+        );
+        assert_eq!(
+            page.events().recv().await,
+            Err(broadcast::error::RecvError::Closed)
+        );
+        (&mut guard.0)
+            .await
+            .expect("dialog handler did not exit cleanly");
         assert!(logs.try_recv().is_err(), "unexpected extra dialog log");
     })
     .await
