@@ -33,7 +33,7 @@ jobs:
         working-directory: .
         run: |
           set -euo pipefail
-          export CARGO_PROFILE_TEST_DEBUG=0 CARGO_TERM_COLOR=never RUST_TEST_THREADS=1
+          export CARGO_INCREMENTAL=1 CARGO_PROFILE_TEST_DEBUG=0 CARGO_TERM_COLOR=never RUST_TEST_THREADS=1
           export PACKAGE='alcuin' SOURCE='src/cli_format.rs'
           export SCOPE='terminal formatting'
           export WITNESS='cli_format::tests::terminal_text_shows_control_characters_and_keeps_pipes_exact'
@@ -74,6 +74,7 @@ jobs:
             echo
             echo '~~~sh'
             echo "cd ."
+            echo "export CARGO_INCREMENTAL=1 CARGO_PROFILE_TEST_DEBUG=0 RUST_TEST_THREADS=1"
             echo "cargo test ${test_args[*]}"
             echo "cargo mutants ${scope[*]} ${args[*]} --jobs 2 --timeout 90"
             echo '~~~'
