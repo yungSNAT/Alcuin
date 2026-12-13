@@ -26,6 +26,32 @@ async fn read_request(server: &mut TestSocket) -> Value {
 }
 
 #[tokio::test]
+async fn browser_and_page_receive_live_events_then_close_with_the_transport() {
+    let (browser, mut server) = socket_pair().await;
+    let page = browser.with_session("PUBLIC-page".into());
+    let mut receivers = [browser.events(), page.events()];
+    let event = json!({"method":"Page.loadEventFired","sessionId":"PUBLIC-page"});
+    timeout(TEST_TIMEOUT, async {
+        server
+            .send(Message::Text(event.to_string().into()))
+            .await
+            .unwrap();
+        for receiver in &mut receivers {
+            assert_eq!(receiver.recv().await.unwrap(), event);
+        }
+        drop(server);
+        for mut receiver in receivers {
+            assert_eq!(
+                receiver.recv().await,
+                Err(broadcast::error::RecvError::Closed)
+            );
+        }
+    })
+    .await
+    .expect("browser and page subscribers did not finish");
+}
+
+#[tokio::test]
 async fn unsolicited_pong_does_not_interrupt_command_acknowledgement() {
     let (client, mut server) = socket_pair().await;
     let cancel = CancellationToken::new();
