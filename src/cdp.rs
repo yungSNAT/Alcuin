@@ -89,7 +89,7 @@ struct Command {
 }
 struct Connection {
     commands: mpsc::Sender<Command>,
-    events: broadcast::Sender<Value>,
+    events: broadcast::WeakSender<Value>,
     next: AtomicU64,
     shutdown: CancellationToken,
     finished: CancellationToken,
@@ -136,10 +136,11 @@ impl Cdp {
     ) -> Self {
         let (mut writer, mut reader) = socket.split();
         let (commands, mut requests) = mpsc::channel::<Command>(64);
-        let (events, _) = broadcast::channel(256);
+        let (notifications, _) = broadcast::channel(256);
         let shutdown = CancellationToken::new();
         let stop = shutdown.clone();
-        let notifications = events.clone();
+        // Only the transport publishes events. A listener holding a page must still see EOF.
+        let events = notifications.downgrade();
         let finished = CancellationToken::new();
         let done = finished.clone();
         let task = tokio::spawn(async move {
@@ -195,6 +196,7 @@ impl Cdp {
             }
             drop(writer);
             drop(reader);
+            drop(notifications);
             done.cancel();
         });
         Self {
@@ -210,7 +212,10 @@ impl Cdp {
         }
     }
     pub fn events(&self) -> broadcast::Receiver<Value> {
-        self.connection.events.subscribe()
+        match self.connection.events.upgrade() {
+            Some(sender) => sender.subscribe(),
+            None => broadcast::channel(1).1,
+        }
     }
     pub(crate) fn session_id(&self) -> Option<&str> {
         self.session.as_deref()

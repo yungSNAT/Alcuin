@@ -1069,6 +1069,36 @@ async fn a_harvest_never_rewrites_a_saved_partial() {
     assert_eq!(std::fs::read(&meta).unwrap(), before);
 }
 #[tokio::test]
+async fn recovered_owned_observation_keeps_the_recorded_target_and_publishes_once() {
+    let (_home, store, initial, snapshot, _) = fixture();
+    let id = initial["id"].as_str().unwrap();
+    without_creator(&store, id, true);
+    let saved = store
+        .update(id, |_| Ok(Some(json!({"status":"running"}))))
+        .unwrap();
+    let cancel = CancellationToken::new();
+    let completed = complete_recovered(&store, id, &saved, &snapshot, &cancel)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(completed.session["status"], "completed");
+    assert_eq!(
+        completed.session["browser"]["runtime"],
+        saved["browser"]["runtime"]
+    );
+    assert!(completed.disposition.is_none() && completed.cleanup_error.is_none());
+    let log = store.log(id).unwrap();
+    assert_eq!(log.matches("**PUBLIC answer**").count(), 1);
+    assert!(
+        complete_recovered(&store, id, &completed.session, &snapshot, &cancel)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(store.log(id).unwrap(), log);
+}
+
+#[tokio::test]
 async fn recovered_observation_publishes_full_outputs_without_original_target_authority() {
     let (home, store, saved, mut snapshot, creator) = fixture();
     let id = saved["id"].as_str().unwrap();

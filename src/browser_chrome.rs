@@ -935,7 +935,8 @@ impl ChromeConnection {
             "This profile lifecycle is qualified only for Chrome/Chromium executables; use the separate CDP attachment boundary for other browsers"
         );
         let executable_entry = NativeEntry::open(&executable, false)?;
-        if cfg!(target_os = "macos") && options.hide_window && !options.headless {
+        #[cfg(target_os = "macos")]
+        if options.hide_window && !options.headless {
             crate::browser_window::prepare_hidden_launch(&profile)?;
         }
         let mut command = Command::new(&executable);
@@ -976,19 +977,7 @@ impl ChromeConnection {
             .stdout(Stdio::null())
             .stderr(Stdio::from(stderr_file));
         #[cfg(unix)]
-        {
-            use std::os::unix::process::CommandExt;
-            // SAFETY: setsid is async-signal-safe and only detaches the newly spawned child.
-            unsafe {
-                command.pre_exec(|| {
-                    if libc::setsid() < 0 {
-                        Err(std::io::Error::last_os_error())
-                    } else {
-                        Ok(())
-                    }
-                });
-            }
-        }
+        crate::process::detach_session(&mut command);
         anyhow::ensure!(
             !cancel.is_cancelled(),
             "Chrome launch cancelled before process creation"
@@ -5915,17 +5904,19 @@ mod tests {
     async fn failed_startup_names_what_chrome_printed() {
         use std::os::unix::fs::PermissionsExt;
         assert_eq!(startup_stderr(Path::new("PUBLIC-missing-log")), "");
-        for (script, failure, line) in [
+        for (script, failure, line, headless) in [
             (
                 "echo 'PUBLIC first line' >&2\necho 'PUBLIC hang reason' >&2\nexec sleep 5\n",
                 "Chrome startup deadline expired",
                 "PUBLIC first line | PUBLIC hang reason",
+                true,
             ),
             (
                 // A recorded endpoint that refuses connections is polled again, never trusted.
                 "printf '1\\n/devtools/browser/PUBLIC-refused\\n' > PUBLIC-profile/DevToolsActivePort\necho 'PUBLIC refused endpoint' >&2\nexec sleep 5\n",
                 "Chrome startup deadline expired",
                 "PUBLIC refused endpoint",
+                true,
             ),
             (
                 // The launch record confirms the parent has captured the child's native identity.
@@ -5940,6 +5931,7 @@ exit 3
 "#,
                 "Native Chrome exited before its debugging endpoint was acknowledged",
                 "PUBLIC exit reason",
+                false,
             ),
         ] {
             let home = tempfile::tempdir().unwrap();
@@ -5958,7 +5950,7 @@ exit 3
                     debug_port: None,
                     timeout: Duration::from_secs(2),
                     keep_browser: false,
-                    headless: true,
+                    headless,
                     hide_window: true,
                     keep_window_behind: false,
                     borrow_profile_owner: false,
@@ -5968,6 +5960,12 @@ exit 3
             .await
             .err()
             .expect("A fake Chrome must not start");
+            assert_eq!(
+                home.path()
+                    .join("PUBLIC-profile/oracle-window-state.json")
+                    .exists(),
+                cfg!(target_os = "macos") && !headless
+            );
             let message = format!("{error:#}");
             assert!(message.contains(failure), "{message}");
             assert!(

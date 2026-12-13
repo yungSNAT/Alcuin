@@ -85,19 +85,9 @@ const CASE: &str = "ALCUIN_SYNTHETIC_SIGNAL_CASE";
 fn synthetic_chrome() -> std::process::Child {
     #[cfg(unix)]
     let mut command = {
-        use std::os::unix::process::CommandExt;
         let mut command = std::process::Command::new("sleep");
         command.arg("60");
-        // SAFETY: setsid only detaches this synthetic child before exec.
-        unsafe {
-            command.pre_exec(|| {
-                if libc::setsid() < 0 {
-                    Err(std::io::Error::last_os_error())
-                } else {
-                    Ok(())
-                }
-            });
-        }
+        crate::process::detach_session(&mut command);
         command
     };
     #[cfg(windows)]
@@ -115,6 +105,16 @@ fn synthetic_chrome() -> std::process::Child {
         .stderr(std::process::Stdio::null())
         .spawn()
         .unwrap()
+}
+#[cfg(unix)]
+#[test]
+fn termination_without_a_profile_only_stops_the_owned_child() {
+    use std::os::unix::process::ExitStatusExt;
+    let mut child = synthetic_chrome();
+    SignalTarget::new(None, None).terminate();
+    assert!(child.try_wait().unwrap().is_none());
+    SignalTarget::new(Some(&child), None).terminate();
+    assert_eq!(child.wait().unwrap().signal(), Some(libc::SIGKILL));
 }
 fn raise_interrupt() {
     // SAFETY: interrupts only this helper process.
@@ -370,6 +370,42 @@ fn mcp_ctrl_c_without_a_browser_hook_keeps_the_default_action() {
     #[cfg(windows)]
     assert_eq!(run.status.code(), Some(0xC000013A_u32 as i32));
     assert!(!run.settled && run.lines.is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn blocked_mcp_interrupt_uses_the_shell_exit_status() {
+    let result = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "browser_signal::tests::blocked_interrupt_fixture",
+            "--ignored",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(result.status.code(), Some(128 + libc::SIGINT), "{result:?}");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[ignore = "changes SIGINT disposition in a subprocess"]
+async fn blocked_interrupt_fixture() {
+    exit_on_ctrl_c();
+    raise_interrupt();
+    // The current-thread listener has not run yet. Block its re-raise to exercise the
+    // fallback for a process that cannot finish by signal. This child never resumes.
+    let mut mask = std::mem::MaybeUninit::<libc::sigset_t>::uninit();
+    // SAFETY: sigemptyset initialises the mask. Only this fixture thread changes its mask.
+    unsafe {
+        assert_eq!(libc::sigemptyset(mask.as_mut_ptr()), 0);
+        assert_eq!(libc::sigaddset(mask.as_mut_ptr(), libc::SIGINT), 0);
+        assert_eq!(
+            libc::pthread_sigmask(libc::SIG_BLOCK, mask.as_ptr(), std::ptr::null_mut()),
+            0
+        );
+    }
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    panic!("the interrupt listener did not exit");
 }
 
 #[cfg(unix)]

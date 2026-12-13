@@ -199,6 +199,7 @@ enum Fault {
     CloseRefusedMissingCompletion,
     ForeignRetirement,
     Incomplete,
+    WebSearch,
     ResearchReport,
     ResearchDeadline,
     File,
@@ -330,6 +331,32 @@ impl Exchange {
                 })
                 .count()
         };
+        if (self.research() || matches!(self.fault, Fault::WebSearch))
+            && expression.contains("alcuin-dom:web-search")
+        {
+            let selected = matches!(self.fault, Fault::ResearchDeadline)
+                || count(include_str!("../browser-scripts/web-search-select.js")) > 0
+                || count(include_str!("../browser-scripts/research-select-clean.js")) > 0;
+            return Some(if expression.contains("promptMatches:") {
+                json!({"selected":selected,"promptMatches":true})
+            } else if expression.contains(include_str!("../browser-scripts/composer-plus-probe.js"))
+            {
+                json!({"status":"focused","focused":true})
+            } else if expression.contains(include_str!("../browser-scripts/composer-plus-clean.js"))
+            {
+                json!({"cleaned":true,"sawKeyDown":count("keyDown")==1,"clicked":true,"blocked":null})
+            } else if expression
+                .contains(include_str!("../browser-scripts/research-select-clean.js"))
+            {
+                json!({"cleaned":true,"present":true,"sawPress":count("mousePressed")==1,"sawClick":count("mouseReleased")==1,"blocked":false})
+            } else if expression.contains(include_str!("../browser-scripts/research-select.js")) {
+                json!({"status":"ready","x":10,"y":20})
+            } else if expression.contains(include_str!("../browser-scripts/web-search-select.js")) {
+                json!("clicked")
+            } else {
+                json!({"contextMatches":true,"workSelected":false,"modeUnverified":false,"focused":true})
+            });
+        }
         if expression.contains("alcuin-dom:blocked") {
             let challenge = matches!(self.fault, Fault::Cloudflare);
             return Some(
@@ -639,9 +666,6 @@ impl Exchange {
             .and_then(|s| serde_json::from_str(s).ok())
             .expect("Browser arguments must be serialised JSON");
         let cfg = &args[0];
-        if self.research() && expression.contains("remove deep research") {
-            return json!({"selected":true,"promptMatches":true});
-        }
         if let Some(value) = self.page_gate(expression) {
             return value;
         }
@@ -1618,6 +1642,15 @@ impl Exchange {
         }
         json!({"ready":true,"blocked":null})
     }
+    fn cdp_reply(&self, request: &Value, result: &Value) -> Value {
+        if matches!(self.fault, Fault::WebSearch)
+            && request["method"] == "Emulation.setFocusEmulationEnabled"
+        {
+            json!({"id":request["id"],"error":{"code":-32601,"message":"Unsupported emulation"}})
+        } else {
+            json!({"id":request["id"],"result":result})
+        }
+    }
     async fn run<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
         mut self,
         mut socket: WebSocketStream<S>,
@@ -1833,7 +1866,21 @@ impl Exchange {
                 "DOM.describeNode" => json!({"node":{"backendNodeId":17}}),
                 "DOM.setFileInputFiles" => json!({}),
                 "Input.dispatchKeyEvent" => {
-                    if request["params"]["type"] == "keyDown" {
+                    // Enter immediately after the composer '+' guard opens the tools menu.
+                    let menu = self
+                        .trace
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .nth_back(1)
+                        .is_some_and(|last| {
+                            last["params"]["expression"].as_str().is_some_and(|script| {
+                                script.contains(include_str!(
+                                    "../browser-scripts/composer-plus-prepare.js"
+                                ))
+                            })
+                        });
+                    if request["params"]["type"] == "keyDown" && !menu {
                         let before = self.sends.fetch_add(1, Ordering::SeqCst);
                         assert!(
                             self.sequential() || before == 0,
@@ -1892,12 +1939,9 @@ impl Exchange {
                 }
                 other => panic!("Unaccounted CDP operation {other}"),
             };
+            let reply = self.cdp_reply(&request, &result);
             if socket
-                .send(Message::Text(
-                    json!({"id":request["id"],"result":result})
-                        .to_string()
-                        .into(),
-                ))
+                .send(Message::Text(reply.to_string().into()))
                 .await
                 .is_err()
             {
@@ -5819,8 +5863,31 @@ async fn a_bounded_read_polling_slowly_keeps_the_typed_answer_deadline() {
     stop(f).await;
 }
 
+#[tokio::test]
+async fn web_search_verifies_the_staged_prompt_without_focus_emulation() {
+    let f = fixture_attempt(
+        Fault::WebSearch,
+        false,
+        false,
+        json!({"browserResearchMode":"search","verbose":true}),
+    )
+    .await;
+    assert_eq!(run(&f).await.unwrap()["status"], "completed");
+    let log = f.store.log(&f.id).unwrap();
+    assert!(log.contains("Web Search selected"), "{log}");
+    assert!(
+        f.trace
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|request| { request["method"] == "Emulation.setFocusEmulationEnabled" })
+    );
+    assert_eq!(f.sends.load(Ordering::SeqCst), 1);
+    stop(f).await;
+}
+
 async fn research_fixture(fault: Fault) -> Fixture {
-    let f = fixture(fault, false).await;
+    let f = fixture_attempt(fault, false, false, json!({"verbose":true})).await;
     f.store
         .update(&f.id, |current| {
             let browser = &current["browser"];
@@ -5856,6 +5923,7 @@ async fn research_plan_advances_and_publishes_the_report_for_the_submitted_turn(
         crate::browser_research::activity_receipt(&metadata)
     );
     let log = f.store.log(&f.id).unwrap();
+    assert!(log.contains("Deep Research mode activated"), "{log}");
     assert!(log.contains("Deep Research plan detected"), "{log}");
     assert!(log.contains("Deep Research execution started"), "{log}");
     assert!(log.contains(RESEARCH_REPORT_TEXT), "{log}");

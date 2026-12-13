@@ -107,7 +107,7 @@ async fn cleanup_deadline_aborts_a_transport_that_never_finishes() {
     let mut client = Cdp {
         connection: Arc::new(Connection {
             commands,
-            events,
+            events: events.downgrade(),
             next: AtomicU64::new(1),
             shutdown: CancellationToken::new(),
             finished: CancellationToken::new(),

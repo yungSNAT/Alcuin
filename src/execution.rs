@@ -1865,13 +1865,7 @@ pub(crate) async fn launch_detached_with_bootstrap(
         .stdout(Stdio::null())
         .stderr(Stdio::null());
     #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        // SAFETY: setsid is async-signal-safe and does not access parent memory.
-        unsafe {
-            command.pre_exec(|| check_setsid(libc::setsid()));
-        }
-    }
+    crate::process::detach_session(&mut command);
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -2012,14 +2006,6 @@ pub async fn worker(store: &SessionStore, id: &str, env: &Environment) -> Result
     watcher.await?;
     result.map(|_| ())
 }
-#[cfg(unix)]
-fn check_setsid(result: libc::c_int) -> std::io::Result<()> {
-    if result < 0 {
-        Err(std::io::Error::last_os_error())
-    } else {
-        Ok(())
-    }
-}
 async fn reap_child_in_background(mut child: tokio::process::Child, interval: Duration) {
     loop {
         match child.try_wait() {
@@ -2115,11 +2101,6 @@ mod provider_tests {
     }
     #[tokio::test]
     async fn worker_helpers_and_precancelled_execute_cover_error_paths() {
-        #[cfg(unix)]
-        {
-            super::check_setsid(0).unwrap();
-            assert!(super::check_setsid(-1).is_err());
-        }
         let remote_env = crate::config::Environment::from([(
             "ORACLE_REMOTE_HOST".into(),
             "127.0.0.1:9473".into(),
