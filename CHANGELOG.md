@@ -2,7 +2,11 @@
 
 ## Unreleased
 
-- Browser event listeners now finish when Chrome disconnects, even if a page handle is still in use.
+## 0.3.2 (2026-12-15)
+
+- Browser event listeners now finish when Chrome disconnects, even if a page handle is still in use (#361).
+- Release workflow now publishes the `alcuin` npm launcher package via GitHub OIDC Trusted Publishing (#362).
+- Aligned Homebrew formula downloads and tap documentation (#359).
 
 ## 0.3.1 (2026-12-12)
 
