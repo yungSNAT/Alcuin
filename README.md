@@ -18,6 +18,9 @@ Guides: [Quickstart](docs/quickstart.md) · [Install, update and remove](docs/in
 
 </div>
 
+> [!WARNING]
+> **Archived (15 December 2026):** OpenAI now shares one usage allowance across ChatGPT higher-reasoning models (such as GPT-6 Pro and Extra High) and Codex ([Understanding ChatGPT and Codex shared usage limits](https://help.openai.com/en/articles/20001625-understanding-chatgpt-and-codex-shared-usage-limits)). Alcuin existed to run browser-based second-opinion reviews on a separate consumer ChatGPT allowance without consuming coding-agent usage; with those limits unified, this repository is archived and no longer maintained.
+
 Alcuin sends a question and the source files you choose to ChatGPT, or to the OpenAI or Azure OpenAI API, and saves the answer as a durable session. It runs as a CLI (`alcuin`) and a stdio MCP server (`alcuin-mcp`) on Windows, Linux and macOS (Apple silicon, from v0.2.0).
 
 It is a Rust port of [Oracle](https://github.com/steipete/oracle) by Peter Steinberger, made from a private fork of Oracle that has since been retired. See [When to choose something else](#when-to-choose-something-else) for API and platform alternatives.
