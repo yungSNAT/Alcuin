@@ -1,5 +1,7 @@
 # Alcuin
 
+> Archived on 15 December 2026: OpenAI now shares one usage allowance across ChatGPT higher-reasoning models and Codex (https://help.openai.com/en/articles/20001625-understanding-chatgpt-and-codex-shared-usage-limits), removing the separate consumer ChatGPT allowance Alcuin relied on. This repository is no longer maintained.
+
 > A CLI and stdio MCP server that sends a question and chosen source files to ChatGPT,
 > or to the OpenAI or Azure OpenAI API, and saves each answer as a durable session.
 > Windows, Linux and macOS on Apple silicon; model labels in ChatGPT do not prove which backend
