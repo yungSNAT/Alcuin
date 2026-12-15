@@ -353,6 +353,12 @@ jobs:
           # Only a tag's package can be published: a manual or pull request run's checksums match no release.
           tar -xzOf "alcuin-$version.tgz" package/package.json | jq -e --arg v "$version" --argjson tag "$tag" '.version == $v and (.private == true) != $tag'
           sha256sum "alcuin-$version.tgz" > "alcuin-$version.tgz.sha256"
+          # Verify npm parses the local tarball spec (./dist/...) rather than a GitHub shorthand.
+          dry="$RUNNER_TEMP/npm-dry"
+          mkdir -p "$dry/stage" "$dry/dist"
+          tar -xzf "alcuin-$version.tgz" -C "$dry/stage"
+          (cd "$dry/stage/package" && npm pkg delete private && npm pack --pack-destination "$dry/dist" >/dev/null)
+          (cd "$dry" && npm publish "./dist/alcuin-$version.tgz" --dry-run --access public --ignore-scripts >/dev/null)
       - name: Smoke-test the packed launcher
         run: |
           set -euo pipefail
@@ -516,7 +522,7 @@ jobs:
         run: |
           set -euo pipefail
           version="${GITHUB_REF_NAME#v}"
-          pkg="dist/alcuin-${version}.tgz"
+          pkg="./dist/alcuin-${version}.tgz"
           test -s "$pkg" || {
             echo "::error::Missing expected npm tarball ${pkg}"
             exit 1

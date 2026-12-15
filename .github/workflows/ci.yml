@@ -28,6 +28,7 @@ jobs:
     timeout-minutes: 5
     outputs:
       docs-only: ${{ steps.diff.outputs.docs-only }}
+      macos: ${{ steps.diff.outputs.macos }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -46,13 +47,19 @@ jobs:
           esac
           # --no-renames lists a moved file's old path too, so moving code into docs/ is code.
           docs=false
+          macos=true
           if [ -n "$base" ] && files=$(git diff --no-renames --name-only "$base" HEAD) && [ -n "$files" ]; then
             docs=true
+            macos=false
             while IFS= read -r file; do
               [[ $file == docs/* || $file == .github/assets/* || ($file != */* && $file == *.md) ]] || docs=false
+              case "$file" in
+                .github/workflows/ci.yml|packaging/macos/*|*macos*|*darwin*|*browser_cookie_keys*|*native_chrome*) macos=true ;;
+              esac
             done <<< "$files"
           fi
           echo "docs-only=$docs" >> "$GITHUB_OUTPUT"
+          echo "macos=$macos" >> "$GITHUB_OUTPUT"
 
   # Offline checks only. Tests that need a signed-in browser or a live provider are
   # #[ignore]d and run locally; live receipts never run in CI. The native-Chrome job
@@ -66,8 +73,6 @@ jobs:
           - os: ubuntu-latest
           # Linux on Arm, for the aarch64 release build; no coverage, so it runs plain cargo test.
           - os: ubuntu-24.04-arm
-          # macOS on Apple silicon, for the macOS release build.
-          - os: macos-latest
           # Windows runs its tests one at a time, so they are split across 2 runners by test
           # name; the serial run took 11.5 of the job's 13.2 minutes.
           - os: windows-latest
@@ -222,11 +227,38 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo test --locked native_temporary_chat_predicate_and_retained_send_guard -- --ignored
 
+  # macOS on Apple silicon: runs on main pushes, manual runs, and PRs touching macOS or CI
+  # paths so routine PRs do not hold one of the account's 5 shared macOS runners.
+  check-macos:
+    name: check (macos-latest)
+    needs: changes
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.changes.result != 'success' || needs.changes.outputs.macos == 'true') }}
+    runs-on: macos-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install
+      - name: Check browser script syntax
+        shell: bash
+        run: for script in browser-scripts/*.js; do node --check "$script"; done
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: cargo fmt --check && cargo fmt --check --manifest-path packaging/smoke/Cargo.toml
+      - run: cargo clippy --all-targets --locked -- -D warnings && cargo clippy --all-targets --locked --manifest-path packaging/smoke/Cargo.toml -- -D warnings
+      - run: cargo test --locked --manifest-path packaging/smoke/Cargo.toml
+      - run: cargo test --locked --no-fail-fast -- --test-threads=2
+        env:
+          TEMP: ${{ runner.temp }}
+          TMP: ${{ runner.temp }}
+
   # The same test on macOS, whose Chrome launch, process identity and profile ownership checks
-  # are its own code.
+  # are its own code. Runs on main pushes, manual runs, and macOS-touching PRs.
   native-chrome-macos:
     needs: changes
-    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.docs-only != 'true') }}
+    if: ${{ !cancelled() && (needs.changes.result != 'success' || (needs.changes.outputs.docs-only != 'true' && (github.event_name != 'pull_request' || needs.changes.outputs.macos == 'true'))) }}
     runs-on: macos-latest
     timeout-minutes: 30
     steps:
@@ -262,6 +294,31 @@ jobs:
       - uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
         with:
           use_oidc: true
+          files: coverage-rust.lcov,coverage-smoke.lcov
+          disable_search: true
+          fail_ci_if_error: true
+
+  # Public fork pull requests receive no OIDC token, so upload tokenlessly with read-only
+  # permissions and no secrets, keeping OIDC authentication intact for main and same-repo PRs.
+  codecov-fork:
+    name: upload fork coverage to Codecov
+    needs: check
+    if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    continue-on-error: true
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: coverage-rust
+      - uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
+        with:
+          use_oidc: false
           files: coverage-rust.lcov,coverage-smoke.lcov
           disable_search: true
           fail_ci_if_error: true
