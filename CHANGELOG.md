@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+## 0.3.3 (2026-12-15)
+
+- Fixed `release.yml` `publish-npm` tarball spec (`./dist/alcuin-${version}.tgz`) with a PR `--dry-run` smoke check so npm OIDC publishing resolves the local tarball rather than GitHub shorthand (#364).
+- Added a read-only tokenless `codecov-fork` job for public fork pull requests and throttled routine PR macOS runs (#364).
+
 ## 0.3.2 (2026-12-15)
 
 - Browser event listeners now finish when Chrome disconnects, even if a page handle is still in use (#361).
