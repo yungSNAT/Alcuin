@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- On Linux, the Chrome cookie key lookup uses secret-service 6.0.0 and zbus 6.9.0, so a malformed D-Bus message no longer cuts it off (RUSTSEC-2026-0724). The 3 ignored zvariant and zbus_names advisories no longer apply (#369).
+
 ## 0.3.3 (2026-12-15)
 
 - Fixed `release.yml` `publish-npm` tarball spec (`./dist/alcuin-${version}.tgz`) with a PR `--dry-run` smoke check so npm OIDC publishing resolves the local tarball rather than GitHub shorthand (#364).

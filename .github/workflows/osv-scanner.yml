@@ -4,8 +4,8 @@ name: OSV-Scanner
 # with OSV-Scanner's reusable workflows, which need no account or token. The
 # full scan runs weekly, on pushes to main that change a lockfile and on
 # demand, and fails on any known vulnerability; a pull request fails only on
-# vulnerabilities it adds. Results go to the Security tab. osv-scanner.toml
-# lists the ignored advisories.
+# vulnerabilities it adds. Results go to the Security tab. No advisory is
+# ignored; list any accepted later in an osv-scanner.toml beside its lockfile.
 on:
   schedule:
     - cron: "33 5 * * 2"
