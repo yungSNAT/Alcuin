@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- On Linux, the Chrome cookie key lookup uses secret-service 6.0.0 and zbus 6.9.0, so a malformed D-Bus message no longer cuts it off (RUSTSEC-2026-0724). The 3 ignored zvariant and zbus_names advisories no longer apply (#369).
+- On Linux, the Chrome cookie key lookup uses secret-service 6.0.0 and zbus 6.9.0, so a D-Bus message with an unknown header field no longer cuts it off (RUSTSEC-2026-0724). The 3 ignored zvariant and zbus_names advisories no longer apply (#379).
 
 ## 0.3.3 (2026-12-15)
 
