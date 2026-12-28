@@ -1,7 +1,7 @@
 name: Audit
 
 # RustSec publishes advisories without any commit here, so a weekly run catches the ones that
-# arrive between merges. Advisories reviewed and accepted are listed with their reasons in
+# arrive between merges. No advisory is ignored; list any accepted later, with its reason, in
 # .cargo/audit.toml.
 on:
   push:
