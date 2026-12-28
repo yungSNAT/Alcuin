@@ -31,14 +31,13 @@ The scripts check the checksum published beside the archive, which catches a dam
 
 ## Homebrew
 
-On macOS (Apple silicon) or Linux (x86_64 or aarch64), this repository is a tap whose formula installs a release's binaries after Homebrew checks the archive's SHA-256 checksum:
+On macOS (Apple silicon) or Linux (x86_64 or aarch64), the [dedicated tap](https://github.com/yungSNAT/homebrew-alcuin) installs a release's binaries after Homebrew checks the archive's SHA-256 checksum:
 
 ```sh
-brew tap yungsnat/alcuin https://github.com/yungSNAT/Alcuin
 brew install yungsnat/alcuin/alcuin
 ```
 
-`brew upgrade yungsnat/alcuin/alcuin` updates it once the formula names a newer release; the formula is updated after each release, so it can trail the latest release for a short time. `brew uninstall alcuin` then `brew untap yungsnat/alcuin` removes it and leaves `~/.oracle` as [Remove](#remove) describes.
+To update an older install, run `brew update`, then `brew upgrade yungsnat/alcuin/alcuin`. `brew uninstall alcuin` then `brew untap yungsnat/alcuin` removes it and leaves `~/.oracle` as [Remove](#remove) describes.
 
 ## Linux
 
